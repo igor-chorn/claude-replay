@@ -689,3 +689,21 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   0.9 to 34 s. Tokens over all 17 requests (15 replays and 2 mutations): input 56,
   cache creation 23,575, cache read 315,871, output 18,302.
 - Affects: D1, budget
+
+## F-055 — Category A replay under the reworded D1, D3, D4: every row passes; no unmutated response carries the prefix-mismatch header
+- Observed: 2026-11-30 (recomputed offline from the stored responses of F-048–F-053), auth kind api_key
+- Evidence: logs/20261130T145733Z-A1-A5/replay.json
+- Detail: 42 rows, all PASS. D1 (15 rows): as before, and none of the 15 unmutated
+  responses has the header `anthropic-thinking-prefix-mismatch`; of the two mutation
+  attempts `halve-system-message` has it and `drop-last-exchange` has not (F-053).
+  D2 (15 rows): unchanged. D3, now one row per record — old wording: 14 PASS and 1 FAIL
+  of 15 attempt rows (F-050); new: records 1–4 "3 of 3", record 5 "2 of 3" with attempt 1
+  listed as deviating (`tool_use`, tool `Bash`); 5 PASS. D4 — old wording (F-051): PASS,
+  FAIL, PASS, FAIL, PASS with the text-less replay counted in record 5; new: 5 PASS.
+  Median original–replay against half the lowest replay pair: record 1 0.667 ≥ 0.333;
+  2 0.629 ≥ 0.324; 3 0.610 ≥ 0.292; 4 0.743 ≥ 0.382; 5 0.445 ≥ 0.226 over the two
+  replays with text, attempt 1 left out. The tight form (median not below the lowest
+  pair) holds for records 1 and 3 and not for 2, 4 and 5 (0.629 < 0.649, 0.743 < 0.763,
+  0.445 < 0.452). Length condition (b) holds for all five; for record 5 the range is now
+  [1,882.5, 8,926] instead of [0, 8,926]. K (2 rows): unchanged, PASS.
+- Affects: D1, D3, D4

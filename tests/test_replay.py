@@ -50,6 +50,8 @@ class _Api(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", reply["content_type"])
         self.send_header("Content-Length", str(len(reply["body"])))
         self.send_header("request-id", "req_replay")
+        for name, value in reply.get("headers", {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(reply["body"][:len(reply["body"]) // 2] if reply.get("cut") else reply["body"])
         self.wfile.flush()
@@ -113,7 +115,12 @@ class Setup:
             assert text not in done.stdout and text not in done.stderr
         stored = json.loads((self.run / "replay.json").read_text())["checks"]
         assert [[c["id"], c["status"], c["reason"]] for c in stored] == rows
+        assert len({row[0] for row in rows}) == len(rows), "row ids must be unique"
         return done, rows
+
+    def details(self, row_id):
+        (row,) = [c for c in json.loads((self.run / "replay.json").read_text())["checks"] if c["id"] == row_id]
+        return row["details"]
 
     def attempt(self, record, attempt):
         folder = self.run / "replay" / f"{record:03d}" / f"{attempt:02d}"
@@ -341,13 +348,23 @@ def test_send_with_a_mutation_sends_and_stores_the_damaged_body(setup):
 
 # ---- check: D1 -----------------------------------------------------------------------
 
+MISMATCH = {"anthropic-thinking-prefix-mismatch": "position=3; detail=SENTINEL-HEADER-VALUE"}
+
+
+def tool_reply(tool, text=None):
+    blocks = ([{"type": "text", "text": text}] if text else []) + [tool]
+    return {"status": 200, "content_type": "text/event-stream", "body": stream(blocks, stop_reason="tool_use")}
+
+
 def test_check_passes_on_an_accepted_replay(setup):
     assert setup.store(3) == 0
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert statuses(rows) == [("D1.3", "PASS"), ("D2.3", "PASS"), ("D3.3", "PASS"), ("D4.3", "SKIP")]
-    assert rows[0][2].startswith("attempt 1: HTTP 200, stream of 7 events runs to message_stop, no error event")
-    assert "D4.3 SKIP 1 of 3 attempts with a complete answer" in done.stdout
+    assert statuses(rows) == [("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
+    assert rows[0][2].startswith("HTTP 200, stream of 7 events runs to message_stop, no error event, only known "
+                                 "types, no anthropic-thinking-prefix-mismatch header; body sent is the recorded")
+    assert rows[2][2] == "1 complete attempt(s), 2 needed"
+    assert rows[3][2] == "1 attempt(s) with a text answer, 2 needed; 0 complete attempt(s) without text left out"
 
 
 OVERLOADED = ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
@@ -361,13 +378,17 @@ OVERLOADED = ("error", {"type": "error", "error": {"type": "overloaded_error", "
     (text_reply() | {"cut": True}, "the connection ended with IncompleteRead"),
     (text_reply(extra=[("surprise", {"type": "surprise"})]), "unknown SSE event type 'surprise'"),
     ({"status": 200, "content_type": "application/json", "body": b"{}"}, "response is not an event stream"),
+    (text_reply() | {"headers": MISMATCH},
+     "the response has the header anthropic-thinking-prefix-mismatch: the API found the text before a thinking "
+     "block changed"),
 ])
 def test_d1_fails(setup, reply, complaint):
     setup.store(3, reply)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert statuses(rows) == [("D1.3", "FAIL"), ("D2.3", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
-    assert complaint in rows[0][2] and "D4.3 SKIP 0 of 3 attempts" in done.stdout
+    assert statuses(rows) == [("D1.3.1", "FAIL"), ("D2.3.1", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
+    assert complaint in rows[0][2] and rows[2][2] == "0 complete attempt(s), 2 needed"
+    assert "SENTINEL-HEADER-VALUE" not in done.stdout
 
 
 def test_d1_fails_without_a_response_and_for_a_tampered_store(setup):
@@ -377,9 +398,9 @@ def test_d1_fails_without_a_response_and_for_a_tampered_store(setup):
     (folder / "response.body").write_bytes(text_reply("another answer")["body"])
     done, rows = setup.check()
     assert done.returncode == 1
-    assert statuses(rows)[:3] == [("D1.2", "FAIL"), ("D2.2", "SKIP"), ("D3.2", "SKIP")]
-    assert "attempt 1: no response (ConnectionRefusedError)" in rows[0][2]
-    assert rows[4][:2] == ["D1.3", "FAIL"] and "does not match the sha256 in attempt.json" in rows[4][2]
+    assert statuses(rows)[:2] == [("D1.2.1", "FAIL"), ("D2.2.1", "SKIP")]
+    assert rows[0][2].startswith("no response (ConnectionRefusedError)")
+    assert rows[4][:2] == ["D1.3.1", "FAIL"] and "does not match the sha256 in attempt.json" in rows[4][2]
 
 
 def test_d1_fails_when_the_body_sent_was_not_the_recorded_one(setup):
@@ -388,7 +409,7 @@ def test_d1_fails_when_the_body_sent_was_not_the_recorded_one(setup):
     meta["request"]["body_sha256"] = "0" * 64
     (folder / "attempt.json").write_text(json.dumps(meta))
     done, rows = setup.check()
-    assert rows[0][:2] == ["D1.3", "FAIL"] and "the body sent is not the recorded request body" in rows[0][2]
+    assert rows[0][:2] == ["D1.3.1", "FAIL"] and "the body sent is not the recorded request body" in rows[0][2]
 
 
 def test_check_without_attempts_checks_nothing(setup):
@@ -407,7 +428,8 @@ def test_check_prints_the_age_of_the_recording(setup):
     (folder / "attempt.json").write_text(json.dumps(meta | {"recording_age_seconds": 86461}))
     done, rows = setup.check()
     assert rows[0][2].endswith("; recording 4000 s old (1 h 06 min)")
-    assert rows[-1][0] == "K.halve-system-message" and rows[-1][2].endswith("; recording 86461 s old (24 h 01 min)")
+    assert rows[-1][0] == "K.halve-system-message.3.2"
+    assert rows[-1][2].endswith("; recording 86461 s old (24 h 01 min)")
     stored = json.loads((setup.run / "replay.json").read_text())["checks"]
     assert stored[0]["recording_age_seconds"] == 4000
 
@@ -420,14 +442,14 @@ def test_rate_limit_and_overload_say_nothing(setup, status, kind):
     setup.store(3, busy, "--mutation", "halve-system-message")
     done, rows = setup.check()
     assert done.returncode == 0
-    assert statuses(rows) == [("D1.3", "SKIP"), ("D2.3", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP"),
-                              ("K.halve-system-message", "SKIP")]
+    assert statuses(rows) == [("D1.3.1", "SKIP"), ("D2.3.1", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP"),
+                              ("K.halve-system-message.3.2", "SKIP")]
     for row in (rows[0], rows[4]):
         assert f"HTTP {status}, error type {kind}: the API did not process the request" in row[2]
     # the repeat that the plan allows counts as the attempt
     setup.store(3)
     done, rows = setup.check()
-    assert [status for row, status in statuses(rows) if row == "D1.3"] == ["SKIP", "PASS"]
+    assert [row for row in statuses(rows) if row[0].startswith("D1")] == [("D1.3.1", "SKIP"), ("D1.3.3", "PASS")]
 
 
 # ---- check: D2 -----------------------------------------------------------------------
@@ -437,91 +459,189 @@ def test_d2_compares_totals_not_the_cache_split(setup):
     setup.store(3, text_reply(usage=OTHER_TOTAL))
     done, rows = setup.check()
     assert done.returncode == 1
-    d2 = [row for row in rows if row[0] == "D2.3"]
-    assert d2[0][1] == "PASS" and d2[0][2] == ("attempt 1: total input tokens 33 in both; "
-                                               "input/cache_creation/cache_read: original 3/10/20, replay 3/0/30")
-    assert d2[1][1] == "FAIL" and d2[1][2].startswith("attempt 2: total input tokens differ: original 33, replay 32")
+    d2 = {row[0]: row for row in rows if row[0].startswith("D2")}
+    assert d2["D2.3.1"][1:] == ["PASS", "total input tokens 33 in both; input/cache_creation/cache_read: "
+                                        "original 3/10/20, replay 3/0/30"]
+    assert d2["D2.3.2"][1] == "FAIL"
+    assert d2["D2.3.2"][2].startswith("total input tokens differ: original 33, replay 32")
 
 
-# ---- check: D3 -----------------------------------------------------------------------
+# ---- check: D3 — one row per record, more than half must decide as recorded -----------
 
-def test_d3_same_decision_passes_whatever_the_thinking(setup):
-    # record 2 answered with a thinking block and text; the replay has no thinking block
+READ = {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/tmp/x"}}
+RECORDED = "(stop_reason end_turn, block types ['text'], no tool call)"
+
+
+def d3_row(setup, record=3):
+    done, rows = setup.check()
+    (row,) = [row for row in rows if row[0] == f"D3.{record}"]
+    return done, row
+
+
+def test_d3_three_of_three(setup):
+    for _ in range(3):
+        setup.store(3)
+    done, row = d3_row(setup)
+    assert done.returncode == 0
+    assert row[1:] == ["PASS", f"3 of 3 complete attempts reproduce the recorded decision {RECORDED}; "
+                               f"thinking block: original no, replays 1: no, 2: no, 3: no"]
+    assert [d["same_decision"] for d in setup.details("D3.3")] == [True, True, True]
+
+
+def test_d3_two_of_three_passes_and_lists_the_deviation(setup):
+    setup.store(3)
+    setup.store(3, tool_reply(READ, "Let me look."))
+    setup.store(3)
+    done, row = d3_row(setup)
+    assert done.returncode == 0 and row[1] == "PASS"
+    assert row[2].startswith(f"2 of 3 complete attempts reproduce the recorded decision {RECORDED}; attempt 2 "
+                             f"deviates: stop_reason tool_use, block types ['text', 'tool_use'], tool Read; ")
+    assert setup.details("D3.3")[1] == {
+        "attempt": 2, "same_decision": False, "stop_reason": "tool_use", "block_types": ["text", "tool_use"],
+        "tool_names": ["Read"], "thinking_block": False, "text_characters": 12}
+
+
+def test_d3_one_of_three_fails(setup):
+    setup.store(3, text_reply(stop_reason="max_tokens"))
+    setup.store(3)
+    setup.store(3, tool_reply(READ))
+    done, row = d3_row(setup)
+    assert done.returncode == 1 and row[1] == "FAIL"
+    assert row[2].startswith("1 of 3 complete attempts reproduce the recorded decision")
+    assert "attempt 1 deviates: stop_reason max_tokens, block types ['text'], no tool call; " in row[2]
+    assert "attempt 3 deviates: stop_reason tool_use, block types ['tool_use'], tool Read; " in row[2]
+
+
+def test_d3_one_of_two_fails_and_one_attempt_is_skipped(setup):
+    setup.store(3)
+    done, row = d3_row(setup)
+    assert done.returncode == 0 and row[1:] == ["SKIP", "1 complete attempt(s), 2 needed"]
+    setup.store(3, tool_reply(READ))
+    done, row = d3_row(setup)
+    assert done.returncode == 1 and row[1] == "FAIL"
+    assert row[2].startswith("1 of 2 complete attempts reproduce the recorded decision")
+
+
+def test_d3_does_not_count_an_attempt_that_failed_d1(setup):
+    setup.store(3)
+    setup.store(3, {"status": 400, "content_type": "application/json", "body": ERROR_BODY})
+    # a deviating answer that also failed D1 (prefix mismatch) is no vote either
+    setup.store(3, tool_reply(READ) | {"headers": MISMATCH})
+    done, row = d3_row(setup)
+    assert row[1:] == ["SKIP", "1 complete attempt(s), 2 needed"]
+    setup.store(3)
+    done, row = d3_row(setup)
+    assert row[1] == "PASS" and row[2].startswith("2 of 2 complete attempts reproduce the recorded decision")
+    assert "replays 1: no, 4: no" in row[2]
+
+
+def test_d3_ignores_thinking(setup):
+    # record 2 answered with a thinking block and text; the replays have none
     setup.store(2, text_reply("Another second answer."))
-    # record 3 answered with text only; the replay thinks first
+    setup.store(2, text_reply("Yet another second answer."))
+    # record 3 answered with text only; one replay thinks first
+    setup.store(3)
     setup.store(3, {"status": 200, "content_type": "text/event-stream",
                     "body": stream([THINKING, {"type": "text", "text": ORIGINAL_TEXT}])})
-    done, rows = setup.check()
-    assert done.returncode == 0, done.stdout
-    d3 = {row[0]: row for row in rows if row[0].startswith("D3")}
-    assert d3["D3.2"][1] == d3["D3.3"][1] == "PASS"
-    assert "stop_reason end_turn in both; block types apart from thinking ['text'] in both; no tool call" in d3["D3.2"][2]
-    assert "thinking block: original yes, replay no; answer length: original 14, replay 22 characters" in d3["D3.2"][2]
-    assert "thinking block: original no, replay yes" in d3["D3.3"][2]
+    done, row2 = d3_row(setup, 2)
+    _, row3 = d3_row(setup, 3)
+    assert done.returncode == 0 and row2[1] == row3[1] == "PASS"
+    assert row2[2].endswith("thinking block: original yes, replays 1: no, 2: no")
+    assert row3[2].endswith("thinking block: original no, replays 1: no, 2: yes")
 
 
-def test_d3_fails_on_another_stop_reason_and_on_an_unexpected_tool_call(setup):
-    setup.store(3, text_reply(stop_reason="max_tokens"))
-    tool = {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/tmp/x"}}
-    setup.store(3, {"status": 200, "content_type": "text/event-stream",
-                    "body": stream([{"type": "text", "text": "Let me look."}, tool], stop_reason="tool_use")})
-    done, rows = setup.check()
-    assert done.returncode == 1
-    d3 = [row for row in rows if row[0] == "D3.3"]
-    assert d3[0][1] == "FAIL" and "attempt 1: stop_reason: original end_turn, replay max_tokens" in d3[0][2]
-    assert d3[1][1] == "FAIL"
-    assert "stop_reason: original end_turn, replay tool_use" in d3[1][2]
-    assert "block types apart from thinking: original ['text'], replay ['text', 'tool_use']" in d3[1][2]
-    assert "tool calls: original [], replay ['Read']" in d3[1][2]
-    assert [row[1] for row in rows if row[0] == "D1.3"] == ["PASS", "PASS"]
-
-
-def test_d3_compares_tool_name_and_input(tmp_path, setup):
-    """The original itself is a tool call: same call passes, other input or other tool fails."""
+def test_d3_compares_tool_name_and_input(setup):
+    """The original itself is a tool call: the same call counts, other input or another tool deviates."""
     tool = {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/tmp/x"}}
     flows = read_flows(setup.run)
     flows[2].response.raw_content = stream([tool], stop_reason="tool_use")
     write_flows(setup.run, flows)
     for block in (tool | {"id": "toolu_other"}, tool | {"input": {"file_path": "/tmp/y"}}, tool | {"name": "Write"}):
-        setup.store(3, {"status": 200, "content_type": "text/event-stream",
-                        "body": stream([block], stop_reason="tool_use")})
-    _, rows = setup.check()
-    d3 = [row for row in rows if row[0] == "D3.3"]
-    assert [row[1] for row in d3] == ["PASS", "FAIL", "FAIL"]
-    assert "tool calls ['Read'] with equal input" in d3[0][2]
-    assert "tool input differs for ['Read']" in d3[1][2]
-    assert "tool calls: original ['Read'], replay ['Write']" in d3[2][2]
+        setup.store(3, tool_reply(block))
+    done, row = d3_row(setup)
+    assert row[1] == "FAIL"
+    assert row[2].startswith("1 of 3 complete attempts reproduce the recorded decision (stop_reason tool_use, "
+                             "block types ['tool_use'], tool Read); ")
+    assert "attempt 2 deviates: stop_reason tool_use, block types ['tool_use'], tool Read with other input; " in row[2]
+    assert "attempt 3 deviates: stop_reason tool_use, block types ['tool_use'], tool Write; " in row[2]
 
 
-# ---- check: D4 -----------------------------------------------------------------------
+# ---- check: D4 — replays with a text answer only, coarse threshold -------------------
 
-def test_d4_skips_with_two_attempts(setup):
-    setup.store(3)
-    setup.store(3)
-    setup.store(3, {"status": 400, "content_type": "application/json", "body": ERROR_BODY})
-    _, rows = setup.check()
-    assert rows[-1][:2] == ["D4.3", "SKIP"] and rows[-1][2] == "2 of 3 attempts with a complete answer"
-
-
-def test_d4_passes_when_the_original_is_inside_the_spread(setup):
-    for text in (ORIGINAL_TEXT + " over", "the sieve crosses out every multiple of each prime",
-                 "it keeps what is left after every multiple of each prime is crossed out"):
-        setup.store(3, text_reply(text))
+def d4_row(setup, record=3):
     done, rows = setup.check()
-    assert done.returncode == 0, done.stdout
-    assert rows[-1][:2] == ["D4.3", "PASS"]
-    assert rows[-1][2].startswith("3 replays; (a) median word-set similarity original-replay 0.")
-    assert ">= lowest replay-replay 0." in rows[-1][2] and "(b) original length 73 inside [" in rows[-1][2]
+    (row,) = [row for row in rows if row[0] == f"D4.{record}"]
+    return done, row
 
 
-def test_d4_fails_when_the_original_is_unlike_the_replays(setup):
-    # three replays that agree with each other and share almost no word with the original
-    for text in ("a prime has no divisor but one and itself", "a prime has no divisor but itself and one",
-                 "no divisor but one and itself has a prime"):
-        setup.store(3, text_reply(text))
-    done, rows = setup.check()
-    assert done.returncode == 1 and rows[-1][:2] == ["D4.3", "FAIL"]
-    assert "< lowest replay-replay 1.000" in rows[-1][2] and "inside" in rows[-1][2]
+def original_text(setup, text):
+    """Make `text` the recorded answer of record 3."""
+    flows = read_flows(setup.run)
+    flows[2].response.raw_content = stream([{"type": "text", "text": text}])
+    write_flows(setup.run, flows)
+
+
+def test_d4_needs_two_text_answers(setup):
+    setup.store(3)
+    setup.store(3, tool_reply(READ))
+    done, row = d4_row(setup)
+    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 2 needed; 1 complete attempt(s) without text "
+                               "left out (2)"]
+    setup.store(3)
+    done, row = d4_row(setup)
+    assert row[1] == "PASS"
+    assert row[2].startswith("2 replays with text, 1 complete attempt(s) without text left out (2); (a) median "
+                             "word-set similarity original-replay 1.000 >= 0.500, half the lowest replay-replay "
+                             "1.000; tight (a): yes (original-replay 1.000, 1.000; replay-replay 1.000); ")
+    assert setup.details("D4.3")["attempts_with_text"] == [1, 3]
+    assert setup.details("D4.3")["attempts_left_out"] == [2]
+
+
+def test_d4_does_not_use_an_attempt_that_failed_d1(setup):
+    setup.store(3)
+    setup.store(3, text_reply("something else entirely") | {"headers": MISMATCH})
+    done, row = d4_row(setup)
+    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 2 needed; 0 complete attempt(s) without text "
+                               "left out"]
+
+
+REPLAY_WORDS = "alpha beta gamma delta"   # both replays say this: lowest replay pair 1.0, half of it 0.5
+
+
+@pytest.mark.parametrize("original, median, status, sign", [
+    ("alpha beta gamma delta", "1.000", "PASS", ">="),
+    ("alpha beta gamma one", "0.600", "PASS", ">="),           # 3 common words of 5
+    ("alpha beta gamma one two", "0.500", "PASS", ">="),       # 3 of 6: exactly at the threshold
+    ("alpha beta gamma one two three", "0.429", "FAIL", "<"),  # 3 of 7: just below
+])
+def test_d4_threshold_is_half_the_lowest_replay_pair(setup, original, median, status, sign):
+    original_text(setup, original)
+    setup.store(3, text_reply(REPLAY_WORDS))
+    setup.store(3, text_reply(REPLAY_WORDS))
+    done, row = d4_row(setup)
+    assert row[1] == status
+    tight = "yes" if median == "1.000" else "no"
+    assert (f"(a) median word-set similarity original-replay {median} {sign} 0.500, half the lowest replay-replay "
+            f"1.000; tight (a): {tight} (") in row[2]
+    assert "(b) original length" in row[2] and "inside" in row[2]
+    details = setup.details("D4.3")
+    assert (details["a"], details["a_tight"], details["b"]) == (status == "PASS", tight == "yes", True)
+
+
+def test_d4_tight_line_differs_from_the_result_between_the_two_thresholds(setup):
+    """The category A case: the median is under the lowest replay pair, but above half of it."""
+    original_text(setup, "one two three four five six alpha beta gamma")
+    for last in ("eight", "nine", "ten"):
+        setup.store(3, text_reply(f"one two three four five six seven {last}"))
+    done, row = d4_row(setup)
+    assert done.returncode == 0 and row[1] == "PASS"
+    assert ("3 replays with text, 0 complete attempt(s) without text left out; (a) median word-set similarity "
+            "original-replay 0.545 >= 0.389, half the lowest replay-replay 0.778; tight (a): no (original-replay "
+            "0.545, 0.545, 0.545; replay-replay 0.778, 0.778, 0.778); (b) original length 44 inside [18.5, 78] "
+            "(replays 39, 38, 37 characters)") == row[2]
+    details = setup.details("D4.3")
+    assert (details["a"], details["a_tight"], details["b"]) == (True, False, True)
+    assert details["replay_characters"] == [39, 38, 37] and details["original_characters"] == 44
 
 
 @pytest.mark.parametrize("texts, note", [
@@ -531,8 +651,8 @@ def test_d4_fails_when_the_original_is_unlike_the_replays(setup):
 def test_d4_fails_when_the_original_length_is_outside_the_thresholds(setup, texts, note):
     for text in texts:
         setup.store(3, text_reply(text))
-    done, rows = setup.check()
-    assert done.returncode == 1 and rows[-1][:2] == ["D4.3", "FAIL"] and note in rows[-1][2]
+    done, row = d4_row(setup)
+    assert done.returncode == 1 and row[1] == "FAIL" and note in row[2]
 
 
 def test_word_set_similarity():
@@ -543,6 +663,10 @@ def test_word_set_similarity():
 
 # ---- check: K ------------------------------------------------------------------------
 
+ABSENT = "anthropic-thinking-prefix-mismatch header absent; recording "
+PRESENT = "anthropic-thinking-prefix-mismatch header present; recording "
+
+
 def test_k_rows_for_mutation_attempts(setup):
     mutation = ("--mutation", "halve-system-message")
     setup.store(3, {"status": 400, "content_type": "application/json", "body": ERROR_BODY}, *mutation)
@@ -552,17 +676,28 @@ def test_k_rows_for_mutation_attempts(setup):
     setup.store(3, text_reply(complete=False), "--mutation", "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 1
-    assert statuses(rows) == [("K.halve-system-message", "PASS"), ("K.halve-system-message", "PASS"),
-                              ("K.halve-system-message", "FAIL"), ("K.drop-last-exchange", "PASS"),
-                              ("K.drop-last-exchange", "FAIL")]
-    assert rows[0][2].startswith("record 3 attempt 1: rejected: HTTP 400, error type invalid_request_error; recording ")
-    assert rows[1][2].startswith("record 3 attempt 2: accepted, total input tokens differ: original 33, damaged 32; ")
-    assert rows[2][2].startswith("record 3 attempt 3: accepted with the same total input tokens (33) as the undamaged "
-                                 "request; ")
-    assert rows[3][2].startswith("record 3 attempt 4: rejected: error event of type 'overloaded_error' in the stream")
+    assert statuses(rows) == [("K.halve-system-message.3.1", "PASS"), ("K.halve-system-message.3.2", "PASS"),
+                              ("K.halve-system-message.3.3", "FAIL"), ("K.drop-last-exchange.3.4", "PASS"),
+                              ("K.drop-last-exchange.3.5", "FAIL")]
+    assert rows[0][2].startswith("rejected: HTTP 400, error type invalid_request_error; " + ABSENT)
+    assert rows[1][2].startswith("accepted, total input tokens differ: original 33, damaged 32; " + ABSENT)
+    assert rows[2][2].startswith("accepted with the same total input tokens (33) as the undamaged request; " + ABSENT)
+    assert rows[3][2].startswith("rejected: error event of type 'overloaded_error' in the stream; " + ABSENT)
     assert "neither a rejection nor a complete stream: stream is incomplete" in rows[4][2]
     # mutation attempts are no evidence for D1-D4
     assert not [row for row in rows if row[0].startswith("D")]
+
+
+def test_k_row_says_whether_the_prefix_mismatch_header_came(setup):
+    """The header is reported on a K row and changes nothing about its result."""
+    mutation = ("--mutation", "halve-system-message")
+    setup.store(3, text_reply(usage=OTHER_TOTAL) | {"headers": MISMATCH}, *mutation)
+    setup.store(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT) | {"headers": MISMATCH}, *mutation)
+    done, rows = setup.check()
+    assert statuses(rows) == [("K.halve-system-message.3.1", "PASS"), ("K.halve-system-message.3.2", "FAIL")]
+    assert rows[0][2].startswith("accepted, total input tokens differ: original 33, damaged 32; " + PRESENT)
+    assert "; " + PRESENT in rows[1][2]
+    assert "SENTINEL-HEADER-VALUE" not in done.stdout
 
 
 def test_k_needs_a_damaged_body_and_a_response(setup):
@@ -574,15 +709,16 @@ def test_k_needs_a_damaged_body_and_a_response(setup):
     replay.main(["send", str(setup.run), "--record", "3", "--key-file", str(setup.key_file), "--base-url",
                  f"http://127.0.0.1:{free_port()}", "--mutation", "halve-system-message"])
     _, rows = setup.check()
-    assert statuses(rows) == [("K.halve-system-message", "FAIL"), ("K.halve-system-message", "SKIP")]
+    assert statuses(rows) == [("K.halve-system-message.3.1", "FAIL"), ("K.halve-system-message.3.2", "SKIP")]
     assert "the body sent equals the recorded request body" in rows[0][2]
-    assert "no response (ConnectionRefusedError)" in rows[1][2]
+    assert rows[1][2].startswith("no response (ConnectionRefusedError); recording ")
 
 
 def test_plain_and_mutation_attempts_of_one_record(setup):
     setup.store(3)
     setup.store(3, text_reply(usage=OTHER_TOTAL), "--mutation", "drop-last-exchange")
+    setup.store(3)
     done, rows = setup.check()
     assert done.returncode == 0
-    assert statuses(rows) == [("D1.3", "PASS"), ("D2.3", "PASS"), ("D3.3", "PASS"), ("D4.3", "SKIP"),
-                              ("K.drop-last-exchange", "PASS")]
+    assert statuses(rows) == [("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.3", "PASS"), ("D2.3.3", "PASS"),
+                              ("D3.3", "PASS"), ("D4.3", "PASS"), ("K.drop-last-exchange.3.2", "PASS")]

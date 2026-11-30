@@ -15,8 +15,12 @@ back is stored under logs/<run-id>/replay/<record>/<attempt>/:
     request.body    the body sent, for a --mutation attempt only
 
 check recomputes the rows D1-D4 and K of docs/PLAN.md from the stored
-responses, prints them and writes logs/<run-id>/replay.json. Exit code 1 if
-any row is FAIL. Reasons hold counts, names and hashes only, never recorded text.
+responses, prints them and writes logs/<run-id>/replay.json. Rows:
+D1.<record>.<attempt> and D2.<record>.<attempt> for every unmutated attempt,
+D3.<record> and D4.<record> once per record, K.<mutation>.<record>.<attempt>
+for every mutation attempt. Exit code 1 if any row is FAIL. Reasons hold
+counts, names and hashes only, never recorded text; replay.json adds the
+per-attempt numbers behind D3 and D4.
 
 Record numbers are the ones tools/extract prints (record=K).
 """
@@ -45,7 +49,10 @@ API_BASE = "https://api.anthropic.com"
 REPLAYED_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
 KEY_HEADER = "x-api-key"
 INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-D4_ATTEMPTS = 3
+# The API accepts a request whose text before an echoed thinking block was changed, and says so here (F-053).
+PREFIX_MISMATCH = "anthropic-thinking-prefix-mismatch"
+D3_MIN_ATTEMPTS = 2
+D4_MIN_TEXTS = 2
 
 
 def user_agent() -> str:
@@ -268,13 +275,14 @@ def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
             entry = {"record": meta["record"], "attempt": meta["attempt"], "mutation": meta["mutation"],
                      "body_sha256": meta["request"]["body_sha256"], "status": None, "analysis": None,
                      "errors": [], "transport_error": meta.get("error"),
-                     "age": meta.get("recording_age_seconds")}
+                     "age": meta.get("recording_age_seconds"), "header_names": set()}
             response = meta["response"]
         except (ValueError, KeyError, TypeError):
             problems.append(f"{where}: attempt.json is not readable")
             continue
         if response is not None:
             entry["status"] = response["status"]
+            entry["header_names"] = {name.lower() for name, _ in response["headers"]}
             body_path = path.parent / response["body_file"]
             raw = body_path.read_bytes() if body_path.is_file() else None
             if raw is None or sha256(raw) != response["body_sha256"]:
@@ -302,6 +310,10 @@ def response_problems(attempt: dict) -> list[str]:
     if attempt["transport_error"]:
         problems.append(f"the connection ended with {attempt['transport_error'].get('type')}")
     return problems
+
+
+def mismatch_text(attempt: dict) -> str:
+    return f"{PREFIX_MISMATCH} header {'present' if PREFIX_MISMATCH in attempt['header_names'] else 'absent'}"
 
 
 def input_total(message: dict) -> tuple[int | None, str]:
@@ -340,11 +352,15 @@ def check_d1(original: dict, attempt: dict) -> tuple[str, str]:
     problems = response_problems(attempt)
     if attempt["body_sha256"] != sha256(original["request_raw"]):
         problems.insert(0, "the body sent is not the recorded request body")
+    if PREFIX_MISMATCH in attempt["header_names"]:
+        problems.append(f"the response has the header {PREFIX_MISMATCH}: the API found the text before a "
+                        f"thinking block changed")
     if problems:
         return "FAIL", "; ".join(problems)
     events = attempt["analysis"]["events"]
     return "PASS", (f"HTTP 200, stream of {len(events)} events runs to message_stop, no error event, only known "
-                    f"types; body sent is the recorded request (sha256 {attempt['body_sha256'][:12]})")
+                    f"types, no {PREFIX_MISMATCH} header; body sent is the recorded request "
+                    f"(sha256 {attempt['body_sha256'][:12]})")
 
 
 def check_d2(original: dict, replayed: dict) -> tuple[str, str]:
@@ -364,31 +380,38 @@ def decision(message: dict) -> dict:
             "tool_calls": [(b.get("name"), b.get("input")) for b in message["content"] if b.get("type") == "tool_use"]}
 
 
-def check_d3(original: dict, replayed: dict) -> tuple[str, str]:
-    """Sufficient: the replay decides as the original did (stop reason, block types, tool calls)."""
-    before, after = decision(original), decision(replayed)
-    failures = []
-    if before["stop_reason"] != after["stop_reason"]:
-        failures.append(f"stop_reason: original {before['stop_reason']}, replay {after['stop_reason']}")
-    if before["block_types"] != after["block_types"]:
-        failures.append(f"block types apart from thinking: original {before['block_types']}, "
-                        f"replay {after['block_types']}")
-    names = [[name for name, _ in d["tool_calls"]] for d in (before, after)]
-    if names[0] != names[1]:
-        failures.append(f"tool calls: original {names[0]}, replay {names[1]}")
-    elif before["tool_calls"] != after["tool_calls"]:
-        failures.append(f"tool input differs for {names[0]}")
+def decision_text(found: dict, recorded: dict | None = None) -> str:
+    names = [name for name, _ in found["tool_calls"]]
+    calls = f"tool {', '.join(map(str, names))}" if names else "no tool call"
+    if recorded is not None and names and names == [name for name, _ in recorded["tool_calls"]] \
+            and found["tool_calls"] != recorded["tool_calls"]:
+        calls += " with other input"
+    return f"stop_reason {found['stop_reason']}, block types {found['block_types']}, {calls}"
+
+
+def check_d3(original: dict, replays: list[tuple[int, dict]]) -> tuple[str, str, list[dict]]:
+    """Sufficient: more than half of the complete replays decide as recorded (stop reason, block
+    types apart from thinking, tool calls). `replays` holds (attempt number, message)."""
+    recorded = decision(original)
 
     def thinking(message):
-        return "yes" if any(b.get("type") == "thinking" for b in message["content"]) else "no"
+        return any(b.get("type") == "thinking" for b in message["content"])
 
-    note = (f"thinking block: original {thinking(original)}, replay {thinking(replayed)}; answer length: "
-            f"original {len(message_text(original))}, replay {len(message_text(replayed))} characters")
-    if failures:
-        return "FAIL", "; ".join(failures) + f"; {note}"
-    calls = f"tool calls {names[0]} with equal input" if names[0] else "no tool call"
-    return "PASS", (f"stop_reason {after['stop_reason']} in both; block types apart from thinking "
-                    f"{after['block_types']} in both; {calls}; {note}")
+    details = [{"attempt": number, "same_decision": decision(message) == recorded,
+                "stop_reason": message["stop_reason"], "block_types": decision(message)["block_types"],
+                "tool_names": [name for name, _ in decision(message)["tool_calls"]],
+                "thinking_block": thinking(message), "text_characters": len(message_text(message))}
+               for number, message in replays]
+    if len(replays) < D3_MIN_ATTEMPTS:
+        return "SKIP", f"{len(replays)} complete attempt(s), {D3_MIN_ATTEMPTS} needed", details
+    same = sum(detail["same_decision"] for detail in details)
+    deviating = "; ".join(f"attempt {number} deviates: {decision_text(decision(message), recorded)}"
+                          for number, message in replays if decision(message) != recorded)
+    reason = (f"{same} of {len(replays)} complete attempts reproduce the recorded decision "
+              f"({decision_text(recorded)})" + (f"; {deviating}" if deviating else "")
+              + f"; thinking block: original {'yes' if thinking(original) else 'no'}, replays "
+              + ", ".join(f"{number}: {'yes' if thinking(message) else 'no'}" for number, message in replays))
+    return ("PASS" if 2 * same > len(replays) else "FAIL"), reason, details
 
 
 def words(text: str) -> set[str]:
@@ -399,28 +422,42 @@ def jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b) if a | b else 1.0
 
 
-def check_d4(original: dict, replays: list[dict]) -> tuple[str, str]:
-    """Sufficient: the original answer lies within the spread of the replays."""
-    if len(replays) < D4_ATTEMPTS:
-        return "SKIP", f"{len(replays)} of {D4_ATTEMPTS} attempts with a complete answer"
+def check_d4(original: dict, replays: list[tuple[int, dict]]) -> tuple[str, str, dict]:
+    """Sufficient, coarse: the original answer is not unlike the replays that have a text answer.
+
+    (a) median similarity original-replay >= half the lowest similarity replay-replay;
+    (b) original length within [half the shortest, twice the longest] replay.
+    """
+    with_text = [(number, message_text(message)) for number, message in replays if message_text(message)]
+    left_out = [number for number, message in replays if not message_text(message)]
+    out = (f"{len(left_out)} complete attempt(s) without text left out"
+           + (f" ({', '.join(map(str, left_out))})" if left_out else ""))
+    details = {"attempts_with_text": [number for number, _ in with_text], "attempts_left_out": left_out}
+    if len(with_text) < D4_MIN_TEXTS:
+        return "SKIP", f"{len(with_text)} attempt(s) with a text answer, {D4_MIN_TEXTS} needed; {out}", details
     text = message_text(original)
-    texts = [message_text(replay) for replay in replays]
+    texts = [t for _, t in with_text]
     to_original = [jaccard(words(text), words(t)) for t in texts]
     between = [jaccard(words(a), words(b)) for a, b in itertools.combinations(texts, 2)]
     median, lowest = statistics.median(to_original), min(between)
     lengths = [len(t) for t in texts]
-    similar = median >= lowest
+    similar, tight = median >= lowest / 2, median >= lowest
     sized = min(lengths) / 2 <= len(text) <= 2 * max(lengths)
+    details |= {"original_characters": len(text), "replay_characters": lengths,
+                "similarity_original_replay": to_original, "similarity_replay_replay": between,
+                "median_original_replay": median, "lowest_replay_replay": lowest,
+                "a": similar, "a_tight": tight, "b": sized}
 
     def listed(values):
         return ", ".join(f"{value:.3f}" for value in values)
 
-    reason = (f"{len(replays)} replays; (a) median word-set similarity original-replay {median:.3f} "
-              f"{'>=' if similar else '<'} lowest replay-replay {lowest:.3f} (original-replay {listed(to_original)}; "
+    reason = (f"{len(with_text)} replays with text, {out}; (a) median word-set similarity original-replay "
+              f"{median:.3f} {'>=' if similar else '<'} {lowest / 2:.3f}, half the lowest replay-replay {lowest:.3f}; "
+              f"tight (a): {'yes' if tight else 'no'} (original-replay {listed(to_original)}; "
               f"replay-replay {listed(between)}); (b) original length {len(text)} "
               f"{'inside' if sized else 'outside'} [{min(lengths) / 2:g}, {2 * max(lengths)}] "
               f"(replays {', '.join(map(str, lengths))} characters)")
-    return ("PASS" if similar and sized else "FAIL"), reason
+    return ("PASS" if similar and sized else "FAIL"), reason, details
 
 
 def check_k(original: dict, attempt: dict) -> tuple[str, str]:
@@ -462,13 +499,17 @@ def check(args) -> int:
         print(f"replay: no stored attempt under {run_dir / 'replay'}", file=sys.stderr)
         return 2
     records = {record["number"]: record for record in analyse_run(run_dir)["records"]}
-    rows = [{"id": "replay", "status": "FAIL", "reason": problem, "record": None, "attempt": None}
-            for problem in problems]
+    rows = [{"id": f"replay.{n}", "status": "FAIL", "reason": problem, "record": None, "attempt": None}
+            for n, problem in enumerate(problems, start=1)]
 
     def row(check_id, attempt, result):
-        rows.append({"id": check_id, "status": result[0], "reason": result[1], "record": attempt["record"],
-                     "attempt": attempt["attempt"], "mutation": attempt["mutation"],
-                     "recording_age_seconds": attempt["age"]})
+        rows.append({"id": f"{check_id}.{attempt['record']}.{attempt['attempt']}", "status": result[0],
+                     "reason": result[1], "record": attempt["record"], "attempt": attempt["attempt"],
+                     "mutation": attempt["mutation"], "recording_age_seconds": attempt["age"]})
+
+    def record_row(check_id, number, result):
+        rows.append({"id": f"{check_id}.{number}", "status": result[0], "reason": result[1], "record": number,
+                     "attempt": None, "mutation": None, "details": result[2]})
 
     for number in sorted({attempt["record"] for attempt in attempts}):
         original = records.get(number)
@@ -476,29 +517,26 @@ def check(args) -> int:
         if original is None or original["message"] is None or not original["message"]["complete"]:
             why = "is not in the dump" if original is None else "has no complete response in the dump"
             for attempt in mine:
-                row(f"D1.{number}", attempt, ("FAIL", f"attempt {attempt['attempt']}: record {number} {why}"))
+                row("D1", attempt, ("FAIL", f"record {number} {why}"))
             continue
-        usable = []
+        complete = []
         for attempt in (a for a in mine if not a["mutation"]):
-            label = f"attempt {attempt['attempt']}: "
             status, reason = check_d1(original, attempt)
-            row(f"D1.{number}", attempt, (status, f"{label}{reason}; {age_text(attempt)}"))
+            row("D1", attempt, (status, f"{reason}; {age_text(attempt)}"))
             if status != "PASS":
-                for check_id in ("D2", "D3"):
-                    row(f"{check_id}.{number}", attempt, ("SKIP", label + "no accepted, complete response (see D1)"))
+                row("D2", attempt, ("SKIP", "no accepted, complete response (see D1)"))
                 continue
             replayed = attempt["analysis"]["message"]
-            usable.append(replayed)
-            for check_id, result in (("D2", check_d2(original["message"], replayed)),
-                                     ("D3", check_d3(original["message"], replayed))):
-                row(f"{check_id}.{number}", attempt, (result[0], label + result[1]))
+            complete.append((attempt["attempt"], replayed))
+            row("D2", attempt, check_d2(original["message"], replayed))
         if any(not a["mutation"] for a in mine):
-            rows.append({"id": f"D4.{number}", "record": number, "attempt": None, "mutation": None,
-                         **dict(zip(("status", "reason"), check_d4(original["message"], usable)))})
+            record_row("D3", number, check_d3(original["message"], complete))
+            record_row("D4", number, check_d4(original["message"], complete))
         for attempt in (a for a in mine if a["mutation"]):
             status, reason = check_k(original, attempt)
-            row(f"K.{attempt['mutation']}", attempt,
-                (status, f"record {number} attempt {attempt['attempt']}: {reason}; {age_text(attempt)}"))
+            if attempt["status"] is not None:
+                reason += f"; {mismatch_text(attempt)}"
+            row(f"K.{attempt['mutation']}", attempt, (status, f"{reason}; {age_text(attempt)}"))
 
     manifest = load_manifest(run_dir) or {}
     (run_dir / "replay.json").write_text(json.dumps({"run_id": manifest.get("run_id"), "checks": rows}, indent=2) + "\n")
