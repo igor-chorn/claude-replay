@@ -6,8 +6,11 @@
 
 Every prompt is one step. Step 1 is a fresh session; later steps resume it.
 Leaves logs/<run-id>/ with:
-    manifest.json  flows.mitm  streams/  mitmdump.log
+    manifest.json  flows.mitm  mitmdump.log
     steps/NN/stdout.jsonl  steps/NN/stderr.txt
+
+flows.mitm is the single source of truth: every request and response body is
+in it, as received (see CAPTURE_OPTIONS).
 
 claude runs in an empty directory <scratch-root>/<run-id>. Claude Code loads
 CLAUDE.md from every ancestor of its working directory, so that directory must
@@ -33,6 +36,9 @@ from mitmproxy import io as mitm_io
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+# Pass every body through as it arrives instead of buffering it (Claude Code
+# aborts a silent stream), and still keep the streamed bodies in the dump.
+CAPTURE_OPTIONS = ["--set", "stream_large_bodies=1", "--set", "store_streamed_bodies=true"]
 
 
 def utc_now() -> str:
@@ -139,8 +145,7 @@ def main() -> int:
     if leaks:
         print(f"run_case: {scratch} would inherit instruction files: {', '.join(leaks)}", file=sys.stderr)
         return 2
-    streams = run_dir / "streams"
-    for d in (scratch, streams, run_dir / "steps"):
+    for d in (scratch, run_dir / "steps"):
         d.mkdir(parents=True, exist_ok=False)
     flows_path = run_dir / "flows.mitm"
     ca = args.confdir / "mitmproxy-ca-cert.pem"
@@ -161,8 +166,7 @@ def main() -> int:
         "--listen-port", str(args.port),
         "--set", f"confdir={args.confdir}",
         "-w", str(flows_path),
-        "-s", str(TOOLS / "tee_sse.py"),
-        "--set", f"tee_dir={streams}",
+        *CAPTURE_OPTIONS,
     ]
     manifest = {
         "run_id": run_id,
@@ -174,7 +178,7 @@ def main() -> int:
         "scratch_dir": str(scratch),
         "mitmdump_argv": mitmdump_argv,
         # PWD and SHLVL are not passed by us: bash adds them when it runs viamitm
-        "claude_env_names": sorted([*child_env, "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PWD", "SHLVL"]),
+        "claude_env_names": sorted([*child_env, "HTTP_PROXY", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PWD", "SHLVL"]),
         "started_at": utc_now(),
         "steps": [],
     }

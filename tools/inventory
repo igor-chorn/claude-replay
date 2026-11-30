@@ -3,16 +3,18 @@
 
     uv run tools/inventory logs/<run-id>
 
-Prints structure only: no header values outside the safelist, no bodies.
-Exit code 1 if anything is unknown or inconsistent (see "Problems" at the end).
+Reads flows.mitm (requests and responses), mitmdump.log, manifest.json and the
+saved CLI output. Prints structure only: no header values outside the
+safelist, no bodies. Exit code 1 if anything is unknown, missing or
+inconsistent (see "Problems" at the end).
 """
 
 import argparse
 import collections
-import hashlib
 import json
 import re
 import sys
+import zlib
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -34,6 +36,12 @@ RULES = [
     ("feature_flags", API, "POST", r"/api/eval/sdk-[A-Za-z0-9]+"),
     ("client_config", API, "GET", r"/api/claude_cli/bootstrap"),
     ("client_config", API, "GET", r"/api/claude_code_penguin_mode"),
+    ("client_config", API, "GET", r"/api/claude_code_grove"),
+    ("client_config", API, "GET", r"/api/organizations/[^/]+/model_selector/cc"),
+    ("account", API, "GET", r"/api/oauth/profile"),
+    ("account", API, "GET", r"/api/oauth/account/settings"),
+    ("account", API, "GET", r"/api/oauth/organizations/[^/]+/referral/eligibility"),
+    ("skill_registry", API, "GET", r"/api/oauth/organizations/[^/]+/skills/list-skills"),
     ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/plugins/list-plugins"),
     ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/marketplaces"),
     ("mcp_registry", API, "GET", r"/v1/mcp_servers"),
@@ -52,6 +60,17 @@ KNOWN_SSE_EVENTS = {
 KNOWN_BLOCK_TYPES = {"text", "thinking", "redacted_thinking", "tool_use"}
 KNOWN_DELTA_TYPES = {"text_delta", "thinking_delta", "signature_delta", "input_json_delta"}
 USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+
+# mitmdump.log: lines that are expected in every run. A log record starts with
+# "[time]", optionally followed by "[client address]"; the other lines are the
+# flow summaries printed by mitmdump itself.
+LOG_RECORD = re.compile(r"\[\d\d:\d\d:\d\d\.\d+\](\[[^\]]*\])? (.*)")
+LOG_ROUTINE = re.compile(
+    r"client (dis)?connect|server (dis)?connect .*|Streaming (response from|request to) \S+|"
+    r"HTTP\(S\) proxy listening at \S+"
+)
+LOG_FLOW_SUMMARY = re.compile(r"\S+:\d+: [A-Z]+ \S+( HTTP/\S+)?|\s+<< .*")
+TLS_FAILURE = re.compile(r"Client TLS handshake failed\.(?:.*? for ([^\s,]+))?")
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
@@ -104,6 +123,20 @@ def parse_sse(data: bytes) -> list[tuple[str, str]]:
     return events
 
 
+def decompress(body: bytes, content_encoding: str) -> bytes:
+    """Strict decoding: mitmproxy's own gzip decoder returns partial data for a truncated stream."""
+    if content_encoding != "gzip":
+        return encoding.decode(body, content_encoding)
+    try:
+        unpacker = zlib.decompressobj(wbits=31)
+        out = unpacker.decompress(body)
+    except zlib.error as e:
+        raise ValueError(str(e)) from None
+    if not unpacker.eof or unpacker.unused_data:
+        raise ValueError("gzip stream is truncated or has trailing data")
+    return out
+
+
 def usage_numbers(usage) -> dict:
     if not isinstance(usage, dict):
         return {}
@@ -118,6 +151,8 @@ def summarize_sse(data: bytes, problems: list[str], label: str) -> dict:
     except ValueError as e:
         problems.append(f"{label}: SSE stream is not UTF-8 ({e.reason})")
         return out
+    if not events or events[-1][0] != "message_stop":
+        problems.append(f"{label}: SSE stream does not reach message_stop")
     if data and not data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").endswith(b"\n\n"):
         problems.append(f"{label}: SSE stream does not end with a complete event")
     for name, payload in events:
@@ -190,17 +225,22 @@ def summarize_request(body: bytes, problems: list[str], label: str) -> dict | No
     }
 
 
-def read_sidecar(path: Path) -> dict:
-    info = {"chunks": 0, "end": None, "content_encoding": ""}
-    for line in path.read_text().splitlines():
-        rec = json.loads(line)
-        if rec["event"] == "chunk":
-            info["chunks"] += 1
-        elif rec["event"] == "start":
-            info["content_encoding"] = rec.get("content_encoding", "")
-        elif rec["event"] == "end":
-            info["end"] = rec
-    return info
+def read_proxy_log(path: Path) -> tuple[collections.Counter, collections.Counter]:
+    """TLS handshake failures per host, and every other line that is not routine."""
+    tls, other = collections.Counter(), collections.Counter()
+    for line in path.read_text(errors="replace").splitlines():
+        record = LOG_RECORD.fullmatch(line)
+        if record is None:
+            if line.strip() and not LOG_FLOW_SUMMARY.fullmatch(line):
+                other[line.strip()] += 1
+            continue
+        message = record.group(2)
+        failure = TLS_FAILURE.match(message)
+        if failure:
+            tls[re.sub(r":\d+$", "", failure.group(1) or "?")] += 1
+        elif not LOG_ROUTINE.fullmatch(message):
+            other[message] += 1
+    return tls, other
 
 
 def read_cli(run_dir: Path, problems: list[str]) -> dict:
@@ -275,15 +315,13 @@ def main(argv=None) -> int:
     groups = collections.defaultdict(lambda: {"n": 0, "req": 0, "resp": 0, "headers": set(),
                                              "safe": collections.defaultdict(set)})
     inference = []
-    seen_ids = set()
     with open(flows_path, "rb") as f:
         flows = list(mitm_io.FlowReader(f).stream())
 
     for idx, flow in enumerate(flows, start=1):
         label = f"flow {idx}"
-        seen_ids.add(flow.id)
         if not isinstance(flow, http.HTTPFlow):
-            rows.append((idx, "UNKNOWN", type(flow).__name__, "-", "-", "-", 0, "-", 0, "-", 0, "-"))
+            rows.append((idx, "UNKNOWN", type(flow).__name__, "-", "-", "-", 0, "-", "-", 0, "-"))
             problems.append(f"{label}: UNKNOWN flow type {type(flow).__name__}")
             continue
         req, resp = flow.request, flow.response
@@ -294,27 +332,10 @@ def main(argv=None) -> int:
             problems.append(f"{label}: UNKNOWN endpoint {req.method} {host}{path.split('?')[0]}")
         req_body = req.raw_content or b""
 
-        sse_path = run_dir / "streams" / f"{flow.id}.sse"
-        sidecar_path = run_dir / "streams" / f"{flow.id}.chunks.jsonl"
-        streamed = sidecar_path.is_file()
-        chunks, body, body_encoding = 0, b"", ""
+        body, body_encoding = b"", ""
         if resp is not None:
             body = resp.raw_content or b""
             body_encoding = resp.headers.get("content-encoding", "")
-        if streamed:
-            side = read_sidecar(sidecar_path)
-            chunks = side["chunks"]
-            body = sse_path.read_bytes() if sse_path.is_file() else b""
-            body_encoding = side["content_encoding"]
-            end = side["end"]
-            if not sse_path.is_file():
-                problems.append(f"{label}: sidecar without stream file")
-            elif end is None or end.get("reason") != "eof":
-                problems.append(f"{label}: stream did not end cleanly ({end and end.get('reason')})")
-            elif end["total"] != len(body) or end["sha256"] != hashlib.sha256(body).hexdigest():
-                problems.append(f"{label}: stream file does not match the size/sha256 in its sidecar")
-        elif resp is not None and resp.headers.get("content-type", "").startswith("text/event-stream"):
-            problems.append(f"{label}: event-stream response without a tee file")
         if resp is None:
             reason = flow.error.msg if flow.error else "incomplete"
             (problems if cls in MUST_COMPLETE else notes).append(f"{label}: {cls} flow has no response ({reason})")
@@ -324,7 +345,7 @@ def main(argv=None) -> int:
             duration = f"{resp.timestamp_end - req.timestamp_start:.2f}"
         ctype = resp.headers.get("content-type", "-") if resp is not None else "-"
         rows.append((idx, cls, req.method, host, path, resp.status_code if resp is not None else "-",
-                     len(req_body), ctype, len(body), yesno(streamed), chunks, duration))
+                     len(req_body), ctype, body_encoding or "-", len(body), duration))
 
         g = groups[(cls, host, path.split("?")[0])]
         g["n"] += 1
@@ -341,11 +362,14 @@ def main(argv=None) -> int:
                      "request_class": req.headers.get("x-claude-code-request-class", "-"),
                      "content_encoding": body_encoding or "-"}
             if resp is not None:
-                try:
-                    decoded = encoding.decode(body, body_encoding) if body_encoding else body
-                except ValueError:
-                    decoded = None
-                    problems.append(f"{label}: cannot decode content-encoding {body_encoding!r}")
+                decoded = None
+                if not body:
+                    problems.append(f"{label}: inference response body is missing")
+                else:
+                    try:
+                        decoded = decompress(body, body_encoding) if body_encoding else body
+                    except ValueError:
+                        problems.append(f"{label}: inference response body does not decompress ({body_encoding})")
                 if decoded is None:
                     pass
                 elif ctype.startswith("text/event-stream"):
@@ -367,14 +391,8 @@ def main(argv=None) -> int:
                     }
             inference.append(entry)
 
-    streams_dir = run_dir / "streams"
-    if streams_dir.is_dir():
-        for p in sorted(streams_dir.iterdir()):
-            if p.name.split(".")[0] not in seen_ids:
-                problems.append(f"stream file {p.name} belongs to no flow in the dump")
-
     print(f"\n== Flows ({len(rows)}) ==")
-    print("  # class           method host path status req_bytes resp_content_type resp_bytes streamed chunks seconds")
+    print("  # class           method host path status req_bytes resp_content_type resp_encoding resp_bytes seconds")
     for r in rows:
         print(f"{r[0]:>3} {r[1]:<15} " + " ".join(str(x) for x in r[2:]))
 
@@ -447,6 +465,20 @@ def main(argv=None) -> int:
             print(f"result usage equals that sum: {yesno(r['usage'] == summed)}")
     not_in_cli = [i for i in sse_by_id if i not in cli["messages"]]
     print(f"/v1/messages responses whose id is not in the CLI output: {len(not_in_cli)}")
+
+    print("\n== mitmdump log ==")
+    log_path = run_dir / "mitmdump.log"
+    if log_path.is_file():
+        tls, other = read_proxy_log(log_path)
+        print(f"TLS handshake failures: {sum(tls.values())}")
+        for host, n in sorted(tls.items()):
+            print(f"  {host} x{n}")
+            problems.append(f"TLS handshake failure for {host} x{n}: traffic that is not in the dump")
+        print(f"other lines that are not routine: {sum(other.values())}")
+        for line, n in sorted(other.items()):
+            print(f"  x{n} {UUID_RE.sub('<uuid>', line)[:300]}")
+    else:
+        problems.append("mitmdump.log is missing")
 
     print(f"\n== Notes ({len(notes)}) ==")
     for n in notes:

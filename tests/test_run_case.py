@@ -3,9 +3,11 @@ import os
 import subprocess
 import sys
 
-from conftest import MITMDUMP, SSE_EVENTS, TOOLS, free_port
+from mitmproxy import io as mitm_io
 
-ENV_NAMES = ["HOME", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "PWD", "SHLVL"]
+from conftest import CAPTURE_OPTIONS, MITMDUMP, SSE_EVENTS, TOOLS, free_port
+
+ENV_NAMES = ["HOME", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "PWD", "SHLVL"]
 
 # Stand-in for the claude binary: the prompt is the URL to call. It reports its
 # environment and arguments on stderr and talks to the local test server
@@ -88,5 +90,8 @@ def test_run_case_with_fake_claude(tmp_path, confdir, sse_server):
     stdout = (run / "steps" / "01" / "stdout.jsonl").read_text().splitlines()
     assert json.loads(stdout[-1])["result"] == str(len(b"".join(SSE_EVENTS)))
     assert manifest["scratch_entries_left"] == 0 and not (tmp_path / "scratch" / run.name).exists()
-    assert len(list((run / "streams").glob("*.sse"))) == 2
-    assert (run / "flows.mitm").stat().st_size > 0
+    assert sorted(p.name for p in run.iterdir()) == ["flows.mitm", "manifest.json", "mitmdump.log", "steps"]
+    assert manifest["mitmdump_argv"][-4:] == CAPTURE_OPTIONS and "-s" not in manifest["mitmdump_argv"]
+    with open(run / "flows.mitm", "rb") as f:
+        bodies = [flow.response.raw_content for flow in mitm_io.FlowReader(f).stream()]
+    assert bodies == [b"".join(SSE_EVENTS)] * 2

@@ -113,17 +113,17 @@ Class names in backticks are the labels used by `tools/inventory`.
 
 ## F-008 — The inference response is a gzip-encoded SSE stream; other responses are br-encoded or plain
 - Observed: 2026-11-27, Claude Code 2.1.332, auth kind oauth
-- Evidence: logs/20261127T144857Z-A1/streams/*.chunks.jsonl, flows.mitm
+- Evidence: logs/20261130T100743Z-A1/flows.mitm (same in the 2026-11-27 recordings)
 - Detail: inference response: `content-type: text/event-stream; charset=utf-8`,
-  `content-encoding: gzip`, 763 body bytes delivered in 3 chunks (823 bytes / 4 chunks
-  in the other run). The tee file therefore holds compressed bytes and must be
-  decompressed before parsing. JSON responses of `api.anthropic.com` are `br`-encoded;
-  the MCP SSE responses are not encoded.
+  `content-encoding: gzip`, 760 body bytes (763 and 823 in the earlier runs). The
+  stored body is therefore compressed and must be decompressed before parsing.
+  JSON responses of `api.anthropic.com` are `br`-encoded, one (`model_selector`) is
+  gzip; the MCP SSE responses are not encoded.
 - Affects: T1, T3
 
 ## F-009 — SSE event, block and delta types seen in A1
 - Observed: 2026-11-27, Claude Code 2.1.332, auth kind oauth
-- Evidence: logs/20261127T144857Z-A1/streams/
+- Evidence: logs/20261130T100743Z-A1/flows.mitm (same in the 2026-11-27 recordings)
 - Detail: events `message_start` 1, `content_block_start` 1, `content_block_delta` 2–5,
   `content_block_stop` 1, `message_delta` 1, `message_stop` 1, `ping` 1. One content
   block of type `text`, deltas of type `text_delta` only; no thinking block although
@@ -132,7 +132,7 @@ Class names in backticks are the labels used by `tools/inventory`.
 
 ## F-010 — CLI message id is in the SSE stream; CLI per-message usage equals `message_start` usage, CLI result usage equals final SSE usage
 - Observed: 2026-11-27, Claude Code 2.1.332, auth kind oauth
-- Evidence: logs/20261127T144857Z-A1/steps/01/stdout.jsonl, streams/ (same result in logs/20261127T144452Z-A1)
+- Evidence: logs/20261130T100743Z-A1/steps/01/stdout.jsonl, flows.mitm (same result in all recordings)
 - Detail: the one `assistant` event's `message.id` equals the id in SSE `message_start`.
   Its `usage` equals the usage in `message_start` (`output_tokens` 4), not the final
   one (`output_tokens` 13 from `message_delta`). The `result` event's usage equals the
@@ -172,3 +172,71 @@ Class names in backticks are the labels used by `tools/inventory`.
   72 kB) but the flow ends with "Client disconnected" and has no response. A complete
   log can therefore contain response-less flows of class `telemetry`.
 - Affects: P1
+
+Entries from here on: capture without an addon (task 002), mitmproxy 12.3.1 with
+`stream_large_bodies=1` and `store_streamed_bodies=true`.
+
+## F-015 — `stream_large_bodies=1` streams request bodies too, and the stored request body is complete
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T100743Z-A1/mitmdump.log, flows.mitm; offline: tests/test_capture.py
+- Detail: the proxy log has "Streaming request to <host>." for all 9 requests that
+  have a body and "Streaming response from <host>." for all 21 responses. The stored
+  inference request body is 70,444 bytes, equal to its `content-length`, valid JSON,
+  and the same size as in the last task 001 recording. Offline, a 100 kB random
+  request body is stored byte-for-byte.
+- Affects: T1
+
+## F-016 — A streamed response body is stored as received (gzip); mitmdump decodes it only when showing it
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T100743Z-A1/flows.mitm
+- Detail: the stored inference response is 760 bytes of gzip, complete to its
+  end-of-stream marker, 1,746 bytes after decompression, last event `message_stop`.
+  `mitmdump -nr --flow-detail N`: 0 prints nothing; 1 the request line, status and
+  stored size; 2 adds headers (the auth header value included); 3 adds bodies,
+  decompressed and pretty-printed, cut at a line limit with "(cut off)"; 4 the same
+  without the cut. mitmweb shows the body decompressed as well. Without
+  `store_streamed_bodies` level 1 printed "(content missing)" (task 001).
+- Affects: T1
+
+## F-017 — mitmproxy's gzip decoder returns partial data for a truncated stream instead of failing
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: tests/test_inventory.py (synthetic)
+- Detail: `mitmproxy.net.encoding.decode` applied to a gzip body with its last 20
+  bytes removed returns the decodable prefix and raises nothing. A check that a
+  stream "decompresses without error" needs a strict decoder; `tools/inventory`
+  uses zlib directly and requires the end-of-stream marker and no trailing bytes.
+- Affects: T1
+
+## F-018 — What mitmdump logs for a TLS handshake failure
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: tests/test_capture.py (provoked offline); none in any A1 recording
+- Detail: client rejects the CA: "Client TLS handshake failed. The client does not
+  trust the proxy's certificate for <host> (<alert name>)". Client hangs up during
+  the handshake: "Client TLS handshake failed. The client disconnected during the
+  handshake. If this happens consistently for <host>:<port>, this may indicate that
+  the client does not trust the proxy's certificate." Each log record starts with
+  `[time]` and usually `[client address]`. Written to a file, the log has no level
+  markers, so a warning cannot be told from an info line by level.
+- Affects: P1
+
+## F-019 — The set of non-inference requests differs from run to run: 22 requests in one run, 16 in the next
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T100743Z-A1 (22 flows, 10:07 UTC) vs logs/manual (16 flows, 10:11 UTC) and both 2026-11-27 recordings (16)
+- Detail: the 10:07 run made 6 extra `GET` requests to `api.anthropic.com`:
+  `/api/oauth/profile`, `/api/oauth/account/settings`,
+  `/api/oauth/organizations/<uuid>/referral/eligibility` (class `account`);
+  `/api/claude_code_grove`, `/api/organizations/<uuid>/model_selector/cc`
+  (`client_config`); `/api/oauth/organizations/<uuid>/skills/list-skills`
+  (`skill_registry`). The run four minutes later made none of them. The inference
+  request is the same size in all three runs.
+- Affects: P1 (the class table has to cover requests that appear only in some runs)
+
+## F-020 — Apart from F-019, the addon-free recording does not differ from the task 001 recording
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T100743Z-A1, logs/manual vs logs/20261127T144857Z-A1
+- Detail: same inference request size, header names and `anthropic-beta` value; same
+  SSE event types; same relation between CLI and SSE ids and usage (F-010); the
+  Datadog request is again cut off at exit (F-014). All requests are `https`, so
+  setting `HTTP_PROXY` caught nothing new. The proxy log now has a "Streaming ..."
+  line for almost every body, not only for SSE responses.
+- Affects: P1, T1

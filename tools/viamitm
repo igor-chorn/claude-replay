@@ -30,5 +30,6 @@ shift $((OPTIND - 1))
 
 exec env \
     HTTPS_PROXY="http://127.0.0.1:$port" \
+    HTTP_PROXY="http://127.0.0.1:$port" \
     NODE_EXTRA_CA_CERTS="$ca" \
     "$@"

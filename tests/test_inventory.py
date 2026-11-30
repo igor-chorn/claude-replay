@@ -1,4 +1,4 @@
-import hashlib
+import gzip
 import json
 import subprocess
 import sys
@@ -15,6 +15,19 @@ BODY_SENTINEL = "SENTINEL-SYSTEM-PROMPT-TEXT"
 USER_ID = "user_SENTINEL_ACCOUNT"
 USAGE_START = {"input_tokens": 3, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 20, "output_tokens": 1}
 USAGE_FINAL = USAGE_START | {"output_tokens": 5}
+ROUTINE_LOG = """\
+[14:48:58.321] HTTP(S) proxy listening at 127.0.0.1:8080.
+[14:48:59.100][127.0.0.1:43602] client connect
+[14:48:59.200][127.0.0.1:43602] server connect api.anthropic.com:443 (192.0.2.10:443)
+[14:48:59.300][127.0.0.1:43602] Streaming request to api.anthropic.com.
+[14:48:59.400][127.0.0.1:43602] Streaming response from api.anthropic.com.
+127.0.0.1:43602: POST https://api.anthropic.com/v1/messages?beta=true
+              << 200 OK 763b
+127.0.0.1:43610: POST https://api.anthropic.com/api/event_logging/v2/batch
+ << Client disconnected.
+[14:49:00.000][127.0.0.1:43602] server disconnect api.anthropic.com:443 (192.0.2.10:443)
+[14:49:00.100][127.0.0.1:43602] client disconnect
+"""
 
 
 def sse(*events) -> bytes:
@@ -55,9 +68,9 @@ def make_flow(host: str, method: str, path: str, body: bytes = b"", content_type
     return flow
 
 
-def make_run(tmp_path, stream: bytes, extra_flows=()):
+def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log=ROUTINE_LOG):
+    """A run directory whose inference response body is `stream`, stored as given."""
     run = tmp_path / "run"
-    (run / "streams").mkdir(parents=True)
     (run / "steps" / "01").mkdir(parents=True)
     request = {
         "model": "claude-test", "max_tokens": 100, "stream": True,
@@ -70,19 +83,14 @@ def make_run(tmp_path, stream: bytes, extra_flows=()):
     }
     flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
                      json.dumps(request).encode(), "text/event-stream")
+    if content_encoding:
+        flow.response.headers["content-encoding"] = content_encoding
+    flow.response.raw_content = stream
     with open(run / "flows.mitm", "wb") as f:
         writer = mitm_io.FlowWriter(f)
         for fl in (flow, *extra_flows):
             writer.add(fl)
-
-    (run / "streams" / f"{flow.id}.sse").write_bytes(stream)
-    records = [
-        {"event": "start", "flow_id": flow.id, "t_ns": 1, "content_type": "text/event-stream", "content_encoding": ""},
-        {"event": "chunk", "t_ns": 2, "offset": 0, "len": len(stream)},
-        {"event": "end", "reason": "eof", "t_ns": 3, "total": len(stream),
-         "sha256": hashlib.sha256(stream).hexdigest()},
-    ]
-    (run / "streams" / f"{flow.id}.chunks.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (run / "mitmdump.log").write_text(log)
 
     cli = [
         {"type": "system", "subtype": "init", "session_id": "SENTINEL-SESSION"},
@@ -107,6 +115,7 @@ def test_classifies_synthetic_run(tmp_path):
     out = done.stdout
     assert done.returncode == 0, out + done.stderr
     assert "inference       POST api.anthropic.com /v1/messages?beta=true 200" in out
+    assert "TLS handshake failures: 0" in out and "other lines that are not routine: 0" in out
     assert "UNKNOWN flows: 0" in out
     assert "request: model=claude-test stream=True system=2 blocks messages=1 tools=0" in out
     assert "cache_control markers: messages x0, system x1, tools x0" in out
@@ -166,13 +175,44 @@ def test_fails_on_unknown_sse_event_and_block(tmp_path):
     assert "unknown content block type 'hologram'" in done.stdout
 
 
-def test_fails_on_truncated_stream_file(tmp_path):
-    run = make_run(tmp_path, good_stream())
-    (sse_file,) = (run / "streams").glob("*.sse")
-    sse_file.write_bytes(sse_file.read_bytes()[:-10])
-    done = inventory(run)
-    assert done.returncode == 1
-    assert "does not match the size/sha256" in done.stdout
+def test_gzip_stream_is_read_from_the_dump(tmp_path):
+    done = inventory(make_run(tmp_path, gzip.compress(good_stream()), content_encoding="gzip"))
+    assert done.returncode == 0, done.stdout
+    assert "stop_reason=end_turn content-encoding=gzip" in done.stdout
+    assert "in_sse=yes" in done.stdout
+
+
+def test_fails_on_truncated_or_missing_response_body(tmp_path):
+    packed = gzip.compress(good_stream())
+    cut_gzip = inventory(make_run(tmp_path / "a", packed[:-20], content_encoding="gzip"))
+    assert cut_gzip.returncode == 1
+    assert "! flow 1: inference response body does not decompress (gzip)" in cut_gzip.stdout
+
+    cut_plain = inventory(make_run(tmp_path / "b", good_stream()[:-40]))
+    assert cut_plain.returncode == 1
+    assert "! flow 1: SSE stream does not reach message_stop" in cut_plain.stdout
+
+    missing = inventory(make_run(tmp_path / "c", b""))
+    assert missing.returncode == 1
+    assert "! flow 1: inference response body is missing" in missing.stdout
+
+
+def test_tls_failures_and_other_log_lines_are_listed(tmp_path):
+    tls_line = ("[14:48:59.500][127.0.0.1:43700] Client TLS handshake failed. The client does not trust "
+                "the proxy's certificate for hidden.example.com (tlsv1 alert unknown ca)\n")
+    failed = inventory(make_run(tmp_path / "a", good_stream(), log=ROUTINE_LOG + tls_line * 2))
+    assert failed.returncode == 1
+    assert "TLS handshake failures: 2\n  hidden.example.com x2" in failed.stdout
+    assert "! TLS handshake failure for hidden.example.com x2" in failed.stdout
+
+    odd_line = "[14:48:59.500][127.0.0.1:43700] error establishing server connection: [Errno -2] Name or service not known\n"
+    listed = inventory(make_run(tmp_path / "b", good_stream(), log=ROUTINE_LOG + odd_line))
+    assert listed.returncode == 0, listed.stdout
+    assert "other lines that are not routine: 1\n  x1 error establishing server connection" in listed.stdout
+
+    no_log = make_run(tmp_path / "c", good_stream())
+    (no_log / "mitmdump.log").unlink()
+    assert "! mitmdump.log is missing" in inventory(no_log).stdout
 
 
 def test_classify_and_sanitize_units():
@@ -184,6 +224,9 @@ def test_classify_and_sanitize_units():
     assert inv.classify("POST", "http-intake.logs.us5.datadoghq.com", "/api/v2/logs") == "telemetry"
     assert inv.classify("GET", "api.githubcopilot.com", "/mcp/") == "mcp"
     assert inv.classify("DELETE", "api.githubcopilot.com", "/mcp/") == "UNKNOWN"
+    assert inv.classify("GET", "api.anthropic.com", "/api/oauth/organizations/abc/skills/list-skills") == "skill_registry"
+    assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile") == "account"
+    assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile/extra") == "UNKNOWN"
     assert inv.sanitize_path("/api/eval/sdk-AbCdEfGhIjKlMnOp") == "/api/eval/<id>"
     assert inv.sanitize_path("/api/claude_code_penguin_mode") == "/api/claude_code_penguin_mode"
     assert inv.sanitize_path("/a/123e4567-e89b-12d3-a456-426614174000/b?beta=true&limit=1000&q=me@x.y") \
