@@ -5,7 +5,8 @@
     uv run tools/verify logs/<run-id>
 
 Rows: P1 and T1 for the run, P2.<step> and T3.<step> for every step,
-T2.0 for the first record of every chain (rule R0), T2.<n> for every pair of
+T2.0 for the first record of every chain (rule R0; R5 and the data_flow part
+of R0 apply only to a chain whose requests carry data_flow), T2.<n> for every pair of
 consecutive records of a chain. Each row is PASS,
 FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
 per difference that no allow-list rule covers. The same goes to
@@ -23,7 +24,8 @@ from mitmproxy import http
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rundata import (  # noqa: E402
-    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, chain_start_problems, compare_pair, flow_class, load_manifest,
+    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, chain_start_problems, compare_pair, data_flow_count, flow_class,
+    load_manifest,
     message_text, read_proxy_log, sanitize_path, sha256, usage_numbers,
 )
 
@@ -198,13 +200,15 @@ def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
     for chain in chains:
         first = chain["records"][0]
         head = f"chain {chain['id']} starts at flow {first['flow']} (step {first['step']})"
-        problems = chain_start_problems(first)
+        problems = chain_start_problems(chain["records"])
         if problems:
             rows.append({"id": "T2.0", "status": "FAIL", "reason": f"{head}: R0 violated: " + "; ".join(problems)})
         else:
+            ids = ("previous_message_ids empty" if data_flow_count(chain["records"])
+                   else "no data_flow in the chain (R5 not applicable)")
             rows.append({"id": "T2.0", "status": "PASS", "reason": (
-                f"{head}: no cc_prev_req in the billing line, previous_message_id null, previous_message_ids "
-                f"empty; rules applied: R0 x1")})
+                f"{head}: no cc_prev_req in the billing line, previous_message_id null, {ids}; "
+                f"rules applied: R0 x1")})
     pairs = [(chain, a, b) for chain in chains for a, b in zip(chain["records"], chain["records"][1:])]
     for number, (chain, previous, following) in enumerate(pairs, start=1):
         pair = compare_pair(chain["records"], chain["records"].index(following))
@@ -218,6 +222,8 @@ def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
                          for m in pair["tail"]) or "nothing"
         applied = "rules applied: " + (", ".join(f"{rule} x{n}" for rule, n in sorted(pair["rules"].items()))
                                        or "none")
+        if not pair["r5_applies"]:
+            applied += "; R5 not applicable (no data_flow in the chain)"
         if uncovered:
             stop = pair["prefix_stops_at"]
             prefix = (f"expected prefix of {pair['prefix_messages']} messages stops matching at messages[{stop}]"

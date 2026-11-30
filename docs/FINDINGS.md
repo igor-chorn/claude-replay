@@ -595,3 +595,97 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   from the single auth header name `x-api-key`; `claude -p --safe-mode` used the key
   from `ANTHROPIC_API_KEY` although the subscription login was present in `HOME`.
 - Affects: P2, D3, D4
+
+## F-048 — D1: the API accepts a byte-exact replay sent with three recorded headers, our own user-agent and the key — 15 of 15
+- Observed: 2026-11-30, Claude Code 2.1.332 (recording), auth kind api_key, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5/replay/00{1..5}/0{1..3}/attempt.json, replay.json
+- Detail: every record 1–5 was replayed three times. All 15 answers: HTTP 200,
+  `text/event-stream`, a stream that runs to `message_stop`, no `error` event, no unknown
+  event, block or delta type, model `claude-fable-5-2` as recorded. Sent: the recorded
+  body unchanged (55,811 to 62,651 bytes), path `/v1/messages?beta=true`, and exactly
+  `content-type`, `anthropic-version`, `anthropic-beta` (the recorded 16 values),
+  `user-agent: claude-replay/0.1.0`, `x-api-key`, plus `host` and `content-length`. No
+  `x-claude-code-*`, `x-app`, `x-stainless-*` or `anthropic-dangerous-direct-browser-access`
+  header was needed, and the billing line, `metadata`, `diagnostics`, `thread`,
+  `context_management` and the role-`system` message in the body were accepted as they
+  are. The recording was 1,583 to 1,700 s (26 to 28 minutes) old. No 429 or 529 occurred.
+- Affects: D1
+
+## F-049 — D2: the input-side total of every replay equals the original's; the first replay of a record repeats even the cache split
+- Observed: 2026-11-30, auth kind api_key, recording 26–28 minutes old
+- Evidence: logs/20261130T145733Z-A1-A5/replay.json
+- Detail: totals (input + cache creation + cache read), equal in all 15 attempts:
+  record 1 18,932; 2 19,480; 3 20,354; 4 20,547; 5 20,810. Split as input / creation /
+  read, original then attempts 1, 2, 3. Record 1: 2/6,968/11,962 — 2/6,968/11,962,
+  2/0/18,930, 2/0/18,930. Record 2: 2/4,800/14,678 — 2/4,800/14,678, 2/0/19,478,
+  2/0/19,478. Record 3: 4/1,389/18,961 — 4/1,389/18,961, 4/0/20,350, 4/0/20,350.
+  Record 4: 4/193/20,350 — 4/193/20,350, 4/0/20,543, 4/0/20,543. Record 5:
+  4/263/20,543 — 4/6,128/14,678, 4/0/20,806, 4/0/20,806. Records 1–4 were replayed in
+  order, each three times in a row: attempt 1 has exactly the original's split, attempts
+  2 and 3 create nothing and read everything. Record 5, attempt 1 was sent before any
+  replay of records 2–4 existed and read 14,678, the amount request 2 reads (F-046);
+  the 11,962 tokens that request 1 reads were still cached 26 minutes after the
+  recording, the 6,968 it wrote were not.
+- Affects: D2
+
+## F-050 — D3: 14 of 15 replays decide as recorded; one replay of record 5 answers with a tool call instead of text
+- Observed: 2026-11-30, auth kind api_key
+- Evidence: logs/20261130T145733Z-A1-A5/replay.json, replay/005/01/response.body (block types and key names only)
+- Detail: original and replay, all three attempts of records 1–4 and attempts 2 and 3
+  of record 5: `stop_reason` `end_turn`, block types apart from thinking `text`, no
+  tool call. Record 5 (case A5), attempt 1: `stop_reason` `tool_use`, blocks `thinking`
+  then `tool_use` with tool name `Bash` (input keys `command`, `description`, 2,166
+  characters of JSON), no text block; output 2,890 tokens. It is the same request body
+  as attempts 2 and 3. It was the second replay sent in the session and the only one of
+  the 15 with a cache split unlike both patterns of F-049.
+- Affects: D3
+
+## F-051 — D4 numbers: answer lengths and word-set similarities for the five records
+- Observed: 2026-11-30, auth kind api_key
+- Evidence: logs/20261130T145733Z-A1-A5/replay.json (lengths and similarities only)
+- Detail: characters, original then replays 1–3; similarity original–replay; replay–replay.
+  Record 1: 32 — 38, 38, 32; 0.667, 0.667, 1.000; 1.000, 0.667, 0.667 → PASS.
+  Record 2: 2,008 — 1,955, 1,979, 2,030; 0.596, 0.629, 0.688; 0.649, 0.652, 0.662 →
+  FAIL (a): median 0.629 below the lowest replay pair 0.649. Record 3: 484 — 451, 466,
+  486; 0.605, 0.610, 0.970; 0.966, 0.584, 0.590 → PASS. Record 4: 523 — 562, 561, 557;
+  0.767, 0.743, 0.697; 0.942, 0.763, 0.811 → FAIL (a): median 0.743 below 0.763.
+  Record 5: 4,226 — 0, 4,463, 3,765; 0.000, 0.409, 0.482; 0.000, 0.000, 0.452 → PASS,
+  but only because the tool-call replay of F-050 has no text: its similarity 0 is the
+  lowest replay pair. Condition (b), length, holds for every record. Share of Cyrillic
+  letters in the answers of record 4 (case A4): 96% in the original and in each of the
+  three replays; 0% in every answer of the other records.
+- Affects: D4
+
+## F-052 — Thinking in replays: present or absent independently of the original; the recorded signature in request 5 is accepted
+- Observed: 2026-11-30, auth kind api_key, recording 26–29 minutes old
+- Evidence: logs/20261130T145733Z-A1-A5/replay/*/*/response.body (block types and lengths only)
+- Detail: thinking block in the response, original / attempts 1, 2, 3 — records 1–3:
+  no / no, no, no. Record 4: yes / no, no, yes. Record 5: yes / yes, yes, yes. Every
+  thinking block has an empty text and a signature (988 to 7,172 characters; originals
+  1,020 and 3,852). Request 5 is the only one that carries a thinking block in its
+  `messages` (the echo of response 4, F-036). The four requests sent with that block —
+  three unmutated and `halve-system-message` — were answered with 200.
+- Affects: D1, D3
+
+## F-053 — K online: both damaged requests are accepted with 200 and counted with another input total
+- Observed: 2026-11-30, auth kind api_key
+- Evidence: logs/20261130T145733Z-A1-A5/replay/005/04, 05 (attempt.json, usage only)
+- Detail: record 5, original total 20,810. `drop-last-exchange` (body 60,529 bytes
+  instead of 62,651): 200, total 20,544 (4 / 190 / 20,350), `end_turn`, thinking and a
+  text of 4,521 characters. `halve-system-message` (56,404 bytes): 200, total 18,589
+  (4 / 3,907 / 14,678), `end_turn`, thinking and a text of 4,605 characters. Neither
+  was rejected. `drop-last-exchange` removes the very message that holds the echoed
+  thinking block; `halve-system-message` keeps that block and its signature while the
+  text before it changes, and its answer has one response header that no other attempt
+  and no recorded response has: `anthropic-thinking-prefix-mismatch`.
+- Affects: K
+
+## F-054 — Replay responses compared with the recorded ones, and what the 17 requests used
+- Observed: 2026-11-30, auth kind api_key
+- Evidence: logs/20261130T145733Z-A1-A5/replay/*/*/attempt.json
+- Detail: the 30 response header names of a replay are the 31 of the recorded response
+  minus `content-encoding`: a replay sends no `accept-encoding` and gets the stream
+  uncompressed. SSE event types and the key names of `usage` are the same. Answer time
+  0.9 to 34 s. Tokens over all 17 requests (15 replays and 2 mutations): input 56,
+  cache creation 23,575, cache read 315,871, output 18,302.
+- Affects: D1, budget

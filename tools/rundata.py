@@ -550,6 +550,8 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
 # Rules R0 and R2-R5 of the allow-list in docs/PLAN.md. R2 is an equivalence.
 # R0 and R3-R5 are checks: the value may change, but only to the value the log
 # predicts. R0 covers the first record of a chain, R3-R5 every following one.
+# R5, and the data_flow condition of R0, apply to a chain whose requests carry
+# data_flow (subscription login); a chain recorded with the API key has none (F-042).
 BILLING_HEADER = "x-anthropic-billing-header"
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
 R2_BLOCK_KEYS = {"type", "text", "cache_control"}
@@ -593,12 +595,22 @@ def _previous_message_ids(request: dict):
     return data_flow.get("previous_message_ids", MISSING) if isinstance(data_flow, dict) else MISSING
 
 
-def chain_start_problems(record: dict) -> list[str]:
-    """R0: what the first record of a chain says about a predecessor. Empty list = nothing, as it must."""
-    request = record["request"]
+def data_flow_count(records: list[dict]) -> int:
+    """How many requests of a chain carry the top-level key data_flow."""
+    return sum(isinstance(r["request"], dict) and "data_flow" in r["request"] for r in records)
+
+
+def chain_start_problems(records: list[dict]) -> list[str]:
+    """R0 for the chain `records`: what its first record says about a predecessor. Empty list = nothing,
+    as it must. Also the chain-wide condition: data_flow in every request or in none."""
+    request = records[0]["request"]
     if request is None:
         return ["the request body is not valid JSON"]
     problems = []
+    carrying = data_flow_count(records)
+    if carrying not in (0, len(records)):
+        problems.append(f"data_flow is in {carrying} of the {len(records)} requests of the chain, "
+                        f"not in all or in none")
     billing = parse_billing(_system0_text(request))
     if billing is None:
         problems.append("system[0].text is not a billing-header line")
@@ -608,7 +620,7 @@ def chain_start_problems(record: dict) -> list[str]:
     if previous_id is not None:
         problems.append("diagnostics.previous_message_id is " + ("missing" if previous_id is MISSING else "not null"))
     previous_ids = _previous_message_ids(request)
-    if previous_ids != []:
+    if carrying and previous_ids != []:
         problems.append("data_flow.previous_message_ids is "
                         + ("missing" if previous_ids is MISSING else "not an empty list"))
     return problems
@@ -712,9 +724,10 @@ def compare_pair(records: list[dict], position: int) -> dict:
     """
     previous, following = records[position - 1], records[position]
     first = position == 1
+    r5_applies = data_flow_count(records) > 0
     result = {"flows": [previous["flow"], following["flow"]], "steps": [previous["step"], following["step"]],
               "differences": [], "rules": collections.Counter(), "tail": [], "prefix_messages": None,
-              "prefix_stops_at": None, "problem": None}
+              "prefix_stops_at": None, "problem": None, "r5_applies": r5_applies}
     a, b = previous["request"], following["request"]
     if a is None or b is None:
         result["problem"] = "a request body is not valid JSON"
@@ -753,7 +766,7 @@ def compare_pair(records: list[dict], position: int) -> dict:
               "R5": (_previous_message_ids(a), _previous_message_ids(b))}
     problems = {"R3": _r3_problems(previous, following, first),
                 "R4": _r4_problems(previous, following),
-                "R5": _r5_problems(previous, following)}
+                "R5": _r5_problems(previous, following) if r5_applies else []}
     for rule, path in RULE_PATHS.items():
         before, after = values[rule]
         entry = {"path": path, "kind": "changed", "block_type": "text" if rule == "R3" else None,

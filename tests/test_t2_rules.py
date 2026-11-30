@@ -168,7 +168,6 @@ def ids(change):
     (ids(lambda v: []), "it has 0 entries, not exactly one"),
     (ids(lambda v: v[0]), "it is not a list"),
     (lambda body: body["data_flow"].pop("previous_message_ids"), "it is missing"),
-    (lambda body: body.pop("data_flow"), "it is missing"),
 ])
 def test_r5_violations(tmp_path, change, note):
     run = chain_run(tmp_path, FIVE[:3])
@@ -201,11 +200,49 @@ def test_r0_violations(tmp_path, records, change, note):
 
 def test_r0_reports_every_broken_condition(tmp_path):
     run = chain_run(tmp_path, FIVE[:1])
-    change_request(run, 0, lambda body: (body.pop("diagnostics"), body.pop("data_flow")))
+    change_request(run, 0, lambda body: (body.pop("diagnostics"), body["data_flow"].pop("previous_message_ids")))
     rows, out = t2_rows(run)
     assert rows == {"T2.0": "FAIL"}
     assert ("R0 violated: diagnostics.previous_message_id is missing; "
             "data_flow.previous_message_ids is missing") in out
+
+
+# ---- a chain without data_flow (API key, F-042) -----------------------------------
+
+@pytest.mark.parametrize("records", [1, 3])
+def test_chain_without_data_flow_passes_and_says_r5_is_not_applicable(tmp_path, records):
+    run = chain_run(tmp_path, FIVE[:records])
+    for index in range(records):
+        change_request(run, index, lambda body: body.pop("data_flow"))
+    rows, out = t2_rows(run)
+    assert set(rows.values()) == {"PASS"} and len(rows) == records
+    assert "previous_message_id null, no data_flow in the chain (R5 not applicable); rules applied: R0 x1" in out
+    assert out.count("rules applied: R3 x1, R4 x1; R5 not applicable (no data_flow in the chain)") == records - 1
+    assert "R5 x1" not in out
+
+
+def test_chain_without_data_flow_is_still_held_by_r0_r3_r4(tmp_path):
+    run = chain_run(tmp_path, FIVE[:3])
+    for index in range(3):
+        change_request(run, index, lambda body: body.pop("data_flow"))
+    change_request(run, 0, lambda body: body["diagnostics"].update(previous_message_id="msg_test0"))
+    change_request(run, 2, lambda body: body["diagnostics"].update(previous_message_id="msg_test1"))
+    rows, out = t2_rows(run)
+    assert rows == {"T2.0": "FAIL", "T2.1": "PASS", "T2.2": "FAIL"}
+    assert "R0 violated: diagnostics.previous_message_id is not null" in out and "(R4 violated)" in out
+
+
+@pytest.mark.parametrize("without, failing", [([0], {"T2.0", "T2.1"}), ([1], {"T2.0", "T2.1", "T2.2"}),
+                                              ([2], {"T2.0", "T2.2"}), ([0, 1], {"T2.0", "T2.1", "T2.2"})])
+def test_data_flow_in_some_requests_only_fails(tmp_path, without, failing):
+    run = chain_run(tmp_path, FIVE[:3])
+    for index in without:
+        change_request(run, index, lambda body: body.pop("data_flow"))
+    rows, out = t2_rows(run)
+    assert {row for row, status in rows.items() if status == "FAIL"} == failing
+    assert (f"T2.0  FAIL chain c1 starts at flow 1 (step 1): R0 violated: data_flow is in {3 - len(without)} of the "
+            f"3 requests of the chain, not in all or in none") in out
+    assert "R5 not applicable" not in out
 
 
 def test_r0_row_per_chain(tmp_path):

@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -167,6 +168,9 @@ def test_send_posts_the_recorded_body_with_three_recorded_headers(setup):
     assert ["request-id", "req_replay"] in meta["response"]["headers"]
     assert meta["response"]["body_sha256"] == hashlib.sha256(setup.server.reply["body"]).hexdigest()
     assert meta["sent_at"] <= meta["received_at"]
+    # how old the recording was: now minus the start of the original request
+    started = read_flows(setup.run)[2].request.timestamp_start
+    assert abs(meta["recording_age_seconds"] - (time.time() - started)) < 30
 
 
 def test_send_makes_one_request_and_numbers_attempts(setup):
@@ -243,8 +247,19 @@ def test_send_refuses_a_bad_key_file(setup):
 
 def test_send_refuses_an_unknown_record_and_an_inapplicable_mutation(setup):
     refused(setup, setup.send(4), "no record 4; the run has 3 inference record(s)")
-    refused(setup, setup.send(1, None, "--mutation", "drop-last-exchange"),
-            "--mutation drop-last-exchange does not apply to record 1")
+    for record in (1, 2):
+        refused(setup, setup.send(record, None, "--mutation", "drop-last-exchange"),
+                f"--mutation applies to the last record of the main chain only (record 3), not to record {record}")
+
+
+def test_send_refuses_a_mutation_that_does_not_apply(setup):
+    flows = read_flows(setup.run)
+    body = json.loads(flows[2].request.raw_content)
+    body["messages"] = [m for m in body["messages"] if m["role"] != "system"]
+    flows[2].request.raw_content = json.dumps(body).encode()
+    write_flows(setup.run, flows)
+    refused(setup, setup.send(3, None, "--mutation", "halve-system-message"),
+            "--mutation halve-system-message does not apply to record 3: the request has no system-role message")
 
 
 # ---- mutations -----------------------------------------------------------------------
@@ -260,12 +275,21 @@ def test_drop_last_exchange_removes_one_answer_and_its_prompt(setup):
         {k: v for k, v in original.items() if k != "messages"}
 
 
-def test_drop_last_exchange_skips_a_system_message_in_between(setup):
-    """In record 2 the system-role message sits between the first prompt and its answer."""
+def test_drop_last_exchange_refuses_when_the_two_messages_are_not_adjacent(setup):
+    """In record 2 a system-role message sits between the first prompt and its answer."""
     original = json.loads(setup.recorded[1])
-    mutated = json.loads(replay.mutate(setup.recorded[1], "drop-last-exchange"))
     assert [m["role"] for m in original["messages"]] == ["user", "system", "assistant", "user"]
-    assert mutated["messages"] == [original["messages"][1], original["messages"][3]]
+    with pytest.raises(replay.MutationError, match="immediately before the last assistant message is not a user"):
+        replay.mutate(setup.recorded[1], "drop-last-exchange")
+
+
+def test_halve_system_message_takes_the_first_of_several(setup):
+    original = json.loads(setup.recorded[2])
+    original["messages"].insert(4, {"role": "system", "content": "a second system-role message"})
+    mutated = json.loads(replay.mutate(json.dumps(original).encode(), "halve-system-message"))
+    expected = copy.deepcopy(original)
+    expected["messages"][1]["content"] = SYSTEM_TEXT[:len(SYSTEM_TEXT) // 2]
+    assert mutated == expected
 
 
 @pytest.mark.parametrize("as_block", [False, True])
@@ -289,7 +313,7 @@ def test_mutations_that_do_not_apply_raise(setup):
     with pytest.raises(replay.MutationError, match="no assistant message followed by a final prompt"):
         replay.mutate(setup.recorded[0], "drop-last-exchange")
     no_system = json.dumps(body | {"messages": [m for m in body["messages"] if m["role"] != "system"]}).encode()
-    with pytest.raises(replay.MutationError, match="0 system-role messages"):
+    with pytest.raises(replay.MutationError, match="no system-role message"):
         replay.mutate(no_system, "halve-system-message")
     with pytest.raises(replay.MutationError, match="not valid JSON"):
         replay.mutate(b"{", "halve-system-message")
@@ -372,6 +396,38 @@ def test_check_without_attempts_checks_nothing(setup):
                           capture_output=True, text=True)
     assert done.returncode == 2 and "no stored attempt" in done.stderr
     assert not (setup.run / "replay.json").exists()
+
+
+def test_check_prints_the_age_of_the_recording(setup):
+    setup.store(3)
+    folder, meta = setup.attempt(3, 1)
+    (folder / "attempt.json").write_text(json.dumps(meta | {"recording_age_seconds": 4000}))
+    setup.store(3, None, "--mutation", "halve-system-message")
+    folder, meta = setup.attempt(3, 2)
+    (folder / "attempt.json").write_text(json.dumps(meta | {"recording_age_seconds": 86461}))
+    done, rows = setup.check()
+    assert rows[0][2].endswith("; recording 4000 s old (1 h 06 min)")
+    assert rows[-1][0] == "K.halve-system-message" and rows[-1][2].endswith("; recording 86461 s old (24 h 01 min)")
+    stored = json.loads((setup.run / "replay.json").read_text())["checks"]
+    assert stored[0]["recording_age_seconds"] == 4000
+
+
+@pytest.mark.parametrize("status, kind", [(429, "rate_limit_error"), (529, "overloaded_error")])
+def test_rate_limit_and_overload_say_nothing(setup, status, kind):
+    body = json.dumps({"type": "error", "error": {"type": kind, "message": "try again later"}}).encode()
+    busy = {"status": status, "content_type": "application/json", "body": body}
+    assert setup.store(3, busy) == 1
+    setup.store(3, busy, "--mutation", "halve-system-message")
+    done, rows = setup.check()
+    assert done.returncode == 0
+    assert statuses(rows) == [("D1.3", "SKIP"), ("D2.3", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP"),
+                              ("K.halve-system-message", "SKIP")]
+    for row in (rows[0], rows[4]):
+        assert f"HTTP {status}, error type {kind}: the API did not process the request" in row[2]
+    # the repeat that the plan allows counts as the attempt
+    setup.store(3)
+    done, rows = setup.check()
+    assert [status for row, status in statuses(rows) if row == "D1.3"] == ["SKIP", "PASS"]
 
 
 # ---- check: D2 -----------------------------------------------------------------------
@@ -499,11 +555,11 @@ def test_k_rows_for_mutation_attempts(setup):
     assert statuses(rows) == [("K.halve-system-message", "PASS"), ("K.halve-system-message", "PASS"),
                               ("K.halve-system-message", "FAIL"), ("K.drop-last-exchange", "PASS"),
                               ("K.drop-last-exchange", "FAIL")]
-    assert rows[0][2] == "record 3 attempt 1: rejected: HTTP 400, error type invalid_request_error"
-    assert rows[1][2] == "record 3 attempt 2: accepted, total input tokens differ: original 33, damaged 32"
-    assert rows[2][2] == ("record 3 attempt 3: accepted with the same total input tokens (33) as the undamaged "
-                          "request")
-    assert rows[3][2] == "record 3 attempt 4: rejected: error event of type 'overloaded_error' in the stream"
+    assert rows[0][2].startswith("record 3 attempt 1: rejected: HTTP 400, error type invalid_request_error; recording ")
+    assert rows[1][2].startswith("record 3 attempt 2: accepted, total input tokens differ: original 33, damaged 32; ")
+    assert rows[2][2].startswith("record 3 attempt 3: accepted with the same total input tokens (33) as the undamaged "
+                                 "request; ")
+    assert rows[3][2].startswith("record 3 attempt 4: rejected: error event of type 'overloaded_error' in the stream")
     assert "neither a rejection nor a complete stream: stream is incomplete" in rows[4][2]
     # mutation attempts are no evidence for D1-D4
     assert not [row for row in rows if row[0].startswith("D")]

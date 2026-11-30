@@ -9,7 +9,8 @@ recorded path and query, with the recorded anthropic-version, anthropic-beta
 and content-type headers, the API key from --key-file and our own user-agent.
 Nothing else from the recording is sent. One request, no retry. Whatever comes
 back is stored under logs/<run-id>/replay/<record>/<attempt>/:
-    attempt.json    what was sent (without the key), status, response headers, times
+    attempt.json    what was sent (without the key), status, response headers, times,
+                    and how old the recording was when the request left
     response.body   the response body as received
     request.body    the body sent, for a --mutation attempt only
 
@@ -63,26 +64,25 @@ class MutationError(Exception):
 
 
 def drop_last_exchange(body: dict) -> None:
-    """Remove the last assistant message and the user message before it; the final prompt stays."""
+    """Remove the last assistant message and the user message immediately before it; the final prompt stays."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         raise MutationError("the request has no messages list")
     answers = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
     if not answers or answers[-1] == len(messages) - 1:
         raise MutationError("the request has no assistant message followed by a final prompt")
-    prompts = [i for i, m in enumerate(messages[:answers[-1]]) if m.get("role") == "user"]
-    if not prompts:
-        raise MutationError("no user message before the last assistant message")
-    del messages[answers[-1]]
-    del messages[prompts[-1]]
+    last = answers[-1]
+    if last == 0 or messages[last - 1].get("role") != "user":
+        raise MutationError("the message immediately before the last assistant message is not a user message")
+    del messages[last - 1:last + 1]
 
 
 def halve_system_message(body: dict) -> None:
-    """Cut the text of the system-role message in "messages" to its first half."""
+    """Cut the text of the first system-role message in "messages" to its first half."""
     found = [m for m in body.get("messages") or [] if m.get("role") == "system"]
-    if len(found) != 1:
-        raise MutationError(f"the request has {len(found)} system-role messages, not exactly one")
-    (message,) = found
+    if not found:
+        raise MutationError("the request has no system-role message")
+    message = found[0]
     content = message.get("content")
     if isinstance(content, str):
         holder, key = message, "content"
@@ -90,9 +90,9 @@ def halve_system_message(body: dict) -> None:
           and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
         holder, key = content[0], "text"
     else:
-        raise MutationError("the system-role message is neither a string nor one text block")
+        raise MutationError("the first system-role message is neither a string nor one text block")
     if not holder[key]:
-        raise MutationError("the system-role message is empty")
+        raise MutationError("the first system-role message is empty")
     holder[key] = holder[key][:len(holder[key]) // 2]
 
 
@@ -176,11 +176,21 @@ def send(args) -> int:
         print(f"replay: {e}", file=sys.stderr)
         return 2
 
-    records = {record["number"]: record for record in analyse_run(run_dir)["records"]}
+    run = analyse_run(run_dir)
+    records = {record["number"]: record for record in run["records"]}
     record = records.get(args.record)
     if record is None:
         print(f"replay: no record {args.record}; the run has {len(records)} inference record(s)", file=sys.stderr)
         return 2
+    if args.mutation:
+        # K mutations are for the last record of the main chain only (docs/PLAN.md, "Replay rules")
+        last_of_main = [chain["records"][-1]["number"] for chain in run["chains"]
+                        if chain["request_class"] == "main" and chain["agent_id"] is None]
+        if args.record not in last_of_main:
+            print(f"replay: --mutation applies to the last record of the main chain only "
+                  f"(record {', '.join(map(str, last_of_main)) or 'none'}), not to record {args.record}",
+                  file=sys.stderr)
+            return 2
     recorded = record["request_raw"]
     if not recorded:
         print(f"replay: record {args.record} has no request body in the dump", file=sys.stderr)
@@ -208,7 +218,8 @@ def send(args) -> int:
         "mutation": args.mutation,
         "request": {"method": "POST", "url": url, "headers": [*map(list, headers), [KEY_HEADER, "<redacted>"]],
                     "body_bytes": len(body), "body_sha256": sha256(body), "recorded_body_sha256": sha256(recorded)},
-        "sent_at": utc_now(), "response": None, "error": None,
+        "sent_at": utc_now(), "recording_age_seconds": round(time.time() - record["started"]),
+        "response": None, "error": None,
     }
     if args.mutation:
         (out / "request.body").write_bytes(body)
@@ -256,7 +267,8 @@ def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
             meta = json.loads(path.read_text())
             entry = {"record": meta["record"], "attempt": meta["attempt"], "mutation": meta["mutation"],
                      "body_sha256": meta["request"]["body_sha256"], "status": None, "analysis": None,
-                     "errors": [], "transport_error": meta.get("error")}
+                     "errors": [], "transport_error": meta.get("error"),
+                     "age": meta.get("recording_age_seconds")}
             response = meta["response"]
         except (ValueError, KeyError, TypeError):
             problems.append(f"{where}: attempt.json is not readable")
@@ -300,8 +312,31 @@ def input_total(message: dict) -> tuple[int | None, str]:
     return sum(parts), "/".join(map(str, parts))
 
 
+# Rate limit and overload: the API did not look at the request, so the answer says nothing about it.
+SAYS_NOTHING = {429, 529}
+
+
+def says_nothing(attempt: dict) -> str | None:
+    if attempt["status"] not in SAYS_NOTHING:
+        return None
+    error = api_error(attempt.get("raw") or b"")
+    return (f"HTTP {attempt['status']}" + (f", error type {error[0]}" if error else "")
+            + ": the API did not process the request, the attempt says nothing")
+
+
+def age_text(attempt: dict) -> str:
+    age = attempt["age"]
+    if age is None:
+        return "age of the recording not stored"
+    if age < 0:
+        return f"recording {age} s old"
+    return f"recording {age} s old ({age // 3600} h {age % 3600 // 60:02d} min)"
+
+
 def check_d1(original: dict, attempt: dict) -> tuple[str, str]:
     """Sufficient: the API accepted the replayed request and answered with a complete stream."""
+    if says_nothing(attempt):
+        return "SKIP", says_nothing(attempt)
     problems = response_problems(attempt)
     if attempt["body_sha256"] != sha256(original["request_raw"]):
         problems.insert(0, "the body sent is not the recorded request body")
@@ -376,10 +411,15 @@ def check_d4(original: dict, replays: list[dict]) -> tuple[str, str]:
     lengths = [len(t) for t in texts]
     similar = median >= lowest
     sized = min(lengths) / 2 <= len(text) <= 2 * max(lengths)
+
+    def listed(values):
+        return ", ".join(f"{value:.3f}" for value in values)
+
     reason = (f"{len(replays)} replays; (a) median word-set similarity original-replay {median:.3f} "
-              f"{'>=' if similar else '<'} lowest replay-replay {lowest:.3f}; (b) original length {len(text)} "
+              f"{'>=' if similar else '<'} lowest replay-replay {lowest:.3f} (original-replay {listed(to_original)}; "
+              f"replay-replay {listed(between)}); (b) original length {len(text)} "
               f"{'inside' if sized else 'outside'} [{min(lengths) / 2:g}, {2 * max(lengths)}] "
-              f"(replays {min(lengths)}..{max(lengths)} characters)")
+              f"(replays {', '.join(map(str, lengths))} characters)")
     return ("PASS" if similar and sized else "FAIL"), reason
 
 
@@ -391,6 +431,8 @@ def check_k(original: dict, attempt: dict) -> tuple[str, str]:
         return "SKIP", f"no response ({(attempt['transport_error'] or {}).get('type', 'unknown error')})"
     if attempt["errors"]:
         return "FAIL", "; ".join(attempt["errors"])
+    if says_nothing(attempt):
+        return "SKIP", says_nothing(attempt)
     if attempt["status"] != 200:
         error = api_error(attempt["raw"])
         return "PASS", f"rejected: HTTP {attempt['status']}" + (f", error type {error[0]}" if error else "")
@@ -425,7 +467,8 @@ def check(args) -> int:
 
     def row(check_id, attempt, result):
         rows.append({"id": check_id, "status": result[0], "reason": result[1], "record": attempt["record"],
-                     "attempt": attempt["attempt"], "mutation": attempt["mutation"]})
+                     "attempt": attempt["attempt"], "mutation": attempt["mutation"],
+                     "recording_age_seconds": attempt["age"]})
 
     for number in sorted({attempt["record"] for attempt in attempts}):
         original = records.get(number)
@@ -439,7 +482,7 @@ def check(args) -> int:
         for attempt in (a for a in mine if not a["mutation"]):
             label = f"attempt {attempt['attempt']}: "
             status, reason = check_d1(original, attempt)
-            row(f"D1.{number}", attempt, (status, label + reason))
+            row(f"D1.{number}", attempt, (status, f"{label}{reason}; {age_text(attempt)}"))
             if status != "PASS":
                 for check_id in ("D2", "D3"):
                     row(f"{check_id}.{number}", attempt, ("SKIP", label + "no accepted, complete response (see D1)"))
@@ -454,7 +497,8 @@ def check(args) -> int:
                          **dict(zip(("status", "reason"), check_d4(original["message"], usable)))})
         for attempt in (a for a in mine if a["mutation"]):
             status, reason = check_k(original, attempt)
-            row(f"K.{attempt['mutation']}", attempt, (status, f"record {number} attempt {attempt['attempt']}: {reason}"))
+            row(f"K.{attempt['mutation']}", attempt,
+                (status, f"record {number} attempt {attempt['attempt']}: {reason}; {age_text(attempt)}"))
 
     manifest = load_manifest(run_dir) or {}
     (run_dir / "replay.json").write_text(json.dumps({"run_id": manifest.get("run_id"), "checks": rows}, indent=2) + "\n")
