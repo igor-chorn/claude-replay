@@ -39,10 +39,16 @@ def test_manifest_fields_old_and_new(tmp_path):
     assert "scenario: A1-A2   cases: A1 A2   adhoc: False   prompts: 2" in \
         inventory(make_run(tmp_path / "b", good_stream(), manifest_extra=scenario)).stdout
 
-    adhoc = {"category": None, "scenario": None, "cases": None, "prompts": ["x"],
-             "cases_file": None, "cases_file_sha256": None, "adhoc": True}
-    assert "category: None   scenario: None   cases: None   adhoc: True   prompts: 1" in \
-        inventory(make_run(tmp_path / "c", good_stream(), manifest_extra=adhoc)).stdout
+    adhoc = {"category": None, "scenario": None, "cases": None, "prompts": ["x"], "cases_files": None, "adhoc": True}
+    out = inventory(make_run(tmp_path / "c", good_stream(), manifest_extra=adhoc)).stdout
+    assert "category: None   scenario: None   cases: None   adhoc: True   prompts: 1" in out
+    assert "cases file:" not in out
+
+    # manifest of tasks 003 and 004: a single cases file
+    single = {k: v for k, v in NAMED.items() if k != "cases_files"} | {
+        "cases_file": "cases/A.toml", "cases_file_sha256": "1" * 64}
+    assert "cases file: cases/A.toml   sha256: " + "1" * 64 in \
+        inventory(make_run(tmp_path / "e", good_stream(), manifest_extra=single)).stdout
 
     # manifests written by tasks 001 and 002
     old = inventory(make_run(tmp_path / "d", good_stream(), manifest_extra={"case": "A1"}))
@@ -148,6 +154,10 @@ def test_classify_and_sanitize_units():
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/organizations/abc/skills/list-skills") == "skill_registry"
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile") == "account"
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile/extra") == "UNKNOWN"
+    assert inv.classify("GET", "api.anthropic.com", "/api/directory/plugins?limit=500&page=2") == "plugin_directory"
+    assert inv.classify("GET", "downloads.claude.ai",
+                        "/claude-code-releases/plugins/claude-plugins-official/latest") == "plugin_directory"
+    assert inv.classify("GET", "downloads.claude.ai", "/claude-code-releases/other") == "UNKNOWN"
     assert inv.sanitize_path("/api/eval/sdk-AbCdEfGhIjKlMnOp") == "/api/eval/<id>"
     assert inv.sanitize_path("/api/claude_code_penguin_mode") == "/api/claude_code_penguin_mode"
     assert inv.sanitize_path("/a/123e4567-e89b-12d3-a456-426614174000/b?beta=true&limit=1000&q=me@x.y") \

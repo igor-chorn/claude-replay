@@ -86,8 +86,9 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     assert run.name.endswith("Z-T1-T2")
     assert manifest["category"] == "T" and manifest["scenario"] == "T1-T2" and manifest["adhoc"] is False
     assert manifest["cases"] == ["T1", "T2"] and manifest["prompts"] == urls
-    assert manifest["cases_file"] == str(setup.cases_file)
-    assert manifest["cases_file_sha256"] == hashlib.sha256(setup.cases_file.read_bytes()).hexdigest()
+    assert manifest["cases_files"] == [
+        {"file": str(setup.cases_file), "sha256": hashlib.sha256(setup.cases_file.read_bytes()).hexdigest()}]
+    assert "cases_file" not in manifest
     assert [(s["n"], s["case"], s["prompt"], s["exit_code"]) for s in manifest["steps"]] == [
         (1, "T1", urls[0], 0), (2, "T2", urls[1], 0)]
     assert all(s["started_at"] <= s["ended_at"] for s in manifest["steps"])
@@ -136,6 +137,20 @@ def test_case_name_gives_one_invocation(tmp_path, confdir, sse_server):
     assert set(profiles["clean"]["env"]) <= set(seen["env"])
 
 
+def test_manifest_lists_every_cases_file_that_gave_a_prompt(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    other = setup.cases_dir / "U.toml"
+    other.write_text(CASES.format(base=setup.base).replace('"T"', '"U"').replace("T1", "U1").replace("T2", "U2")
+                     .replace('cases = ["U1", "U2"]', 'cases = ["U1", "T2", "U2"]'))
+    done = setup.run_case("U1-U2")
+    assert done.returncode == 0, done.stdout + done.stderr
+    _, manifest = setup.only_run()
+    assert manifest["category"] == "U" and manifest["cases"] == ["U1", "T2", "U2"]
+    assert manifest["cases_files"] == [
+        {"file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in (other, setup.cases_file)]
+
+
 def test_adhoc_prompts_make_one_session(tmp_path, confdir, sse_server):
     setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
     urls = [f"{setup.base}/v1/messages?adhoc={n}" for n in (1, 2)]
@@ -144,7 +159,7 @@ def test_adhoc_prompts_make_one_session(tmp_path, confdir, sse_server):
     run, manifest = setup.only_run()
     assert run.name.endswith("Z-adhoc")
     assert manifest["adhoc"] is True and manifest["prompts"] == urls
-    assert [manifest[k] for k in ("category", "scenario", "cases", "cases_file", "cases_file_sha256")] == [None] * 5
+    assert [manifest[k] for k in ("category", "scenario", "cases", "cases_files")] == [None] * 4
     assert [s["case"] for s in manifest["steps"]] == [None, None]
     first, second = setup.seen_by_claude(run)
     assert first["argv"][1] == urls[0] and second["argv"][1] == urls[1]

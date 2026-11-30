@@ -1,5 +1,7 @@
 """A synthetic run directory, shaped like the ones tools/run_case leaves behind."""
 
+import copy
+import datetime
 import json
 import subprocess
 import sys
@@ -28,6 +30,17 @@ ROUTINE_LOG = """\
 [14:49:00.000][127.0.0.1:43602] server disconnect api.anthropic.com:443 (192.0.2.10:443)
 [14:49:00.100][127.0.0.1:43602] client disconnect
 """
+
+
+T0 = 1_800_000_000.0  # start of step 1; step n runs from T0 + 100 n to T0 + 100 n + 99
+
+
+def iso(epoch: float) -> str:
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def step_window(n: int) -> dict:
+    return {"n": n, "exit_code": 0, "started_at": iso(T0 + 100 * n), "ended_at": iso(T0 + 100 * n + 99)}
 
 
 def sse(*events) -> bytes:
@@ -76,7 +89,7 @@ def make_flow(host: str, method: str, path: str, body: bytes = b"", content_type
 
 
 NAMED = {"category": "A", "scenario": None, "cases": ["A1"], "prompts": ["Say hello."],
-         "cases_file": "cases/A.toml", "cases_file_sha256": "0" * 64, "adhoc": False}
+         "cases_files": [{"file": "cases/A.toml", "sha256": "0" * 64}], "adhoc": False}
 
 
 def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log=ROUTINE_LOG, manifest_extra=NAMED):
@@ -94,6 +107,7 @@ def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log
     }
     flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
                      json.dumps(request).encode(), "text/event-stream")
+    flow.request.timestamp_start = T0 + 110
     if content_encoding:
         flow.response.headers["content-encoding"] = content_encoding
     flow.response.raw_content = stream
@@ -112,9 +126,116 @@ def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log
     (run / "steps" / "01" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in cli))
     (run / "manifest.json").write_text(json.dumps({
         "run_id": "synthetic", "auth_kind": "oauth", **manifest_extra,
-        "steps": [{"n": 1, "exit_code": 0}], "claude_env_names": ["HOME", "PATH"],
+        "steps": [step_window(1)], "claude_env_names": ["HOME", "PATH"],
     }))
     return run
+
+
+# ---- runs with several records: steps and chains ---------------------------
+
+def events_for(message_id: str, blocks: list, output_tokens: int = 5) -> list:
+    """SSE events that assemble to exactly `blocks`."""
+    events = [("message_start", {"type": "message_start", "message": {
+        "id": message_id, "model": "claude-test", "role": "assistant", "content": [], "usage": USAGE_START}})]
+
+    def delta(index, **fields):
+        events.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": fields}))
+
+    for index, block in enumerate(blocks):
+        empty = {"text": {"type": "text", "text": ""},
+                 "thinking": {"type": "thinking", "thinking": "", "signature": ""},
+                 "tool_use": block | {"input": {}}}[block["type"]]
+        events.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": empty}))
+        if block["type"] == "text":
+            half = len(block["text"]) // 2
+            delta(index, type="text_delta", text=block["text"][:half])
+            delta(index, type="text_delta", text=block["text"][half:])
+        elif block["type"] == "thinking":
+            delta(index, type="thinking_delta", thinking=block["thinking"])
+            delta(index, type="signature_delta", signature=block["signature"])
+        elif block["input"]:
+            delta(index, type="input_json_delta", partial_json=json.dumps(block["input"]))
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    events += [("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                                  "usage": {"output_tokens": output_tokens}}),
+               ("message_stop", {"type": "message_stop"})]
+    return events
+
+
+def user(text: str) -> dict:
+    return {"role": "user", "content": [{"type": "text", "text": text}]}
+
+
+THINKING = {"type": "thinking", "thinking": "Let me think.", "signature": "c2lnbmF0dXJl"}
+TWO_STEPS = [
+    {"step": 1, "new": [user("first prompt")], "blocks": [THINKING, {"type": "text", "text": "First answer."}]},
+    {"step": 2, "new": [user("second prompt")], "blocks": [{"type": "text", "text": "Second answer."}]},
+]
+# step 1 is a tool loop of two requests, step 2 resumes the session
+THREE_RECORDS = [
+    {"step": 1, "new": [user("first prompt")],
+     "blocks": [THINKING, {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/tmp/x"}}]},
+    {"step": 1, "new": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+                                                      "content": "file text"}]}],
+     "blocks": [{"type": "text", "text": "It says: file text."}]},
+    {"step": 2, "new": [user("second prompt")], "blocks": [THINKING, {"type": "text", "text": "Second answer."}]},
+]
+
+
+def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
+    """A run whose inference requests continue each other exactly as T2 expects.
+
+    Request k+1 = messages of request k + the assistant message of response k +
+    record["new"]. With markers=True every request carries a cache_control
+    marker on the last block of its last message, the way Claude Code moves it.
+    """
+    run = tmp_path / "run"
+    messages, flows, cli = [], [], {}
+    for k, record in enumerate(records):
+        messages = messages + copy.deepcopy(record["new"])
+        request = {
+            "model": "claude-test", "max_tokens": 100, "stream": True, "metadata": {"user_id": USER_ID},
+            "system": [{"type": "text", "text": "attribution"}, {"type": "text", "text": BODY_SENTINEL}],
+            "messages": copy.deepcopy(messages),
+            "tools": [{"name": "Read", "description": "read", "input_schema": {}},
+                      {"name": "Write", "description": "write", "input_schema": {}}],
+            "thinking": {"type": "adaptive"},
+        }
+        if markers:
+            request["messages"][-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
+        message_id = f"msg_test{k + 1}"
+        flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
+                         json.dumps(request).encode(), "text/event-stream")
+        flow.request.timestamp_start = T0 + 100 * record["step"] + 10 + k
+        flow.response.raw_content = sse(*events_for(message_id, record["blocks"]))
+        flows.append(flow)
+        messages = messages + [{"role": "assistant", "content": copy.deepcopy(record["blocks"])}]
+
+        step = cli.setdefault(record["step"], {"assistant": [], "text": "", "output_tokens": 0, "records": 0})
+        step["assistant"] += [{"type": "assistant", "message": {"id": message_id, "content": [block],
+                                                               "usage": USAGE_START}} for block in record["blocks"]]
+        step["text"] = "".join(b["text"] for b in record["blocks"] if b["type"] == "text")
+        step["records"] += 1
+
+    write_flows_to(run, flows)
+    (run / "mitmdump.log").write_text(ROUTINE_LOG)
+    for n, step in cli.items():
+        usage = {k: v * step["records"] for k, v in USAGE_FINAL.items()}
+        events = [{"type": "system", "subtype": "init", "session_id": "SENTINEL-SESSION"}, *step["assistant"],
+                  {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+                   "result": step["text"], "usage": usage}]
+        (run / "steps" / f"{n:02d}").mkdir(parents=True)
+        (run / "steps" / f"{n:02d}" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (run / "manifest.json").write_text(json.dumps({
+        "run_id": "synthetic", "auth_kind": "oauth", "profile": "clean", **(manifest_extra or NAMED),
+        "steps": [step_window(n) for n in sorted(cli)], "claude_env_names": ["HOME", "PATH"],
+    }))
+    return run
+
+
+def write_flows_to(run, flows) -> None:
+    run.mkdir(parents=True, exist_ok=True)
+    write_flows(run, flows)
 
 
 def read_flows(run) -> list:

@@ -164,16 +164,22 @@ def main() -> int:
     if args.name:
         prompts = [case.prompt for case in members]
         case_ids = [case.id for case in members]
-        try:
-            cases_file = str(category.file.resolve().relative_to(REPO))
-        except ValueError:
-            cases_file = str(category.file)
+        # every cases file that contributed a prompt, in order of first use
+        cases_files = []
+        for case in members:
+            source = catalog.categories[case.category]
+            try:
+                name = str(source.file.resolve().relative_to(REPO))
+            except ValueError:
+                name = str(source.file)
+            if {"file": name, "sha256": source.sha256} not in cases_files:
+                cases_files.append({"file": name, "sha256": source.sha256})
         what = {"category": category.id, "scenario": scenario, "cases": case_ids, "prompts": prompts,
-                "cases_file": cases_file, "cases_file_sha256": category.sha256, "adhoc": False}
+                "cases_files": cases_files, "adhoc": False}
     else:
         prompts, case_ids = args.prompt, [None] * len(args.prompt)
         what = {"category": None, "scenario": None, "cases": None, "prompts": prompts,
-                "cases_file": None, "cases_file_sha256": None, "adhoc": True}
+                "cases_files": None, "adhoc": True}
 
     if not args.claude_bin or not args.mitmdump_bin:
         print("run_case: claude or mitmdump not found (run via `uv run`)", file=sys.stderr)

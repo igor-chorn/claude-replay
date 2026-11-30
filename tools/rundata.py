@@ -5,6 +5,7 @@ the source of truth; everything computed here is derived from it.
 """
 
 import collections
+import datetime
 import hashlib
 import json
 import re
@@ -38,6 +39,9 @@ RULES = [
     ("skill_registry", API, "GET", r"/api/oauth/organizations/[^/]+/skills/list-skills"),
     ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/plugins/list-plugins"),
     ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/marketplaces"),
+    ("plugin_directory", API, "GET", r"/api/directory/plugins"),
+    ("plugin_directory", r"downloads\.claude\.ai", "GET",
+     r"/claude-code-releases/plugins/claude-plugins-official/latest"),
     ("mcp_registry", API, "GET", r"/v1/mcp_servers"),
     ("mcp_directory", API, "GET", r"/api/directory/server-urls"),
     ("mcp", r"mcp-proxy\.anthropic\.com", "POST", r"/v1/mcp/[^/]+"),
@@ -157,10 +161,14 @@ def read_proxy_log(path: Path) -> tuple[collections.Counter, collections.Counter
     return tls, other
 
 def read_cli(run_dir: Path, problems: list[str]) -> dict:
-    """Assistant message ids/usage and result events from the saved stream-json output."""
-    cli = {"types": collections.Counter(), "messages": {}, "results": []}
+    """Assistant message ids/usage and result events from the saved stream-json output.
+
+    "messages" and "results" cover the whole run; "steps" holds the same per step number.
+    """
+    cli = {"types": collections.Counter(), "messages": {}, "results": [], "steps": {}}
     for path in sorted(run_dir.glob("steps/*/stdout.jsonl")):
         step = path.parent.name
+        per_step = cli["steps"].setdefault(int(step), {"messages": {}, "results": [], "session_ids": set()})
         for n, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
             if not line.strip():
                 continue
@@ -171,10 +179,14 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
                 continue
             kind = ev.get("type")
             cli["types"][f"{kind}/{ev['subtype']}" if ev.get("subtype") else str(kind)] += 1
+            if ev.get("session_id"):
+                per_step["session_ids"].add(ev["session_id"])
             if kind == "assistant":
                 msg = ev.get("message", {})
-                cli["messages"].setdefault(msg.get("id"), []).append(usage_numbers(msg.get("usage")))
+                for target in (cli, per_step):
+                    target["messages"].setdefault(msg.get("id"), []).append(usage_numbers(msg.get("usage")))
             elif kind == "result":
+                per_step["results"].append(None)
                 cli["results"].append({
                     "step": step,
                     "subtype": ev.get("subtype"),
@@ -184,6 +196,7 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
                     "result_chars": len(ev["result"]) if isinstance(ev.get("result"), str) else None,
                     "usage": usage_numbers(ev.get("usage")),
                 })
+                per_step["results"][-1] = cli["results"][-1]
     return cli
 
 
@@ -372,3 +385,197 @@ def analyse_inference(flow) -> dict:
     if not out["message"]["complete"]:
         errors.append("stream is incomplete: no message_stop")
     return out
+
+
+def _epoch(iso: str) -> float:
+    return datetime.datetime.fromisoformat(iso).timestamp()
+
+
+def assign_steps(records: list[dict], manifest: dict | None, cli: dict) -> None:
+    """Set record["step"]; a record that fits no step gets an error and step None.
+
+    With a manifest: the step whose time window [started_at, ended_at] holds the
+    start of the request. The steps of a run are separate processes that run
+    one after the other, so the windows do not overlap. The message id is then
+    cross-checked against the CLI output: it must not be listed by another step.
+    Without a manifest (a recording made by hand): the step whose CLI output
+    lists the record's message id.
+    """
+    windows = [(s["n"], _epoch(s["started_at"]), _epoch(s["ended_at"]))
+               for s in (manifest or {}).get("steps", []) if s.get("started_at") and s.get("ended_at")]
+    listed_by = collections.defaultdict(set)
+    for number, step in cli["steps"].items():
+        for message_id in step["messages"]:
+            listed_by[message_id].add(number)
+    for record in records:
+        message_id = record["message"]["id"] if record["message"] else None
+        if windows:
+            fits = [n for n, start, end in windows if start <= record["started"] <= end]
+            # a step ends at the instant the next one starts
+            record["step"] = fits[0] if fits else None
+            if not fits:
+                record["errors"].append("belongs to no step: the request started outside every step's time window")
+            elif listed_by.get(message_id, set()) - {record["step"]}:
+                other = sorted(listed_by[message_id] - {record["step"]})
+                record["errors"].append(f"time window says step {record['step']}, but the CLI output of step "
+                                        f"{other[0]} lists its message id")
+        else:
+            steps = sorted(listed_by.get(message_id, ()))
+            record["step"] = steps[0] if len(steps) == 1 else None
+            if len(steps) != 1:
+                record["errors"].append("belongs to no step: no manifest, and its message id is in the CLI output "
+                                        f"of {len(steps)} steps")
+
+
+def build_chains(records: list[dict]) -> tuple[list[dict], list[str]]:
+    """Group records into chains, order them, set record["chain"] and record["position"].
+
+    A chain is one conversation as the model sees it. Its key is the session id
+    header, the agent id header and the request class: all three stay the same
+    across --resume (F-026). Inside a chain records are ordered by the start
+    time of the request. Returns (chains, errors).
+    """
+    chains: dict[tuple, dict] = {}
+    errors = []
+    for record in sorted(records, key=lambda r: r["started"]):
+        key = record["chain_key"]
+        if key[0] is None:
+            record["chain"], record["position"] = None, None
+            record["errors"].append("no x-claude-code-session-id header: cannot be placed in a chain")
+            continue
+        chain = chains.setdefault(key, {"id": f"c{len(chains) + 1}", "session_id": key[0], "agent_id": key[1],
+                                        "request_class": key[2], "records": []})
+        chain["records"].append(record)
+        record["chain"], record["position"] = chain["id"], len(chain["records"])
+    for chain in chains.values():
+        steps = [r["step"] for r in chain["records"] if r["step"] is not None]
+        for missing in sorted(set(range(min(steps, default=0), max(steps, default=-1) + 1)) - set(steps)):
+            errors.append(f"chain {chain['id']} has a gap: no record in step {missing}")
+    return list(chains.values()), errors
+
+
+def analyse_run(run_dir: Path) -> dict:
+    """Manifest, flows, CLI output and every inference record with its step, chain and position."""
+    manifest = load_manifest(run_dir)
+    flows = load_flows(run_dir)
+    cli_problems: list[str] = []
+    cli = read_cli(run_dir, cli_problems)
+    records = []
+    for number, flow in enumerate(flows, start=1):
+        if flow_class(flow) != "inference":
+            continue
+        record = analyse_inference(flow)
+        headers = flow.request.headers
+        record |= {"flow": number, "flow_obj": flow, "started": flow.request.timestamp_start,
+                   "chain_key": (headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id"),
+                                 headers.get("x-claude-code-request-class"))}
+        records.append(record)
+    assign_steps(records, manifest, cli)
+    chains, chain_errors = build_chains(records)
+    return {"manifest": manifest, "flows": flows, "cli": cli, "cli_problems": cli_problems, "records": records,
+            "chains": chains, "chain_errors": chain_errors}
+
+
+# ---- T2: request N+1 against request N and response N ---------------------
+
+MISSING = object()
+# New content after the expected prefix may be user input (prompts, tool
+# results) and injected system-role messages. An assistant message there was
+# produced by a response that is not in the chain.
+NEW_CONTENT_ROLES = {"user", "system"}
+# R1 of the allow-list in docs/PLAN.md: a cache_control key added to, removed
+# from or changed on a block that is otherwise equal.
+R1_PATH = re.compile(r"(messages\[\d+\]\.content\[\d+\]|system\[\d+\]|tools\[\d+\])\.cache_control(\W.*)?")
+
+
+def _describe(value) -> dict | None:
+    if value is MISSING:
+        return None
+    return {"json_type": {dict: "object", list: "array", str: "string", bool: "boolean", type(None): "null"}
+            .get(type(value), "number"),
+            "length": len(value) if isinstance(value, (str, list, dict)) else None,
+            "sha256": sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())}
+
+
+def diff_json(before, after, path: str, block_type=None) -> list[dict]:
+    """Structural differences between two parsed JSON values; never the values themselves."""
+    if isinstance(before, dict) and isinstance(before.get("type"), str):
+        block_type = before["type"]
+    elif isinstance(after, dict) and isinstance(after.get("type"), str):
+        block_type = after["type"]
+    if before is MISSING or after is MISSING:
+        return [{"path": path, "kind": "added" if before is MISSING else "removed", "block_type": block_type,
+                 "before": _describe(before), "after": _describe(after)}]
+    if type(before) is type(after) and before == after:
+        return []
+    if isinstance(before, dict) and isinstance(after, dict):
+        out = []
+        for key in [*before, *(k for k in after if k not in before)]:
+            out += diff_json(before.get(key, MISSING), after.get(key, MISSING), f"{path}.{key}", block_type)
+        return out
+    if isinstance(before, list) and isinstance(after, list):
+        out = []
+        for i in range(max(len(before), len(after))):
+            out += diff_json(before[i] if i < len(before) else MISSING, after[i] if i < len(after) else MISSING,
+                             f"{path}[{i}]", block_type)
+        return out
+    entry = {"path": path, "kind": "changed", "block_type": block_type,
+             "before": _describe(before), "after": _describe(after)}
+    if isinstance(before, str) and isinstance(after, str):
+        entry["first_difference"] = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b),
+                                         min(len(before), len(after)))
+    return [entry]
+
+
+def compare_pair(previous: dict, following: dict) -> dict:
+    """T2 for two consecutive records of a chain.
+
+    Expected: messages(N+1) = messages(N) + assistant message assembled from
+    response N + new content; system, tools and every other top-level key
+    unchanged. Each difference is tagged with the allow-list rule that covers
+    it, or with None.
+    """
+    result = {"flows": [previous["flow"], following["flow"]], "steps": [previous["step"], following["step"]],
+              "differences": [], "rules": collections.Counter(), "tail": [], "prefix_messages": None,
+              "prefix_stops_at": None, "problem": None}
+    a, b = previous["request"], following["request"]
+    if a is None or b is None:
+        result["problem"] = "a request body is not valid JSON"
+        return result
+    if previous["message"] is None or not previous["message"]["complete"]:
+        result["problem"] = f"the response of flow {previous['flow']} could not be assembled to message_stop"
+        return result
+
+    expected = [*(a.get("messages") or []), {"role": "assistant", "content": previous["message"]["content"]}]
+    actual = b.get("messages") or []
+    differences = diff_json(expected, actual[:len(expected)], "messages")
+    result["prefix_messages"] = len(expected)
+    for offset, message in enumerate(actual[len(expected):]):
+        content = message.get("content")
+        blocks = collections.Counter(str(x.get("type")) if isinstance(x, dict) else "?" for x in content) \
+            if isinstance(content, list) else {"(string content)": 1}
+        result["tail"].append({"role": message.get("role"), "blocks": dict(blocks)})
+        if message.get("role") not in NEW_CONTENT_ROLES:
+            # an assistant message nobody answered in this log: a response is missing between the two records
+            differences.append({"path": f"messages[{len(expected) + offset}]", "kind": "added", "block_type": None,
+                                "before": None, "after": _describe(message), "unaccounted": True})
+    for key in ("system", "tools"):
+        differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
+    for key in [*a, *(k for k in b if k not in a)]:
+        if key not in ("messages", "system", "tools"):
+            differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
+
+    for difference in differences:
+        difference["rule"] = "R1" if R1_PATH.fullmatch(difference["path"]) else None
+        at = re.match(r"messages\[(\d+)\]", difference["path"])
+        if at:
+            combined = expected + actual[len(expected):]
+            message = combined[int(at[1])] if int(at[1]) < len(combined) else None
+            difference["message_role"] = message.get("role") if isinstance(message, dict) else None
+        if difference["rule"]:
+            result["rules"][difference["rule"]] += 1
+    result["differences"] = differences
+    stops = [int(re.match(r"messages\[(\d+)\]", d["path"])[1])
+             for d in differences if d["rule"] is None and d["path"].startswith("messages[")]
+    result["prefix_stops_at"] = min(stops) if stops else None
+    return result

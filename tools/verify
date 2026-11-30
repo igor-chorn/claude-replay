@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Checks P1, P2, T1 and T3 of docs/PLAN.md on one run directory.
+"""Checks P1, P2, T1, T2 and T3 of docs/PLAN.md on one run directory.
 
     uv run tools/extract logs/<run-id>
     uv run tools/verify logs/<run-id>
 
-Prints one row per check: PASS, FAIL or SKIP with a one-line reason. Writes the
-same to logs/<run-id>/verify.json. Exit code 1 if any check is FAIL.
-Reasons hold counts, names and hashes only, never recorded text.
+Rows: P1 and T1 for the run, P2.<step> and T3.<step> for every step,
+T2.<n> for every pair of consecutive records of a chain. Each row is PASS,
+FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
+per difference that no allow-list rule covers. The same goes to
+logs/<run-id>/verify.json. Exit code 1 if any row is FAIL.
+Reasons hold counts, names, JSON paths and hashes only, never recorded text.
 """
 
 import argparse
@@ -19,9 +22,11 @@ from mitmproxy import http
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rundata import (  # noqa: E402
-    CLEAN_REMOVES, USAGE_FIELDS, analyse_inference, flow_class, load_flows, load_manifest, message_text, read_cli,
-    read_proxy_log, sanitize_path, sha256, usage_numbers,
+    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, compare_pair, flow_class, load_manifest, message_text, read_proxy_log,
+    sanitize_path, sha256, usage_numbers,
 )
+
+MAX_LINES = 40  # differences printed per pair; verify.json always has all of them
 
 
 def check_p1(run_dir: Path, flows: list, manifest: dict | None) -> tuple[str, str]:
@@ -66,24 +71,28 @@ def check_p1(run_dir: Path, flows: list, manifest: dict | None) -> tuple[str, st
                     f"{sum(cut_off.values())} response-less (telemetry){clean_note}")
 
 
-def check_p2(cli: dict, cli_problems: list[str], records: list[dict]) -> tuple[str, str]:
-    """Complete: the CLI and the log name the same messages and the same total usage."""
-    if cli_problems:
-        return "FAIL", "; ".join(cli_problems)
-    if not cli["results"]:
-        return "FAIL", "no result event in the CLI output"
-    cli_ids = set(cli["messages"])
+def check_p2(step: int, cli: dict, cli_problems: list[str], records: list[dict]) -> tuple[str, str]:
+    """Complete, per step: the CLI and the log name the same messages and the same usage."""
+    problems = [p for p in cli_problems if p.startswith(f"step {step:02d}:")]
+    if problems:
+        return "FAIL", "; ".join(problems)
+    cli_step = cli["steps"].get(step)
+    if cli_step is None:
+        return "FAIL", "no CLI output saved for this step"
+    if not cli_step["results"]:
+        return "FAIL", "no result event in the CLI output of this step"
+    cli_ids = set(cli_step["messages"])
     logged = {r["message"]["id"]: r["message"] for r in records if r["message"] is not None}
     only_cli, only_log = cli_ids - set(logged), set(logged) - cli_ids
     failures = []
-    if only_cli or only_log or len(logged) != sum(r["message"] is not None for r in records):
+    if only_cli or only_log:
         failures.append(f"message ids differ: {len(only_cli)} only in the CLI output, {len(only_log)} only in the log")
     unassembled = sum(r["message"] is None for r in records)
     if unassembled:
         failures.append(f"{unassembled} inference response(s) could not be assembled")
 
     cli_total = collections.Counter()
-    for result in cli["results"]:
+    for result in cli_step["results"]:
         cli_total.update(result["usage"])
     log_total = collections.Counter()
     for message in logged.values():
@@ -95,27 +104,27 @@ def check_p2(cli: dict, cli_problems: list[str], records: list[dict]) -> tuple[s
     if failures:
         return "FAIL", "; ".join(failures)
 
-    at_start = sum(cli["messages"][i][-1] == usage_numbers(logged[i]["usage_message_start"]) for i in cli_ids)
+    at_start = sum(cli_step["messages"][i][-1] == usage_numbers(logged[i]["usage_message_start"]) for i in cli_ids)
     return "PASS", (f"{len(cli_ids)} message id(s) match both ways; result usage equals summed final usage in all "
                     f"{len(USAGE_FIELDS)} fields; per-message CLI usage equals message_start usage for "
                     f"{at_start} of {len(cli_ids)} (informational)")
 
 
-def check_t1(run_dir: Path, numbered: list[tuple[int, dict]]) -> tuple[str, str]:
+def check_t1(run_dir: Path, records: list[dict]) -> tuple[str, str]:
     """Exact: bodies are in the dump, decode and parse fully, and extract's hashes still describe them."""
-    if not numbered:
+    if not records:
         return "FAIL", "no inference flow in the dump"
-    failures = [f"flow {n}: {error}" for n, record in numbered for error in record["errors"]]
+    failures = [f"flow {record['flow']}: {error}" for record in records for error in record["errors"]]
 
     index_path = run_dir / "extract" / "index.json"
     if not index_path.is_file():
         failures.append("extract/index.json is missing: run tools/extract first")
     else:
         entries = {e["flow"]: e for e in json.loads(index_path.read_text())["inference"]}
-        if set(entries) != {n for n, _ in numbered}:
+        if set(entries) != {record["flow"] for record in records}:
             failures.append("extract index lists other inference flows than the dump")
-        for n, record in numbered:
-            entry = entries.get(n)
+        for record in records:
+            entry = entries.get(record["flow"])
             if entry is None:
                 continue
             stale = []
@@ -128,26 +137,28 @@ def check_t1(run_dir: Path, numbered: list[tuple[int, dict]]) -> tuple[str, str]
                 if expected and (not path.is_file() or sha256(path.read_bytes()) != expected):
                     stale.append(f"file {path.name}")
             if stale:
-                failures.append(f"flow {n}: extract no longer matches the dump ({', '.join(stale)})")
+                failures.append(f"flow {record['flow']}: extract no longer matches the dump ({', '.join(stale)})")
     if failures:
         return "FAIL", "; ".join(failures)
-    encodings = collections.Counter(record["encoding"] or "identity" for _, record in numbered)
-    return "PASS", (f"{len(numbered)} inference flow(s): request JSON and response stream present, "
+    encodings = collections.Counter(record["encoding"] or "identity" for record in records)
+    return "PASS", (f"{len(records)} inference flow(s): request JSON and response stream present, "
                     f"decoded ({', '.join(sorted(encodings))}) and parsed to message_stop, only known types, "
-                    f"extract hashes match the dump")
+                    f"every flow belongs to a step, extract hashes match the dump")
 
 
-def check_t3(cli: dict, numbered: list[tuple[int, dict]]) -> tuple[str, str]:
-    """Exact: the text of the last main response is what the CLI reported as its result."""
-    main = [(n, r) for n, r in numbered if r["request_class"] == "main"]
+def check_t3(step: int, cli: dict, records: list[dict]) -> tuple[str, str]:
+    """Exact, per step: the text of the step's last main response is what the CLI reported as its result."""
+    main = [r for r in records if r["request_class"] == "main"]
     if not main:
-        return "FAIL", "no inference flow with request class main"
-    n, record = main[-1]
+        return "FAIL", "no inference flow with request class main in this step"
+    record = main[-1]
+    n = record["flow"]
     if record["message"] is None or not record["message"]["complete"]:
         return "FAIL", f"flow {n}: the last main response could not be assembled to message_stop"
-    if not cli["results"] or not isinstance(cli["results"][-1]["result"], str):
-        return "FAIL", "no result text in the CLI output"
-    logged, reported = message_text(record["message"]), cli["results"][-1]["result"]
+    results = cli["steps"].get(step, {}).get("results") or []
+    if not results or not isinstance(results[-1]["result"], str):
+        return "FAIL", "no result text in the CLI output of this step"
+    logged, reported = message_text(record["message"]), results[-1]["result"]
     if logged == reported:
         return "PASS", f"flow {n}: assembled text equals the CLI result ({len(logged)} characters)"
     offset = next((i for i, (a, b) in enumerate(zip(logged, reported)) if a != b), min(len(logged), len(reported)))
@@ -155,20 +166,74 @@ def check_t3(cli: dict, numbered: list[tuple[int, dict]]) -> tuple[str, str]:
                     f"first difference at offset {offset}")
 
 
+def _value(described: dict | None) -> str:
+    if described is None:
+        return "absent"
+    size = "" if described["length"] is None else f" of {described['length']}"
+    return f"{described['json_type']}{size} sha256 {described['sha256'][:12]}"
+
+
+def difference_line(d: dict) -> str:
+    where = f", in {d['message_role']} message" if d.get("message_role") else ""
+    block = f", {d['block_type']} block" if d["block_type"] else ""
+    offset = f", first difference at offset {d['first_difference']}" if "first_difference" in d else ""
+    if d.get("unaccounted"):
+        offset += ", no logged response produced it"
+    return (f"{d['path']}: {d['kind']}{where}{block}: {_value(d['before'])} -> {_value(d['after'])}{offset} "
+            f"[{d['rule'] or 'no rule'}]")
+
+
+def check_t2(chains: list[dict], chain_errors: list[str], n_records: int) -> list[dict]:
+    """Exact, per pair: request N+1 is request N plus the assembled response N plus new content."""
+    rows = []
+    if chain_errors:
+        rows.append({"id": "T2", "status": "FAIL", "reason": "; ".join(chain_errors)})
+    pairs = [(chain, a, b) for chain in chains for a, b in zip(chain["records"], chain["records"][1:])]
+    if not pairs and not chain_errors:
+        reason = "one record" if n_records == 1 else f"no chain with two records ({n_records} inference records)"
+        return [{"id": "T2", "status": "SKIP", "reason": reason}]
+    for number, (chain, previous, following) in enumerate(pairs, start=1):
+        pair = compare_pair(previous, following)
+        head = (f"flows {previous['flow']}->{following['flow']} (chain {chain['id']}, steps "
+                f"{previous['step']}->{following['step']})")
+        if pair["problem"]:
+            rows.append({"id": f"T2.{number}", "status": "FAIL", "reason": f"{head}: {pair['problem']}"})
+            continue
+        uncovered = [d for d in pair["differences"] if d["rule"] is None]
+        tail = ", ".join(f"{m['role']}[{', '.join(f'{k} x{v}' for k, v in sorted(m['blocks'].items()))}]"
+                         for m in pair["tail"]) or "nothing"
+        applied = ", ".join(f"{rule} applied {n} time(s)" for rule, n in sorted(pair["rules"].items())) \
+            or "no rule applied"
+        if uncovered:
+            stop = pair["prefix_stops_at"]
+            prefix = (f"expected prefix of {pair['prefix_messages']} messages stops matching at messages[{stop}]"
+                      if stop is not None else f"expected prefix of {pair['prefix_messages']} messages matches")
+            reason = (f"{head}: {len(uncovered)} difference(s) not covered by a rule; {prefix}; "
+                      f"new tail: {tail}; {applied}")
+        else:
+            reason = (f"{head}: expected prefix of {pair['prefix_messages']} messages matches, system, tools and "
+                      f"other keys equal; new tail: {tail}; {applied}")
+        rows.append({"id": f"T2.{number}", "status": "FAIL" if uncovered else "PASS", "reason": reason,
+                     "details": pair["differences"], "tail": pair["tail"], "rules": dict(pair["rules"])})
+    return rows
+
+
 def verify(run_dir: Path) -> list[dict]:
-    manifest = load_manifest(run_dir)
-    flows = load_flows(run_dir)
-    numbered = [(n, analyse_inference(flow)) for n, flow in enumerate(flows, start=1) if flow_class(flow) == "inference"]
-    records = [record for _, record in numbered]
-    cli_problems: list[str] = []
-    cli = read_cli(run_dir, cli_problems)
-    checks = [
-        ("P1", *check_p1(run_dir, flows, manifest)),
-        ("P2", *check_p2(cli, cli_problems, records)),
-        ("T1", *check_t1(run_dir, numbered)),
-        ("T3", *check_t3(cli, numbered)),
-    ]
-    return [{"id": check, "status": status, "reason": reason} for check, status, reason in checks]
+    run = analyse_run(run_dir)
+    records, cli = run["records"], run["cli"]
+    steps = sorted({*cli["steps"], *(s["n"] for s in (run["manifest"] or {}).get("steps", [])),
+                    *(r["step"] for r in records if r["step"] is not None)})
+    in_step = {step: [r for r in records if r["step"] == step] for step in steps}
+
+    def row(check, result):
+        return {"id": check, "status": result[0], "reason": result[1]}
+
+    rows = [row("P1", check_p1(run_dir, run["flows"], run["manifest"]))]
+    rows += [row(f"P2.{step}", check_p2(step, cli, run["cli_problems"], in_step[step])) for step in steps]
+    rows.append(row("T1", check_t1(run_dir, records)))
+    rows += check_t2(run["chains"], run["chain_errors"], len(records))
+    rows += [row(f"T3.{step}", check_t3(step, cli, in_step[step])) for step in steps]
+    return rows
 
 
 def main(argv=None) -> int:
@@ -183,7 +248,12 @@ def main(argv=None) -> int:
     (args.run_dir / "verify.json").write_text(json.dumps(
         {"run_id": manifest.get("run_id"), "profile": manifest.get("profile"), "checks": checks}, indent=2) + "\n")
     for check in checks:
-        print(f"{check['id']:<3} {check['status']:<4} {check['reason']}")
+        print(f"{check['id']:<5} {check['status']:<4} {check['reason']}")
+        uncovered = [d for d in check.get("details", []) if d["rule"] is None]
+        for difference in uncovered[:MAX_LINES]:
+            print("      " + difference_line(difference))
+        if len(uncovered) > MAX_LINES:
+            print(f"      ... and {len(uncovered) - MAX_LINES} more, all of them in verify.json")
     return 1 if any(check["status"] == "FAIL" for check in checks) else 0
 
 

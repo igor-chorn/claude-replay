@@ -23,7 +23,7 @@ def good_run(tmp_path, **kwargs):
 def statuses(run, expect_exit):
     done = run_tool("verify", run)
     assert done.returncode == expect_exit, done.stdout + done.stderr
-    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()}
+    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines() if not line.startswith(" ")}
     stored = json.loads((run / "verify.json").read_text())
     assert {c["id"]: c["status"] for c in stored["checks"]} == rows
     return rows, done.stdout
@@ -53,7 +53,8 @@ def test_extract_writes_derived_files(tmp_path):
     assert message["usage"]["output_tokens"] == 5 and message["usage_message_start"]["output_tokens"] == 1
 
     (entry,) = json.loads((out / "index.json").read_text())["inference"]
-    assert entry["chain"] == {"session_id": "SENTINEL-SESSION", "agent_id": None, "request_class": "main"}
+    assert entry["chain_key"] == {"session_id": "SENTINEL-SESSION", "agent_id": None, "request_class": "main"}
+    assert (entry["step"], entry["chain"], entry["position"]) == (1, "c1", 1)
     assert entry["request_sha256"] == hashlib.sha256(flow.request.raw_content).hexdigest()
     assert entry["response_raw_sha256"] == hashlib.sha256(flow.response.raw_content).hexdigest()
     assert entry["response_sse_sha256"] == hashlib.sha256(good_stream()).hexdigest()
@@ -112,8 +113,8 @@ def test_verify_passes_on_a_good_run(tmp_path):
     run = good_run(tmp_path)
     run_tool("extract", run)
     rows, out = statuses(run, expect_exit=0)
-    assert rows == {"P1": "PASS", "P2": "PASS", "T1": "PASS", "T3": "PASS"}
-    assert "clean: none of" in out
+    assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2": "SKIP", "T3.1": "PASS"}
+    assert "clean: none of" in out and "T2    SKIP one record" in out
     assert "Hello" not in out and BODY_SENTINEL not in out and SECRET not in out
 
 
@@ -128,7 +129,7 @@ def test_verify_needs_extract_and_notices_a_stale_one(tmp_path):
     write_flows(run, [flow])
     rows, out = statuses(run, expect_exit=1)
     assert rows["T1"] == "FAIL" and "extract no longer matches the dump (response" in out
-    assert rows["T3"] == "FAIL"
+    assert rows["T3.1"] == "FAIL"
 
 
 # Offline part of check K: each mutation of a good run must turn at least one check to FAIL,
@@ -169,11 +170,11 @@ def add_unknown_host(run):
 
 
 @pytest.mark.parametrize("mutation, failing", [
-    (drop_inference_flow, {"P2", "T1", "T3"}),
-    (truncate_response_body, {"P2", "T1", "T3"}),
-    (drop_one_sse_event, {"T3"}),
-    (edit_cli_result_text, {"T3"}),
-    (remove_cli_assistant_event, {"P2"}),
+    (drop_inference_flow, {"P2.1", "T1", "T3.1"}),
+    (truncate_response_body, {"P2.1", "T1", "T3.1"}),
+    (drop_one_sse_event, {"T3.1"}),
+    (edit_cli_result_text, {"T3.1"}),
+    (remove_cli_assistant_event, {"P2.1"}),
     (add_unknown_host, {"P1"}),
 ])
 def test_verify_fails_after_each_mutation(tmp_path, mutation, failing):
@@ -190,7 +191,7 @@ def test_t3_mismatch_reports_lengths_and_offset_only(tmp_path):
     rewrite_cli(run, lambda events: events[:-1] + [events[-1] | {"result": "Help me"}])
     run_tool("extract", run)
     _, out = statuses(run, expect_exit=1)
-    assert "T3  FAIL flow 1: assembled text has 5 characters, CLI result 7, first difference at offset 3" in out
+    assert "T3.1  FAIL flow 1: assembled text has 5 characters, CLI result 7, first difference at offset 3" in out
 
 
 def test_p1_details(tmp_path):
@@ -235,4 +236,4 @@ def test_p2_usage_mismatch(tmp_path):
     rewrite_cli(run, lambda events: events[:-1] + [events[-1] | {"usage": events[-1]["usage"] | {"output_tokens": 6}}])
     run_tool("extract", run)
     rows, out = statuses(run, expect_exit=1)
-    assert rows["P2"] == "FAIL" and "output_tokens: cli=6 log=5" in out
+    assert rows["P2.1"] == "FAIL" and "output_tokens: cli=6 log=5" in out

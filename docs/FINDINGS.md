@@ -300,3 +300,105 @@ Entries from here on: recording profiles (task 003). `clean` is logs/20261130T11
   fields only. (5) The CLI `result` string equals the concatenated `text_delta`s
   exactly; T3 needed no normalization.
 - Affects: P2, T1, T3
+
+Entries from here on: scenario A1-A2 (task 005), two runs ten minutes apart:
+logs/20261130T115546Z-A1-A2 and logs/20261130T120525Z-A1-A2. "Request 1 / response 1" is the inference
+call of step 1, "request 2" that of step 2 (started with `--resume`). Both runs
+agree on everything below unless a second number is given.
+
+## F-025 — Each step of A1-A2 makes exactly one inference request, class `main`; `--resume` adds no auxiliary inference request
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: flows.mitm, extract/index.json
+- Detail: run 1 has 16 flows (7 in step 1, 9 in step 2), run 2 has 26 (8 and 18). In
+  each step one `POST /v1/messages?beta=true` with `x-claude-code-request-class: main`;
+  no title, summary or compaction request. Every step is a new process and repeats
+  the start-up requests (`feature_flags`, `mcp_directory`, `client_config`, `telemetry`);
+  step 2 fetches `/api/claude_cli/bootstrap` three times instead of once.
+- Affects: P1, P2
+
+## F-026 — The session id survives `--resume`; the chain key of stage 1 is stable
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: steps/*/stdout.jsonl, flows.mitm
+- Detail: the CLI `session_id` of step 2 equals that of step 1, and the
+  `x-claude-code-session-id` header of request 2 equals that of request 1 and the CLI
+  value. Request class is `main` in both, no agent id. So (session id, agent id,
+  request class) identifies the chain across steps. `x-claude-code-prompt-id` is
+  different in each step; all other header names and the `anthropic-beta` value are
+  the same. The step given by the manifest's time windows agrees with the step whose
+  CLI output lists the message id.
+- Affects: chain grouping, T2
+
+## F-027 — `messages` of request 2: the system-role message changes form, the assistant message is echoed exactly, one new user message follows
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: extract/*.request.json, extract/*.message.json
+- Detail: request 1: [`user` with 3 text blocks; `system`-role message whose content is
+  one text block carrying `cache_control`]. Request 2: [the same `user` message, equal;
+  the `system`-role message with the same text as a plain string instead of a
+  one-block array, so without `cache_control`; an `assistant` message with only `role`
+  and `content`, equal to the message assembled from response 1 (one text block); a
+  new `user` message with one text block (the A2 prompt) carrying `cache_control`].
+  The only `cache_control` in `messages` is on the last block of the last message in
+  both requests. Response 1 has no thinking block, so the echo of thinking and its
+  signature is not observed yet.
+- Affects: T2 (difference `messages[1].content`: array of 1 -> string; not covered by R1)
+
+## F-028 — Between request 1 and request 2 `tools` and system blocks 2–4 are equal; system block 1 and two bookkeeping keys change
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: extract/*.request.json, flows.mitm
+- Detail: `system[0]` is a billing-header line of `name=value;` fields. Equal in both
+  requests: `cc_version`, `cc_entrypoint`, `cc_turn_origin`, `cc_prompt_index`. Changed:
+  `cch` (5 hex characters), `cc_turn_index` (grows), `cc_prompt_id` (equals the
+  `x-claude-code-prompt-id` request header of its own request). Added in request 2:
+  `cc_prev_req`, equal to the `request-id` response header of response 1. The block
+  grows from 192 to 234 characters. Other top-level keys: `diagnostics.previous_message_id`
+  goes from null to the message id of response 1; `data_flow.previous_message_ids` from
+  an empty list to a list holding that id. `model`, `max_tokens`, `thinking`, `metadata`,
+  `context_management`, `output_config`, `thread`, `stream` are equal. `tools`: 12
+  entries, equal.
+- Affects: T2 (three differences not covered by R1), D1
+
+## F-029 — R1 was not needed: no `cache_control` difference on an otherwise equal block occurs between request 1 and request 2
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2/verify.json, logs/20261130T120525Z-A1-A2/verify.json
+- Detail: T2 finds 4 differences in each run (F-027, F-028), all outside R1; R1 applied
+  0 times. The marker that request 1 carried disappears together with the block it
+  sat on, and the new marker sits in the new tail, which is not compared.
+- Affects: T2 allow-list (R1 still "pending observation")
+
+## F-030 — In step 2 the CLI `result` usage and `num_turns` cover that step only; cost and `modelUsage` cover the whole session
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: steps/02/stdout.jsonl vs extract/*.message.json
+- Detail: `result.usage` of step 2 equals the final usage of response 2 in all four
+  token fields; `num_turns` is 1 in both steps. `modelUsage` of step 2 holds the sums
+  over both steps, and `total_cost_usd` grows from 0.072 to 0.176;
+  `model_usage_since_last_result` holds the step-2 numbers. Step 2 emits two `assistant`
+  events for one message id, one per content block (thinking, text), both with the
+  `message_start` usage. The `request_id` of a CLI `assistant` event equals the
+  `request-id` response header of that inference call.
+- Affects: P2 (per step, on `result.usage`)
+
+## F-031 — Request 2 reads no more cache than request 1 and writes about as much again
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: extract/*.message.json
+- Detail: request 1: `input_tokens` 2, `cache_creation_input_tokens` 4,298,
+  `cache_read_input_tokens` 12,514. Request 2: 4 / 4,329 (4,330 in run 2) / 12,514. The
+  cache-read count is identical, so what request 1 wrote is not read back by request 2.
+- Affects: D2, stage 3 (cache behaviour)
+
+## F-032 — Response 2 opens with a thinking block that has an empty text and a signature
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T115546Z-A1-A2, logs/20261130T120525Z-A1-A2: extract/*.response.events.jsonl
+- Detail: block 0 is `thinking` with one `thinking_delta` of empty text and one
+  `signature_delta` (signature of 992 characters in run 1); block 1 is the text. The
+  request asks for `thinking` with `display: updates`. The CLI shows the same block
+  with empty text and the signature. `modelUsage` reports 37 thinking tokens.
+- Affects: T2 (echo of this block in a third request), D1
+
+## F-033 — Under `clean` some steps fetch the public plugin directory, from a host not seen before
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T120525Z-A1-A2/flows.mitm (step 2); absent from logs/20261130T115546Z-A1-A2 and from step 1 of the same run
+- Detail: 8 paged `GET api.anthropic.com/api/directory/plugins` (about 900 kB in total)
+  and one `GET downloads.claude.ai/claude-code-releases/plugins/claude-plugins-official/latest`
+  (40 bytes of text, a different user-agent family). None carries an auth header.
+  They are classed `plugin_directory`; `downloads.claude.ai` is a new host.
+- Affects: P1

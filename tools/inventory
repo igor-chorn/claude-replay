@@ -140,7 +140,10 @@ def main(argv=None) -> int:
             print(f"category: {m['category']}   scenario: {m['scenario']}   "
                   f"cases: {' '.join(m['cases']) if m['cases'] else None}   adhoc: {m['adhoc']}   "
                   f"prompts: {len(m['prompts'])}")
-            print(f"cases file: {m['cases_file']}   sha256: {m['cases_file_sha256']}")
+            # "cases_file" + "cases_file_sha256": manifests written before task 005
+            files = m["cases_files"] if "cases_files" in m else [{"file": m["cases_file"], "sha256": m["cases_file_sha256"]}]
+            for entry in files or []:
+                print(f"cases file: {entry['file']}   sha256: {entry['sha256']}")
         else:
             # recordings made before cases/*.toml existed carry a free-text label
             print(f"label (manifest without cases file): {m.get('case')}")

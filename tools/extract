@@ -4,7 +4,8 @@
     uv run tools/extract logs/<run-id>
 
 Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
-    index.json                   one entry per /v1/messages flow: chain key, hashes, files
+    index.json                   one entry per /v1/messages flow: step, chain, position in
+                                 the chain, hashes, files; plus the list of chains
     NNN.request.json             request body, byte-for-byte as in the dump
     NNN.request.meta.json        method, path, header names, safe header values
     NNN.response.sse             response stream, decompressed
@@ -23,9 +24,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rundata import (  # noqa: E402
-    CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_inference, flow_class, load_flows, sha256,
-)
+from rundata import CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_run, sha256  # noqa: E402
 
 
 def dump_json(path: Path, obj) -> None:
@@ -52,10 +51,10 @@ def request_meta(index: int, flow) -> dict:
     }
 
 
-def extract_flow(index: int, flow, out: Path) -> dict:
-    """Write the files of one inference flow; return its index entry (with 'errors')."""
+def extract_record(a: dict, out: Path) -> dict:
+    """Write the files of one inference record; return its index entry (with 'errors')."""
+    index, flow = a["flow"], a["flow_obj"]
     stem = f"{index:03d}"
-    a = analyse_inference(flow)
     req = flow.request
     files = {"request": f"{stem}.request.json", "request_meta": f"{stem}.request.meta.json"}
     (out / files["request"]).write_bytes(a["request_raw"])
@@ -64,7 +63,10 @@ def extract_flow(index: int, flow, out: Path) -> dict:
     entry = {
         "flow": index,
         "flow_id": flow.id,
-        "chain": {
+        "step": a["step"],
+        "chain": a["chain"],
+        "position": a["position"],
+        "chain_key": {
             "session_id": req.headers.get("x-claude-code-session-id"),
             "agent_id": req.headers.get("x-claude-code-agent-id"),
             "request_class": a["request_class"],
@@ -112,15 +114,19 @@ def extract_flow(index: int, flow, out: Path) -> dict:
     return entry
 
 
-def extract(run_dir: Path) -> tuple[list[dict], Path]:
+def extract(run_dir: Path) -> tuple[list[dict], list[str], Path]:
     out = run_dir / "extract"
     if out.exists():
         shutil.rmtree(out)
     out.mkdir()
-    entries = [extract_flow(index, flow, out)
-               for index, flow in enumerate(load_flows(run_dir), start=1) if flow_class(flow) == "inference"]
-    dump_json(out / "index.json", {"dump_sha256": sha256((run_dir / "flows.mitm").read_bytes()), "inference": entries})
-    return entries, out
+    run = analyse_run(run_dir)
+    entries = [extract_record(record, out) for record in run["records"]]
+    chains = [{"id": c["id"], "session_id": c["session_id"], "agent_id": c["agent_id"],
+               "request_class": c["request_class"], "flows": [r["flow"] for r in c["records"]],
+               "steps": [r["step"] for r in c["records"]]} for c in run["chains"]]
+    dump_json(out / "index.json", {"dump_sha256": sha256((run_dir / "flows.mitm").read_bytes()),
+                                   "inference": entries, "chains": chains, "chain_errors": run["chain_errors"]})
+    return entries, run["chain_errors"], out
 
 
 def main(argv=None) -> int:
@@ -130,12 +136,14 @@ def main(argv=None) -> int:
     if not (args.run_dir / "flows.mitm").is_file():
         print(f"extract: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
         return 2
-    entries, out = extract(args.run_dir)
+    entries, chain_errors, out = extract(args.run_dir)
     print(f"{len(entries)} inference flow(s) -> {out}")
-    failed = False
+    failed = bool(chain_errors)
+    for error in chain_errors:
+        print(f"! {error}")
     for e in entries:
-        chain = e["chain"]
-        print(f"flow {e['flow']}: class={chain['request_class']} status={e['status']} "
+        print(f"flow {e['flow']}: step={e['step']} chain={e['chain']} position={e['position']} "
+              f"class={e['chain_key']['request_class']} status={e['status']} "
               f"request={e['request_bytes']}b response={e['response_raw_bytes']}b "
               f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
         for error in e["errors"]:
