@@ -2,6 +2,33 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after report 006)
+
+- **Stages 2 and 3 are closed.** Scenario `A1-A5` passes all 16 rows; the
+  offline part of category A is complete under the subscription login.
+- **R1 is removed** (report 006, question 1). Reason: an allow-list rule
+  without an observation behind it only widens what T2 tolerates.
+- **R5 is tightened** to exactly one entry, the previous response's message id
+  (question 2, F-037).
+- **Chain-start conditions become rule R0, row `T2.0`**, checked on the first
+  record of every chain, also in a single-record run (question 3).
+- **The owner's key file is `~/.claude_key/key_2026_11_30`** (replaces the path
+  in the entry below). The tools take the path from `--key-file`, defaulting to
+  this one, so a rotated key needs no code change.
+- **Stage 4 is split in two.** Task 007 proves that a replay is accepted at
+  all (D1) on two records before task 008 spends requests on the full matrix.
+  Reason: D1 is the main unknown; if the API rejects a replay sent with only
+  the three recorded headers, the plan changes and nothing more should be sent.
+- **A rejected replay is a finding, not something to work around.** No
+  `x-claude-code-*` or `x-app` headers are added to get a request accepted.
+  Reason: our tool must not present itself as Claude Code.
+- **D3 and D4 are defined by measurements** (see `docs/PLAN.md`). Reason: the
+  implementing agent must be able to compute them without reading answers for
+  meaning, and the thresholds must be fixed before the data exists.
+- **Evidence recordings do not pin `--model`.** The key run uses whatever
+  Claude Code chooses with that key; the replay sends the recorded body, so it
+  uses the same model.
+
 ## 2026-11-30 (after report 005)
 
 - **T2 rules R2–R5 are accepted** as proposed in report 005 (questions 1–4);
