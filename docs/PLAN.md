@@ -34,29 +34,40 @@ T2 normalization starts with an empty allow-list. Each allowed difference
 compaction) is added only after it has been observed and written to
 `docs/FINDINGS.md`.
 
-## Scope now: group A only (plain dialogue, no tools)
+## Terms
 
-| Id | Prompt | Looks at |
+- **Category** — a kind of interaction: A, B, ... I.
+- **Case** — one prompt inside a category: A1, A2, ...
+- **Scenario** — several cases run as one session, named by its ends, for
+  example `A1-A5`. The first case is a fresh `claude -p`; each following case
+  uses `--resume <session_id>`.
+- **Run** — one recording of a case or a scenario: one directory under `logs/`.
+
+Cases and scenarios are defined in `cases/<category>.toml`, one file per
+category. Those files are part of the plan.
+
+## Scope now: category A only (plain dialogue, no tools)
+
+| Case | Prompt | Looks at |
 |---|---|---|
 | A1 | Say hello. | shortest possible exchange |
 | A2 | Explain the Sieve of Eratosthenes. | long answer |
 | A3 | Explain the Sieve of Eratosthenes in three sentences. | format constraint |
-| A4 | Translate the previous answer into Russian. | uses previous turn |
+| A4 | Translate the previous answer into Russian. | uses the previous turn |
 | A5 | Now explain it in more detail. | continues the dialogue |
 
-A multi-step case is one session: step 1 is a fresh `claude -p`, later steps use
-`--resume <session_id>`.
+The authoritative text is `cases/A.toml`; this table is a copy for reading.
 
 Stages:
 
-1. **A1 alone** — debug capture, parsing, P1, P2, T1, T3.
+1. **Case A1** — debug capture, parsing, P1, P2, T1, T3.
    Capture and inventory: done (task 001). Capture without the addon: task 002.
-   Clean profile, extract, verify: task 003.
-2. **A1 → A2** — first `--resume` boundary; build the T2 allow-list.
-3. **A1 → A5** — whole chain, token growth, cache behaviour.
-4. **With API key** — re-record group A with the key, replay within minutes: D1–D4, K.
+   Clean profile, extract, verify: task 003. Cases file: task 004.
+2. **Scenario A1-A2** — first `--resume` boundary; build the T2 allow-list.
+3. **Scenario A1-A5** — whole chain, token growth, cache behaviour.
+4. **With API key** — re-record category A with the key, replay within minutes: D1–D4, K.
 
-Groups B–I (search, OS tools, project work, agents, errors, permissions, MCP,
+Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
 
 ## Components
@@ -64,7 +75,7 @@ subagents) come later and are out of scope until this file says otherwise.
 | Tool | Purpose |
 |---|---|
 | `tools/viamitm` | run one command with proxy env vars set, without touching the shell env |
-| `tools/run_case` | start capture, run the steps of a case, save CLI output and a manifest |
+| `tools/run_case` | start capture, run a case or a scenario, save CLI output and a manifest |
 | `tools/inventory` | sanitized overview of a recorded run (P1) |
 | `tools/extract` | recording → one record per `/v1/messages` call, grouped into chains |
 | `tools/verify` | P1, P2, T1, T2, T3 and the K mutations |

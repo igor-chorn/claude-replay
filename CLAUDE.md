@@ -45,14 +45,20 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
 6. **Unknown means error.** An SSE event type, content-block type, delta type,
    host or endpoint the code does not know must be reported loudly (non-zero
    exit or an explicit "unknown" bucket in the output). Never skip silently.
-7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, or `tasks/*.md` (except
-   your own `*.report.md`). If they are wrong, say so in the report.
+7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, or
+   `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
+
+## Terms
+
+Category = A, B, ... (a kind of interaction). Case = one prompt, A1, A2, ...
+Scenario = several cases in one session, e.g. `A1-A5`. Run = one recording.
+Use these words this way in code, output, reports and the HOWTO.
 
 ## Who writes what
 
 | Path | Owner |
 |---|---|
-| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `tasks/NNN-*.md` | planning chat |
+| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `tasks/NNN-*.md` | planning chat |
 | `tools/`, `tests/`, `pyproject.toml`, `uv.lock`, `docs/FINDINGS.md`, `docs/HOWTO.ru.md`, `tasks/NNN-*.report.md` | you |
 
 Both sides commit to `main`. Run `git pull --rebase` before you start and before

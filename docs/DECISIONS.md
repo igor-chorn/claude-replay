@@ -2,6 +2,25 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after report 002)
+
+- **Terms: category (A, B, ...), case (A1, A2, ...), scenario (several cases
+  in one session, e.g. `A1-A5`), run (one recording).** Owner's wording.
+  "Group" and "multi-step case" are no longer used.
+- **Cases and scenarios live in `cases/<category>.toml`**, owned by the
+  planning chat; `run_case` takes a case or scenario name, not prompt text.
+  Reason: the prompt text is defined once, and a recording cannot carry a
+  label that does not match what was sent.
+- **P1 and paths that vary between runs** (report 002, question 1): any path
+  in the known class table passes; a host or path seen for the first time is
+  `UNKNOWN` and fails P1 until it is added to the table together with a
+  finding. Reason: "unknown means error" stays, and one recording is not
+  expected to show every optional request.
+- **A TLS handshake failure of any kind fails P1** (report 002, question 2),
+  including a client that only hung up during the handshake. Reason: a silent
+  hang-up is also how a client that rejects our CA can look. None has occurred
+  in a real recording; revisit only if it does. The remedy is to record again.
+
 ## 2026-11-30
 
 - **The `tee_sse.py` addon is removed; mitmproxy writes the whole dump itself**

@@ -1,0 +1,35 @@
+# Category A — plain dialogue, no tools.
+# Owner: planning chat.
+#
+# A case is one prompt. A scenario is a list of cases run as one session:
+# the first case starts a fresh session, each following case resumes it.
+
+[category]
+id = "A"
+title = "Plain dialogue, no tools"
+
+[cases.A1]
+prompt = "Say hello."
+looks_at = "shortest possible exchange"
+
+[cases.A2]
+prompt = "Explain the Sieve of Eratosthenes."
+looks_at = "long answer"
+
+[cases.A3]
+prompt = "Explain the Sieve of Eratosthenes in three sentences."
+looks_at = "format constraint"
+
+[cases.A4]
+prompt = "Translate the previous answer into Russian."
+looks_at = "uses the previous turn"
+
+[cases.A5]
+prompt = "Now explain it in more detail."
+looks_at = "continues the dialogue"
+
+[scenarios.A1-A2]
+cases = ["A1", "A2"]
+
+[scenarios.A1-A5]
+cases = ["A1", "A2", "A3", "A4", "A5"]

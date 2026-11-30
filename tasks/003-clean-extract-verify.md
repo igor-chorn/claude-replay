@@ -112,4 +112,4 @@ At most 4 runs of `claude -p "Say hello."`. Nothing else.
 
 ## Out of scope
 
-T2, multi-step recordings, replay, groups other than A.
+T2, scenarios, replay, categories other than A.
