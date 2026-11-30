@@ -2,6 +2,29 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after reports 003 and 004)
+
+- **Stage 1 is closed.** A `clean` run of case A1 passes P1, P2, T1 and T3.
+- **`clean` is defined as `--safe-mode`, as found** (report 003, question 1).
+  The plan no longer claims that the system prompt is "the default one";
+  it claims that nothing personal reaches the session and the built-in tool
+  list is unchanged. The one built-in agent and the ~2,100 characters that
+  safe mode removes are not itemised now. Reason: for a logging proof the
+  recording must be machine-independent, not identical to an everyday session.
+  Revisit when a category needs agents (E, I) or MCP (H).
+- **`mcp_directory` and `account` requests are default traffic** under `clean`
+  (report 003, question 2).
+- **The T2 allow-list is a table of named rules in `docs/PLAN.md`.** The
+  implementing agent may implement only the rules listed there; any other
+  difference stays a FAIL and comes back as an open question. Reason: what T2
+  tolerates decides what T2 proves.
+- **A manifest lists every cases file that contributed a prompt, each with its
+  sha256** (report 004, question 1).
+- **"Step" stays** as the word for one `claude -p` invocation inside a run.
+- **Recordings are disposable until the evidence stage.** Evidence paths in
+  FINDINGS are local hints; a finding stands on its date and Claude Code
+  version. From stage 4 on, the recordings behind D1–D4 are kept.
+
 ## 2026-11-30 (after report 002)
 
 - **Terms: category (A, B, ...), case (A1, A2, ...), scenario (several cases

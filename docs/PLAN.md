@@ -29,10 +29,14 @@ from run to run), so most checks below are deterministic.
 | D4 | Sufficient | 3–5 replays of the final request: the original answer lies within the spread of the replays | yes |
 | K  | Control | Deliberately damaged logs (drop a message, truncate a tool_result, drop a system block) make T2 fail and D2 change | partly |
 
-T2 normalization starts with an empty allow-list. Each allowed difference
-(for example moving `cache_control` markers, history rebuilt on `--resume`,
-compaction) is added only after it has been observed and written to
-`docs/FINDINGS.md`.
+T2 compares parsed JSON, not bytes. Every difference between what request
+N+1 should contain and what it does contain is either covered by a named rule
+of the allow-list below or makes T2 fail. A rule is added here only after the
+difference has been observed and written to `docs/FINDINGS.md`.
+
+| Rule | Allowed difference | Finding |
+|---|---|---|
+| R1 | a `cache_control` key added to, removed from, or changed on a block that is otherwise equal | pending observation (task 005) |
 
 ## Terms
 
@@ -42,6 +46,8 @@ compaction) is added only after it has been observed and written to
   example `A1-A5`. The first case is a fresh `claude -p`; each following case
   uses `--resume <session_id>`.
 - **Run** — one recording of a case or a scenario: one directory under `logs/`.
+- **Step** — one `claude -p` invocation inside a run; a scenario of five cases
+  is a run of five steps.
 
 Cases and scenarios are defined in `cases/<category>.toml`, one file per
 category. Those files are part of the plan.
@@ -60,10 +66,10 @@ The authoritative text is `cases/A.toml`; this table is a copy for reading.
 
 Stages:
 
-1. **Case A1** — debug capture, parsing, P1, P2, T1, T3.
-   Capture and inventory: done (task 001). Capture without the addon: task 002.
-   Clean profile, extract, verify: task 003. Cases file: task 004.
-2. **Scenario A1-A2** — first `--resume` boundary; build the T2 allow-list.
+1. **Case A1** — capture, parsing, P1, P2, T1, T3. **Done** (tasks 001–004):
+   a `clean` A1 run passes all four checks.
+2. **Scenario A1-A2** — first `--resume` boundary; chains; T2 with its
+   allow-list; P2 and T3 per step. Task 005.
 3. **Scenario A1-A5** — whole chain, token growth, cache behaviour.
 4. **With API key** — re-record category A with the key, replay within minutes: D1–D4, K.
 
@@ -91,11 +97,11 @@ subagents) come later and are out of scope until this file says otherwise.
 - Each recorded session runs in an empty scratch directory **outside this
   repository** (Claude Code loads `CLAUDE.md` from ancestor directories, F-012)
   and with a minimal environment.
-- Two recording profiles. **`clean`** (default, used for all evidence): nothing
-  from the user-level configuration reaches the session — no user `CLAUDE.md`,
-  plugins, MCP servers, hooks, skills or auto memory — while Claude Code's own
-  default system prompt and built-in tools stay as they are. **`as-is`**: the
-  machine's configuration untouched; for comparison only.
+- Two recording profiles. **`clean`** (default, used for all evidence) is
+  Claude Code's own `--safe-mode` and nothing else (F-021): no user `CLAUDE.md`,
+  auto memory, user plugins, account skills or MCP servers reach the session;
+  the built-in tool list is unchanged. **`as-is`**: the machine's
+  configuration untouched; for comparison only.
 - Credential files are never copied, moved or edited to achieve isolation.
 - Both `HTTPS_PROXY` and `HTTP_PROXY` are set; TLS handshake failures are
   taken from the mitmdump log.
