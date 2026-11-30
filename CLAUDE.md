@@ -86,4 +86,6 @@ No code in reports. No log excerpts beyond sanitized counts and names.
 - Python via `uv`; mitmproxy via `uv tool run --from mitmproxy ...` or as a
   project dependency, your choice (state it in the report).
 - Tests with `pytest`. Tests must run offline, on synthetic data.
-- Code, comments, docs and reports are in English.
+- Code, comments, docs and reports are in English. The one exception is
+  `docs/HOWTO.ru.md`: the owner's manual, in Russian. Whenever a task changes
+  how the tools are used, update it in the same commit.

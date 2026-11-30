@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-11-27.
+Owner of this file: planning chat. Last updated: 2026-11-30.
 
 ## Goal
 
@@ -20,7 +20,7 @@ from run to run), so most checks below are deterministic.
 |---|---|---|---|
 | P1 | Complete | Every host and path in the recording is classified; no unknowns; no TLS handshake failures (a client that rejected our CA is traffic we did not see); flows without a response only in class `telemetry` (F-014) | no |
 | P2 | Complete | The set of assistant `message.id`s in the CLI `stream-json` output equals the set of message ids in the logged inference responses, in both directions; the usage in the CLI `result` event equals the final usage summed over those responses, field by field. Per-message usage in the CLI equals `message_start` usage, not final usage (F-010) — informational | no |
-| T1 | Exact | Request bodies and SSE streams are stored as raw bytes, as received (the stream may be gzip, F-008), with sha256; the tee copy equals mitmproxy's own stored copy; decompressed and parsed forms are derived; unknown event/block/delta types are errors | no |
+| T1 | Exact | Request bodies and SSE streams are in the mitmproxy dump as raw bytes, as received (the stream may be gzip, F-008); each stream decompresses without error and parses to `message_stop`; decompressed and parsed forms are derived and carry the sha256 of the raw bytes they came from; unknown event/block/delta types are errors. Whether the bytes are the right ones is shown by P2 and T3, which compare against the CLI's own view | no |
 | T2 | Exact | Chain consistency: request N+1 = messages of request N + assistant message assembled from response N + new user/tool_result content, after normalization. Every other difference is printed as a diff | no |
 | T3 | Exact | Final text assembled from the last SSE response equals `result` in the CLI output | no |
 | D1 | Sufficient | The API accepts the replayed request (HTTP 200, no validation error, thinking signatures accepted) | yes |
@@ -50,7 +50,8 @@ A multi-step case is one session: step 1 is a fresh `claude -p`, later steps use
 Stages:
 
 1. **A1 alone** — debug capture, parsing, P1, P2, T1, T3.
-   Capture and inventory: done (task 001). Clean profile, extract, verify: task 002.
+   Capture and inventory: done (task 001). Capture without the addon: task 002.
+   Clean profile, extract, verify: task 003.
 2. **A1 → A2** — first `--resume` boundary; build the T2 allow-list.
 3. **A1 → A5** — whole chain, token growth, cache behaviour.
 4. **With API key** — re-record group A with the key, replay within minutes: D1–D4, K.
@@ -62,7 +63,6 @@ subagents) come later and are out of scope until this file says otherwise.
 
 | Tool | Purpose |
 |---|---|
-| `tools/tee_sse.py` | mitmproxy addon: pass SSE through as a stream and tee the raw bytes to disk |
 | `tools/viamitm` | run one command with proxy env vars set, without touching the shell env |
 | `tools/run_case` | start capture, run the steps of a case, save CLI output and a manifest |
 | `tools/inventory` | sanitized overview of a recorded run (P1) |
@@ -72,8 +72,11 @@ subagents) come later and are out of scope until this file says otherwise.
 
 ## Recording rules
 
-- Proxy must not buffer streaming responses: Claude Code reads SSE event by
-  event and aborts a stream that stays silent too long.
+- Capture is plain `mitmdump -w` with two built-in options and no addon:
+  `stream_large_bodies=1` (pass bodies through as they arrive — Claude Code
+  reads SSE event by event and aborts a stream that stays silent too long) and
+  `store_streamed_bodies=true` (keep the streamed bodies in the dump). The dump
+  `flows.mitm` is the single source of truth for a run.
 - Each recorded session runs in an empty scratch directory **outside this
   repository** (Claude Code loads `CLAUDE.md` from ancestor directories, F-012)
   and with a minimal environment.
@@ -83,8 +86,8 @@ subagents) come later and are out of scope until this file says otherwise.
   default system prompt and built-in tools stay as they are. **`as-is`**: the
   machine's configuration untouched; for comparison only.
 - Credential files are never copied, moved or edited to achieve isolation.
-- Both `HTTPS_PROXY` and `HTTP_PROXY` are set; TLS handshake failures seen by
-  the proxy are recorded.
+- Both `HTTPS_PROXY` and `HTTP_PROXY` are set; TLS handshake failures are
+  taken from the mitmdump log.
 - Each run has a manifest: tool versions, flags, timestamps, exit codes, and the
   kind of authentication used (`api_key` or `oauth` — the kind only).
 - Recordings made under a subscription login are for tool debugging only.

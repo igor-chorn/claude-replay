@@ -2,6 +2,20 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30
+
+- **The `tee_sse.py` addon is removed; mitmproxy writes the whole dump itself**
+  (`stream_large_bodies=1`, `store_streamed_bodies=true`). Owner's decision.
+  Reason: fewer moving parts and one file per run that `mitmdump` can read
+  back; the second copy only guarded our own addon, not the capture as such.
+  Given up: per-chunk timestamps, writing the stream to disk while it arrives,
+  and the two-copy comparison in T1. This replaces the 2026-11-27 entries
+  "Capture with ... a streaming tee addon" and "T1 ... gets a second copy".
+- **TLS handshake failures are read from the mitmdump log**, not from an addon.
+  Reason: no addon any more.
+- **`docs/HOWTO.ru.md` is the owner's manual, written in Russian** and kept in
+  step with the tools by the implementing agent.
+
 ## 2026-11-27 (after report 001)
 
 - **Recordings use a `clean` profile by default** (answers report 001, open

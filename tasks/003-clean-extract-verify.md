@@ -1,22 +1,16 @@
-# Task 002 — Clean profile, extract, verify (A1)
+# Task 003 — Clean profile, extract, verify (A1)
 
-Read `docs/DECISIONS.md` (top section) and the changed rows of `docs/PLAN.md`
-first. Report 001 is accepted; its three suggestions about capture are adopted
-below.
+Do task 002 first. Read `docs/DECISIONS.md` (top sections) and
+`docs/PLAN.md` again; both changed after report 001.
 
 ## Goal
 
 Finish stage 1 of the plan: a clean A1 recording that passes P1, P2, T1 and T3.
 
-## Part A — capture changes and the `clean` profile
+## Part A — the `clean` profile
 
-1. `viamitm` also sets `HTTP_PROXY`.
-2. The addon records TLS handshake failures (host, time) into the run
-   directory. Inventory lists them.
-3. Turn on mitmproxy's `store_streamed_bodies`, so each stream exists twice:
-   our tee file and mitmproxy's own copy in the flow.
-4. `run_case --profile clean|as-is`, default `clean`. The manifest records the
-   profile and the exact flags and environment variables that implement it.
+`run_case --profile clean|as-is`, default `clean`. The manifest records the
+profile and the exact flags and environment variables that implement it.
 
 `clean` means: no user-level `CLAUDE.md`, plugins, MCP servers, hooks, skills
 or auto memory reach the session, while Claude Code's default system prompt and
@@ -69,9 +63,10 @@ the same as JSON into the run directory, exits non-zero on any FAIL.
   directions; CLI `result` usage = final usage summed over those responses,
   field by field. Per-message CLI usage vs `message_start` usage: report, do
   not fail.
-- **T1** — tee sha256 = sidecar sha256 = sha256 of mitmproxy's stored copy;
-  stream decompresses and parses to the end; request body is valid JSON; only
-  known types.
+- **T1** — every inference flow in the dump has a request body and a response
+  body; the response body decompresses without error and parses to
+  `message_stop`; the request body is valid JSON; only known types; the
+  sha256 values recorded by `extract` still match the dump.
 - **T3** — text assembled from the last `main` inference response equals the
   CLI `result` string exactly. On mismatch print lengths and the first
   differing offset, never the text.
@@ -86,7 +81,7 @@ not stub them.
   `signature_delta`; several blocks; `ping`; an `error` event mid-stream; a
   truncated stream; an unknown event, block and delta type.
 - Verify must FAIL on a synthetic run after each of these mutations: an
-  inference stream file removed; one byte flipped in a tee file; one SSE event
+  inference flow removed from the dump; a stored response body truncated; one SSE event
   dropped; the CLI result text edited; a CLI assistant event removed; an
   unknown host added. This is the offline part of check K.
 
