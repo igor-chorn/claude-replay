@@ -234,10 +234,10 @@ def read_proxy_log(path: Path) -> tuple[collections.Counter, collections.Counter
             if line.strip() and not LOG_FLOW_SUMMARY.fullmatch(line):
                 other[line.strip()] += 1
             continue
-        message = record.group(2)
+        message = record[2]
         failure = TLS_FAILURE.match(message)
         if failure:
-            tls[re.sub(r":\d+$", "", failure.group(1) or "?")] += 1
+            tls[re.sub(r":\d+$", "", failure[1] or "?")] += 1
         elif not LOG_ROUTINE.fullmatch(message):
             other[message] += 1
     return tls, other
@@ -301,7 +301,15 @@ def main(argv=None) -> int:
     if manifest_path.is_file():
         m = json.loads(manifest_path.read_text())
         print("== Run ==")
-        print(f"run id: {m.get('run_id')}   case: {m.get('case')}   model flag: {m.get('model')}")
+        print(f"run id: {m.get('run_id')}   model flag: {m.get('model')}")
+        if "adhoc" in m:
+            print(f"category: {m['category']}   scenario: {m['scenario']}   "
+                  f"cases: {' '.join(m['cases']) if m['cases'] else None}   adhoc: {m['adhoc']}   "
+                  f"prompts: {len(m['prompts'])}")
+            print(f"cases file: {m['cases_file']}   sha256: {m['cases_file_sha256']}")
+        else:
+            # recordings made before cases/*.toml existed carry a free-text label
+            print(f"label (manifest without cases file): {m.get('case')}")
         print(f"claude code: {m.get('claude_code_version')}   mitmproxy: {m.get('mitmproxy_version')}")
         print(f"auth kind: {m.get('auth_kind')}   started: {m.get('started_at')}   ended: {m.get('ended_at')}")
         print("steps: " + ", ".join(f"{s.get('n')}:exit={s.get('exit_code')}" for s in m.get("steps", [])))
@@ -312,7 +320,7 @@ def main(argv=None) -> int:
         problems.append("manifest.json is missing")
 
     rows = []
-    groups = collections.defaultdict(lambda: {"n": 0, "req": 0, "resp": 0, "headers": set(),
+    totals = collections.defaultdict(lambda: {"n": 0, "req": 0, "resp": 0, "headers": set(),
                                              "safe": collections.defaultdict(set)})
     inference = []
     with open(flows_path, "rb") as f:
@@ -347,7 +355,7 @@ def main(argv=None) -> int:
         rows.append((idx, cls, req.method, host, path, resp.status_code if resp is not None else "-",
                      len(req_body), ctype, body_encoding or "-", len(body), duration))
 
-        g = groups[(cls, host, path.split("?")[0])]
+        g = totals[(cls, host, path.split("?")[0])]
         g["n"] += 1
         g["req"] += len(req_body)
         g["resp"] += len(body)
@@ -397,13 +405,13 @@ def main(argv=None) -> int:
         print(f"{r[0]:>3} {r[1]:<15} " + " ".join(str(x) for x in r[2:]))
 
     print("\n== Totals per host and path ==")
-    for (cls, host, path), g in sorted(groups.items()):
+    for (cls, host, path), g in sorted(totals.items()):
         print(f"{cls:<15} {host}{path}  flows={g['n']} req_bytes={g['req']} resp_bytes={g['resp']}")
     per_class = collections.Counter(r[1] for r in rows)
     print("per class: " + fmt_counter(per_class))
 
     print("\n== Request headers per host and path (names; values for the safelist only) ==")
-    for (cls, host, path), g in sorted(groups.items()):
+    for (cls, host, path), g in sorted(totals.items()):
         print(f"{cls} {host}{path}")
         print("  names: " + " ".join(sorted(g["headers"])))
         for name in SAFE_HEADER_VALUES:

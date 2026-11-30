@@ -16,6 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 TOOLS = REPO / "tools"
 MITMDUMP = Path(sys.executable).parent / "mitmdump"
+sys.path.insert(0, str(TOOLS))
 
 PAUSE = 0.4
 # Deliberately awkward: CRLF line ends, multi-byte UTF-8, bytes that are not

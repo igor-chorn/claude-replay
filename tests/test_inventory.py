@@ -68,7 +68,11 @@ def make_flow(host: str, method: str, path: str, body: bytes = b"", content_type
     return flow
 
 
-def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log=ROUTINE_LOG):
+NAMED = {"category": "A", "scenario": None, "cases": ["A1"], "prompts": ["Say hello."],
+         "cases_file": "cases/A.toml", "cases_file_sha256": "0" * 64, "adhoc": False}
+
+
+def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log=ROUTINE_LOG, manifest_extra=NAMED):
     """A run directory whose inference response body is `stream`, stored as given."""
     run = tmp_path / "run"
     (run / "steps" / "01").mkdir(parents=True)
@@ -100,7 +104,7 @@ def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log
     ]
     (run / "steps" / "01" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in cli))
     (run / "manifest.json").write_text(json.dumps({
-        "run_id": "synthetic", "case": "A1", "auth_kind": "oauth",
+        "run_id": "synthetic", "auth_kind": "oauth", **manifest_extra,
         "steps": [{"n": 1, "exit_code": 0}], "claude_env_names": ["HOME", "PATH"],
     }))
     return run
@@ -126,6 +130,25 @@ def test_classifies_synthetic_run(tmp_path):
            "cache_read_input_tokens=20 output_tokens=5" in out
     assert "in_sse=yes usage_equals_sse_final=no usage_equals_sse_message_start=yes" in out
     assert "result usage equals that sum: yes" in out
+
+
+def test_manifest_fields_old_and_new(tmp_path):
+    named = inventory(make_run(tmp_path / "a", good_stream())).stdout
+    assert "category: A   scenario: None   cases: A1   adhoc: False   prompts: 1" in named
+    assert "cases file: cases/A.toml   sha256: " + "0" * 64 in named
+
+    scenario = NAMED | {"scenario": "A1-A2", "cases": ["A1", "A2"], "prompts": ["Say hello.", "x"]}
+    assert "scenario: A1-A2   cases: A1 A2   adhoc: False   prompts: 2" in \
+        inventory(make_run(tmp_path / "b", good_stream(), manifest_extra=scenario)).stdout
+
+    adhoc = {"category": None, "scenario": None, "cases": None, "prompts": ["x"],
+             "cases_file": None, "cases_file_sha256": None, "adhoc": True}
+    assert "category: None   scenario: None   cases: None   adhoc: True   prompts: 1" in \
+        inventory(make_run(tmp_path / "c", good_stream(), manifest_extra=adhoc)).stdout
+
+    # manifests written by tasks 001 and 002
+    old = inventory(make_run(tmp_path / "d", good_stream(), manifest_extra={"case": "A1"}))
+    assert old.returncode == 0 and "label (manifest without cases file): A1" in old.stdout
 
 
 def test_output_is_sanitized(tmp_path):

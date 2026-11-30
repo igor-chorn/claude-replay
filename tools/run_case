@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Record one case: start mitmdump, run the steps with claude -p, write a manifest.
+"""Record one run: start mitmdump, run a case or a scenario with claude -p, write a manifest.
 
-    uv run tools/run_case --case A1 "Say hello."
-    uv run tools/run_case --case A1-A2 "Say hello." "Explain the Sieve of Eratosthenes."
+    uv run tools/run_case A1                  a case: one prompt, one session
+    uv run tools/run_case A1-A5               a scenario: several cases in one session
+    uv run tools/run_case --list              what is defined in cases/*.toml
+    uv run tools/run_case --prompt "..."      ad-hoc run, not evidence; repeat for one session
 
-Every prompt is one step. Step 1 is a fresh session; later steps resume it.
-Leaves logs/<run-id>/ with:
+Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
+invocation (a step): the first starts a fresh session, the following ones
+resume it. Leaves logs/<run-id>/ with:
     manifest.json  flows.mitm  mitmdump.log
     steps/NN/stdout.jsonl  steps/NN/stderr.txt
 
@@ -35,6 +38,8 @@ from mitmproxy import io as mitm_io
 
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+import cases as cases_lib  # noqa: E402
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Pass every body through as it arrives instead of buffering it (Claude Code
 # aborts a silent stream), and still keep the streamed bodies in the dump.
@@ -115,8 +120,11 @@ def stop_mitmdump(proc: subprocess.Popen) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("prompts", nargs="+", metavar="PROMPT", help="one prompt per step")
-    ap.add_argument("--case", default="case", help="case label used in the run id")
+    ap.add_argument("name", nargs="?", help="case id (A1) or scenario name (A1-A5)")
+    ap.add_argument("--prompt", action="append", default=[], metavar="TEXT",
+                    help="ad-hoc prompt instead of a name; repeat for several prompts in one session")
+    ap.add_argument("--list", action="store_true", help="print categories, cases and scenarios, start nothing")
+    ap.add_argument("--cases-dir", type=Path, default=REPO / "cases")
     ap.add_argument("--model", help="passed to claude as --model")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs-dir", type=Path, default=REPO / "logs")
@@ -130,6 +138,32 @@ def main() -> int:
     ap.add_argument("--step-timeout", type=float, default=900.0, help="seconds per step")
     args = ap.parse_args()
 
+    try:
+        catalog = cases_lib.load(args.cases_dir)
+        if args.list:
+            print(cases_lib.listing(catalog))
+            return 0
+        if bool(args.name) == bool(args.prompt):
+            raise cases_lib.CasesError("give either a case or scenario name, or --prompt (not both)")
+        if args.name:
+            category, scenario, members = catalog.resolve(args.name)
+    except cases_lib.CasesError as e:
+        print(f"run_case: {e}", file=sys.stderr)
+        return 2
+    if args.name:
+        prompts = [case.prompt for case in members]
+        case_ids = [case.id for case in members]
+        try:
+            cases_file = str(category.file.resolve().relative_to(REPO))
+        except ValueError:
+            cases_file = str(category.file)
+        what = {"category": category.id, "scenario": scenario, "cases": case_ids, "prompts": prompts,
+                "cases_file": cases_file, "cases_file_sha256": category.sha256, "adhoc": False}
+    else:
+        prompts, case_ids = args.prompt, [None] * len(args.prompt)
+        what = {"category": None, "scenario": None, "cases": None, "prompts": prompts,
+                "cases_file": None, "cases_file_sha256": None, "adhoc": True}
+
     if not args.claude_bin or not args.mitmdump_bin:
         print("run_case: claude or mitmdump not found (run via `uv run`)", file=sys.stderr)
         return 2
@@ -138,7 +172,7 @@ def main() -> int:
         print(f"run_case: port {args.port} is already in use", file=sys.stderr)
         return 2
 
-    run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + args.case
+    run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + (args.name or "adhoc")
     run_dir = (args.logs_dir / run_id).resolve()
     scratch = (args.scratch_root / run_id).resolve()
     leaks = context_files_above(scratch)
@@ -170,7 +204,7 @@ def main() -> int:
     ]
     manifest = {
         "run_id": run_id,
-        "case": args.case,
+        **what,
         "claude_code_version": first_line([claude, "--version"], child_env),
         "mitmproxy_version": first_line([args.mitmdump_bin, "--version"], dict(os.environ)),
         "model": args.model,
@@ -196,7 +230,7 @@ def main() -> int:
             time.sleep(0.1)
 
         session_id = None
-        for n, prompt in enumerate(args.prompts, start=1):
+        for n, (case_id, prompt) in enumerate(zip(case_ids, prompts), start=1):
             flags = ["--output-format", "stream-json", "--verbose"]
             if args.model:
                 flags += ["--model", args.model]
@@ -208,7 +242,7 @@ def main() -> int:
                     claude, "-p", prompt, *flags]
             step_dir = run_dir / "steps" / f"{n:02d}"
             step_dir.mkdir()
-            step = {"n": n, "prompt": prompt, "argv": argv, "started_at": utc_now()}
+            step = {"n": n, "case": case_id, "prompt": prompt, "argv": argv, "started_at": utc_now()}
             manifest["steps"].append(step)
             with open(step_dir / "stdout.jsonl", "wb") as out, open(step_dir / "stderr.txt", "wb") as err:
                 try:
@@ -241,7 +275,8 @@ def main() -> int:
         (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     print(f"run directory: {run_dir}")
-    print("steps: " + ", ".join(f"{s['n']}:exit={s.get('exit_code')}" for s in manifest["steps"]))
+    print("steps: " + ", ".join(f"{s['n']}{'/' + s['case'] if s['case'] else ''}:exit={s.get('exit_code')}"
+                                for s in manifest["steps"]))
     print(f"auth kind: {manifest['auth_kind']}")
     if failed:
         print(f"run_case: FAILED: {failed}", file=sys.stderr)
