@@ -179,6 +179,9 @@ def difference_line(d: dict) -> str:
     offset = f", first difference at offset {d['first_difference']}" if "first_difference" in d else ""
     if d.get("unaccounted"):
         offset += ", no logged response produced it"
+    if d.get("violates"):
+        return (f"{d['path']}: {d['violates']} violated: {d['note']}{where}: "
+                f"{_value(d['before'])} -> {_value(d['after'])} [{d['violates']} violated]")
     return (f"{d['path']}: {d['kind']}{where}{block}: {_value(d['before'])} -> {_value(d['after'])}{offset} "
             f"[{d['rule'] or 'no rule'}]")
 
@@ -193,7 +196,7 @@ def check_t2(chains: list[dict], chain_errors: list[str], n_records: int) -> lis
         reason = "one record" if n_records == 1 else f"no chain with two records ({n_records} inference records)"
         return [{"id": "T2", "status": "SKIP", "reason": reason}]
     for number, (chain, previous, following) in enumerate(pairs, start=1):
-        pair = compare_pair(previous, following)
+        pair = compare_pair(chain["records"], chain["records"].index(following))
         head = (f"flows {previous['flow']}->{following['flow']} (chain {chain['id']}, steps "
                 f"{previous['step']}->{following['step']})")
         if pair["problem"]:
@@ -202,17 +205,19 @@ def check_t2(chains: list[dict], chain_errors: list[str], n_records: int) -> lis
         uncovered = [d for d in pair["differences"] if d["rule"] is None]
         tail = ", ".join(f"{m['role']}[{', '.join(f'{k} x{v}' for k, v in sorted(m['blocks'].items()))}]"
                          for m in pair["tail"]) or "nothing"
-        applied = ", ".join(f"{rule} applied {n} time(s)" for rule, n in sorted(pair["rules"].items())) \
-            or "no rule applied"
+        applied = "rules applied: " + (", ".join(f"{rule} x{n}" for rule, n in sorted(pair["rules"].items()))
+                                       or "none")
         if uncovered:
             stop = pair["prefix_stops_at"]
             prefix = (f"expected prefix of {pair['prefix_messages']} messages stops matching at messages[{stop}]"
                       if stop is not None else f"expected prefix of {pair['prefix_messages']} messages matches")
-            reason = (f"{head}: {len(uncovered)} difference(s) not covered by a rule; {prefix}; "
-                      f"new tail: {tail}; {applied}")
+            broken = sorted({d["violates"] for d in uncovered if d.get("violates")})
+            reason = (f"{head}: {len(uncovered)} difference(s) not covered by a rule"
+                      + (f" ({', '.join(broken)} violated)" if broken else "")
+                      + f"; {prefix}; new tail: {tail}; {applied}")
         else:
-            reason = (f"{head}: expected prefix of {pair['prefix_messages']} messages matches, system, tools and "
-                      f"other keys equal; new tail: {tail}; {applied}")
+            reason = (f"{head}: expected prefix of {pair['prefix_messages']} messages matches; system, tools and "
+                      f"other keys equal or as the rules predict; new tail: {tail}; {applied}")
         rows.append({"id": f"T2.{number}", "status": "FAIL" if uncovered else "PASS", "reason": reason,
                      "details": pair["differences"], "tail": pair["tail"], "rules": dict(pair["rules"])})
     return rows

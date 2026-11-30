@@ -527,14 +527,162 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
     return [entry]
 
 
-def compare_pair(previous: dict, following: dict) -> dict:
-    """T2 for two consecutive records of a chain.
+# Rules R2-R5 of the allow-list in docs/PLAN.md. R2 is an equivalence. R3-R5
+# are checks: the value may change, but only to the value the log predicts.
+BILLING_HEADER = "x-anthropic-billing-header"
+BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
+R2_BLOCK_KEYS = {"type", "text", "cache_control"}
+R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
+RULE_PATHS = {"R3": "system[0].text", "R4": "diagnostics.previous_message_id",
+              "R5": "data_flow.previous_message_ids"}
+
+
+def parse_billing(text) -> dict | None:
+    """Fields of the billing-header line 'x-anthropic-billing-header: name=value; ...', or None."""
+    if not isinstance(text, str):
+        return None
+    head, colon, rest = text.partition(":")
+    if not colon or head.strip() != BILLING_HEADER:
+        return None
+    fields = {}
+    for part in rest.split(";"):
+        if not part.strip():
+            continue
+        name, equals, value = part.strip().partition("=")
+        if not equals or not name or name in fields:
+            return None
+        fields[name] = value
+    return fields
+
+
+def _system0_text(request: dict):
+    system = request.get("system")
+    if isinstance(system, list) and system and isinstance(system[0], dict):
+        return system[0].get("text", MISSING)
+    return MISSING
+
+
+def _r2_problem(before, after) -> str | None:
+    """None if R2 makes the two spellings of a message content equal, else what breaks the rule."""
+    blocks, text = (before, after) if isinstance(before, list) else (after, before)
+    if not isinstance(blocks, list) or not isinstance(text, str):
+        return "not an array on one side and a string on the other"
+    if len(blocks) != 1 or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text":
+        return "the array does not hold exactly one text block"
+    extra = sorted(set(blocks[0]) - R2_BLOCK_KEYS)
+    if extra:
+        return f"the block has a key besides type, text, cache_control: {', '.join(extra)}"
+    if blocks[0].get("text") != text:
+        return "the string differs from the text of the block"
+    return None
+
+
+def _r3_problems(previous: dict, following: dict, first: bool) -> list[str]:
+    """R3: the billing-header line of request N+1 against request N and the headers of the log."""
+    before = parse_billing(_system0_text(previous["request"]))
+    after = parse_billing(_system0_text(following["request"]))
+    problems = []
+    if before is None:
+        problems.append(f"system[0].text of flow {previous['flow']} is not a billing-header line")
+    if after is None:
+        problems.append(f"system[0].text of flow {following['flow']} is not a billing-header line")
+    if problems:
+        return problems
+
+    def own_record(record, fields, label):
+        prompt_id = record["flow_obj"].request.headers.get("x-claude-code-prompt-id")
+        if "cc_prompt_id" not in fields:
+            problems.append(f"{label}cc_prompt_id is missing")
+        elif fields["cc_prompt_id"] != prompt_id:
+            problems.append(f"{label}cc_prompt_id is not the x-claude-code-prompt-id header of its request")
+        if not re.fullmatch(r"[0-9a-f]{5}", fields.get("cch", "")):
+            problems.append(f"{label}cch is missing or not 5 hex characters")
+
+    if first:
+        label = f"first record of the chain (flow {previous['flow']}): "
+        own_record(previous, before, label)
+        if "cc_prev_req" in before:
+            problems.append(f"{label}cc_prev_req is present")
+    own_record(following, after, "")
+
+    response = previous["flow_obj"].response
+    request_id = response.headers.get("request-id") if response is not None else None
+    if "cc_prev_req" not in after:
+        problems.append("cc_prev_req is missing")
+    elif request_id is None or after["cc_prev_req"] != request_id:
+        problems.append("cc_prev_req is not the request-id header of the previous response")
+
+    turns = [fields.get("cc_turn_index", "") for fields in (before, after)]
+    if not all(turn.isdigit() for turn in turns):
+        problems.append("cc_turn_index is missing or not a number")
+    elif int(turns[1]) < int(turns[0]):
+        problems.append("cc_turn_index decreased")
+
+    for name in sorted((set(before) | set(after)) - {"cc_prev_req"}):
+        if name not in after:
+            problems.append(f"field {name} removed")
+        elif name not in before:
+            problems.append(f"field {name} added")
+        elif name not in BILLING_PREDICTED and before[name] != after[name]:
+            problems.append(f"field {name} changed")
+    return problems
+
+
+def _r4_problems(previous: dict, following: dict, first: bool) -> list[str]:
+    """R4: diagnostics.previous_message_id names the response of the previous record."""
+    problems = []
+
+    def value(record):
+        diagnostics = record["request"].get("diagnostics")
+        return diagnostics.get("previous_message_id", MISSING) if isinstance(diagnostics, dict) else MISSING
+
+    if first and value(previous) is not None:
+        problems.append(f"first record of the chain (flow {previous['flow']}): "
+                        + ("it is missing" if value(previous) is MISSING else "it is not null"))
+    if value(following) is MISSING:
+        problems.append("it is missing")
+    elif value(following) != previous["message"]["id"]:
+        problems.append("it is not the message id of the previous response")
+    return problems
+
+
+def _r5_problems(previous: dict, following: dict, first: bool, earlier: list[dict]) -> list[str]:
+    """R5: data_flow.previous_message_ids lists earlier responses of the chain, in order, ending with the last."""
+    problems = []
+
+    def value(record):
+        data_flow = record["request"].get("data_flow")
+        return data_flow.get("previous_message_ids", MISSING) if isinstance(data_flow, dict) else MISSING
+
+    if first and value(previous) != []:
+        problems.append(f"first record of the chain (flow {previous['flow']}): "
+                        + ("it is missing" if value(previous) is MISSING else "it is not empty"))
+    ids = value(following)
+    if not isinstance(ids, list) or not ids:
+        problems.append("it is missing" if ids is MISSING else "it is empty or not a list")
+        return problems
+    known = [record["message"]["id"] if record["message"] else None for record in earlier]
+    places = [known.index(i) if i in known else None for i in ids]
+    if None in places:
+        problems.append(f"{places.count(None)} of its {len(ids)} entries is not the message id of an earlier "
+                        f"response of the chain")
+    elif places != sorted(set(places)):
+        problems.append("its entries are not in chain order")
+    if ids[-1] != previous["message"]["id"]:
+        problems.append("its last entry is not the message id of the previous response")
+    return problems
+
+
+def compare_pair(records: list[dict], position: int) -> dict:
+    """T2 for records[position - 1] and records[position], consecutive records of one chain.
 
     Expected: messages(N+1) = messages(N) + assistant message assembled from
     response N + new content; system, tools and every other top-level key
     unchanged. Each difference is tagged with the allow-list rule that covers
-    it, or with None.
+    it ("rule"), or names the rule it breaks ("violates"), or neither.
     """
+    previous, following = records[position - 1], records[position]
+    first = position == 1
     result = {"flows": [previous["flow"], following["flow"]], "steps": [previous["step"], following["step"]],
               "differences": [], "rules": collections.Counter(), "tail": [], "prefix_messages": None,
               "prefix_stops_at": None, "problem": None}
@@ -546,7 +694,8 @@ def compare_pair(previous: dict, following: dict) -> dict:
         result["problem"] = f"the response of flow {previous['flow']} could not be assembled to message_stop"
         return result
 
-    expected = [*(a.get("messages") or []), {"role": "assistant", "content": previous["message"]["content"]}]
+    from_request = a.get("messages") or []
+    expected = [*from_request, {"role": "assistant", "content": previous["message"]["content"]}]
     actual = b.get("messages") or []
     differences = diff_json(expected, actual[:len(expected)], "messages")
     result["prefix_messages"] = len(expected)
@@ -565,13 +714,50 @@ def compare_pair(previous: dict, following: dict) -> dict:
         if key not in ("messages", "system", "tools"):
             differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
 
+    # R3-R5 govern three values: take them out of the plain comparison and check them instead.
+    governed = {rule: [d for d in differences if d["path"] == path or d["path"].startswith(path + "[")]
+                for rule, path in RULE_PATHS.items()}
+    taken = {id(d) for entries in governed.values() for d in entries}
+    differences = [d for d in differences if id(d) not in taken]
+    values = {
+        "R3": (_system0_text(a), _system0_text(b)),
+        "R4": tuple((r.get("diagnostics") or {}).get("previous_message_id", MISSING)
+                    if isinstance(r.get("diagnostics"), dict) else MISSING for r in (a, b)),
+        "R5": tuple((r.get("data_flow") or {}).get("previous_message_ids", MISSING)
+                    if isinstance(r.get("data_flow"), dict) else MISSING for r in (a, b)),
+    }
+    problems = {"R3": _r3_problems(previous, following, first),
+                "R4": _r4_problems(previous, following, first),
+                "R5": _r5_problems(previous, following, first, records[:position])}
+    for rule, path in RULE_PATHS.items():
+        before, after = values[rule]
+        entry = {"path": path, "kind": "changed", "block_type": "text" if rule == "R3" else None,
+                 "before": _describe(before), "after": _describe(after)}
+        for problem in problems[rule]:
+            differences.append(entry | {"rule": None, "violates": rule, "note": problem})
+        if not problems[rule] and governed[rule]:
+            differences.append(entry | {"rule": rule})
+
+    combined = expected + actual[len(expected):]
     for difference in differences:
-        difference["rule"] = "R1" if R1_PATH.fullmatch(difference["path"]) else None
         at = re.match(r"messages\[(\d+)\]", difference["path"])
         if at:
-            combined = expected + actual[len(expected):]
             message = combined[int(at[1])] if int(at[1]) < len(combined) else None
             difference["message_role"] = message.get("role") if isinstance(message, dict) else None
+        if "rule" in difference:
+            continue
+        difference["rule"] = "R1" if R1_PATH.fullmatch(difference["path"]) else None
+        # R2 speaks of the messages of request N, not of the assistant message assembled from response N
+        r2 = R2_PATH.fullmatch(difference["path"])
+        if r2 and int(r2[1]) < len(from_request) and {difference["before"]["json_type"],
+                                                     difference["after"]["json_type"]} == {"array", "string"}:
+            index = int(r2[1])
+            problem = _r2_problem(expected[index].get("content"), actual[index].get("content"))
+            if problem is None:
+                difference["rule"] = "R2"
+            else:
+                difference |= {"violates": "R2", "note": problem}
+    for difference in differences:
         if difference["rule"]:
             result["rules"][difference["rule"]] += 1
     result["differences"] = differences

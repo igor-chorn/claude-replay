@@ -402,3 +402,101 @@ agree on everything below unless a second number is given.
   (40 bytes of text, a different user-agent family). None carries an auth header.
   They are classed `plugin_directory`; `downloads.claude.ai` is a new host.
 - Affects: P1
+
+Entries from here on: scenario A1-A5 (task 006), one run of five steps,
+logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of step k.
+
+## F-034 — With rules R2–R5, T2 passes on every pair recorded so far; each pair uses R2, R3, R4 and R5 once and R1 never
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/verify.json; logs/20261130T115546Z-A1-A2 and logs/20261130T120525Z-A1-A2 re-checked without recording again
+- Detail: 4 pairs in A1-A5 and 1 pair in each A1-A2 run: the expected prefix of
+  `messages` matches (3, 5, 7, 9 messages), `tools` and system blocks 2–4 are equal, and
+  the only differences are the four that R2–R5 describe. Each step again makes one
+  inference request of class `main`; 49 flows in all, no auxiliary inference request.
+- Affects: T2 (stages 2 and 3)
+
+## F-035 — R1 is still unobserved: the marker never moves on a block that is otherwise equal
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.request.json
+- Detail: in all five requests the markers sit in the same places: `system` blocks 3
+  and 4, no `tools` entry, and in `messages` exactly one, on the last block of the last
+  message (the `system`-role message in request 1, the new user prompt afterwards). In
+  the next request that message no longer is an array of one marked text block but a
+  plain string with the same text: the `system`-role message in pair 1→2, the previous
+  user prompt in pairs 2→3, 3→4 and 4→5. That is R2, once per pair. From request 2 on,
+  every user prompt except the newest is a string.
+- Affects: T2 allow-list (R1 has no observation behind it)
+
+## F-036 — A thinking block is echoed exactly: present, empty text, same signature
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.message.json, *.request.json, *.response.events.jsonl
+- Detail: response 2 is [thinking, text]: the thinking block has an empty `thinking`
+  string and a signature of 996 characters. Request 3 carries the assistant message
+  with both blocks, equal to the assembled one, and requests 4 and 5 carry it
+  unchanged. The same holds for every assistant message: each echo equals the
+  assembled message and never changes in later requests. Response 5 is also
+  [thinking, text] (signature of 7,008 characters, 16 `thinking_delta`s); it is the
+  last, so its echo is not observed. A `thinking_delta` carries an empty `thinking`
+  string and a number `estimated_tokens`.
+- Affects: T2, D1 (signatures must be replayed as recorded)
+
+## F-037 — `data_flow.previous_message_ids` holds one id, that of the immediately preceding response, not the history
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.request.json
+- Detail: empty in request 1; in requests 2–5 a list of exactly one entry, the message
+  id of response k−1. `diagnostics.previous_message_id` is the same id (null in
+  request 1). This settles the open point of R5: it is the last id only.
+- Affects: T2 (R5)
+
+## F-038 — Bookkeeping keys of the request body: names, types, and what changes
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.request.json; the two A1-A2 runs for the comparison across runs
+- Detail: `thread`: {type: string}, constant. `data_flow`: {session: {type: string,
+  id: string}, edges: empty list, derived_from: empty list, previous_message_ids: list
+  of strings, complete: boolean}; only `previous_message_ids` changes; `session.id`
+  equals the session id header. `diagnostics`: {previous_message_id: string or null},
+  changes. `context_management`: {edits: list of one {type: string, keep: string}},
+  constant. `output_config`: {effort: string}, constant. `metadata`: {user_id: string},
+  constant; the string is JSON with `session_id` (equals the header), `device_id` (64
+  characters) and `account_uuid` (36 characters). Every id-like value in these keys is
+  a message id, the session id, or one of those two; `device_id` and `account_uuid` are
+  the same in all requests and in runs of other sessions, so they name the machine and
+  the account, not the conversation. Nothing looks like a handle to per-conversation
+  state on the server other than the ids already in the log.
+- Affects: D1, D3 (what a replay sends that the log cannot explain: nothing found)
+
+## F-039 — Growth over five steps; from request 3 on each request reads from cache exactly what the previous one read plus wrote
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.message.json
+- Detail: per request: body bytes / `messages` / input / cache creation / cache read /
+  output tokens. 1: 50,318 / 2 / 2 / 7,408 / 9,444 / 13. 2: 50,570 / 4 / 4 / 4,329 /
+  12,554 / 867. 3: 53,779 / 6 / 4 / 893 / 16,883 / 175. 4: 54,450 / 8 / 4 / 192 / 17,776
+  / 235. 5: 55,632 / 10 / 4 / 249 / 17,968 / 3,205. Share of input-side tokens read from
+  cache: 56%, 74%, 95%, 99%, 99%. Request 3 reads 16,883 = 12,554 + 4,329, all that
+  request 2 read and wrote; likewise 17,776 = 16,883 + 893 and 17,968 = 17,776 + 192.
+  Request 2 is the exception, as in F-031: it reads 12,554 although request 1 read and
+  wrote 16,852.
+- Affects: D2, stage 3
+
+## F-040 — The answers to A4 and A5 use the earlier turns
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/extract/*.message.json (letter classes and lengths only)
+- Detail: the A4 answer ("translate the previous answer into Russian") is 98% Cyrillic
+  letters, has three sentence ends like the A3 answer and about its length (593 vs 540
+  characters); all other answers have no Cyrillic letters. The A5 answer ("now explain
+  it in more detail") has 3,552 characters against 540 for A3.
+- Affects: D3, D4
+
+## F-041 — Steps 3–5 bring one new CLI event type and no new request class, SSE event, block or delta type
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth, profile clean
+- Evidence: logs/20261130T130734Z-A1-A5/steps/*/stdout.jsonl, extract/*.response.events.jsonl
+- Detail: step 5 emits 15 `system` events with subtype `thinking_tokens` (keys
+  `estimated_tokens`, `estimated_tokens_delta`), all before its `assistant` events; the
+  stream of that step has 16 `thinking_delta`s, each with `estimated_tokens`.
+  `message_delta.usage.output_tokens_details` holds `thinking_tokens`. Step 2 has
+  thinking too (one `thinking_delta`) but no such CLI event. In the billing line
+  `cc_turn_index` runs 1 to 5 and `cc_prompt_index` stays 0. `num_turns` is 1 in every
+  step; `total_cost_usd` accumulates over the session (0.12 to 0.40). Header names,
+  `anthropic-beta` and the top-level keys of the body are the same in all five
+  requests.
+- Affects: P2 (unknown CLI event types are counted, not interpreted)

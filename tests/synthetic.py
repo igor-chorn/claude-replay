@@ -182,30 +182,51 @@ THREE_RECORDS = [
 ]
 
 
+def billing_line(fields: dict) -> str:
+    return "x-anthropic-billing-header: " + " ".join(f"{name}={value};" for name, value in fields.items())
+
+
+def billing_fields(text: str) -> dict:
+    return dict(part.strip().split("=", 1) for part in text.partition(":")[2].split(";") if part.strip())
+
+
 def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
     """A run whose inference requests continue each other exactly as T2 expects.
 
     Request k+1 = messages of request k + the assistant message of response k +
-    record["new"]. With markers=True every request carries a cache_control
-    marker on the last block of its last message, the way Claude Code moves it.
+    record["new"], with the bookkeeping that rules R3-R5 predict: the billing
+    line in system[0], diagnostics.previous_message_id and
+    data_flow.previous_message_ids. With markers=True every request carries a
+    cache_control marker on the last block of its last message, the way Claude
+    Code moves it.
     """
     run = tmp_path / "run"
-    messages, flows, cli = [], [], {}
+    messages, flows, cli, earlier_ids = [], [], {}, []
     for k, record in enumerate(records):
         messages = messages + copy.deepcopy(record["new"])
+        prompt_id = f"prompt-of-step-{record['step']}"
+        billing = {"cc_version": "9.9.9.abc", "cc_entrypoint": "sdk-cli", "cch": f"{0xabc00 + k:05x}"}
+        if k:
+            billing["cc_prev_req"] = f"req_test{k}"
+        billing |= {"cc_prompt_id": prompt_id, "cc_turn_origin": "cli", "cc_prompt_index": "0", "cc_turn_index": str(k)}
         request = {
             "model": "claude-test", "max_tokens": 100, "stream": True, "metadata": {"user_id": USER_ID},
-            "system": [{"type": "text", "text": "attribution"}, {"type": "text", "text": BODY_SENTINEL}],
+            "system": [{"type": "text", "text": billing_line(billing)}, {"type": "text", "text": BODY_SENTINEL}],
             "messages": copy.deepcopy(messages),
             "tools": [{"name": "Read", "description": "read", "input_schema": {}},
                       {"name": "Write", "description": "write", "input_schema": {}}],
             "thinking": {"type": "adaptive"},
+            "data_flow": {"previous_message_ids": list(earlier_ids), "complete": True},
+            "diagnostics": {"previous_message_id": earlier_ids[-1] if earlier_ids else None},
         }
         if markers:
             request["messages"][-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
         message_id = f"msg_test{k + 1}"
+        earlier_ids.append(message_id)
         flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
                          json.dumps(request).encode(), "text/event-stream")
+        flow.request.headers["x-claude-code-prompt-id"] = prompt_id
+        flow.response.headers["request-id"] = f"req_test{k + 1}"
         flow.request.timestamp_start = T0 + 100 * record["step"] + 10 + k
         flow.response.raw_content = sse(*events_for(message_id, record["blocks"]))
         flows.append(flow)

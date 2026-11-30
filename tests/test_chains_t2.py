@@ -46,7 +46,7 @@ def test_two_steps_built_exactly_pass(tmp_path):
     rows, out, extracted = check(run, expect_exit=0)
     assert rows == ALL_PASS_TWO
     assert "T2.1  PASS flows 1->2 (chain c1, steps 1->2): expected prefix of 2 messages matches" in out
-    assert "new tail: user[text x1]; no rule applied" in out
+    assert "new tail: user[text x1]; rules applied: R3 x1, R4 x1, R5 x1" in out
     assert "flow 1: step=1 chain=c1 position=1" in extracted.stdout
     assert "flow 2: step=2 chain=c1 position=2" in extracted.stdout
 
@@ -62,11 +62,11 @@ def test_moved_cache_control_marker_is_rule_r1(tmp_path):
     run = chain_run(tmp_path, markers=True)
     rows, out, _ = check(run, expect_exit=0)
     assert rows == ALL_PASS_TWO
-    assert "R1 applied 1 time(s)" in out
+    assert "rules applied: R1 x1, R3 x1, R4 x1, R5 x1" in out
     (pair,) = [c for c in json.loads((run / "verify.json").read_text())["checks"] if c["id"] == "T2.1"]
-    assert pair["rules"] == {"R1": 1}
-    assert [(d["path"], d["kind"], d["rule"]) for d in pair["details"]] == [
-        ("messages[0].content[0].cache_control", "removed", "R1")]
+    assert pair["rules"] == {"R1": 1, "R3": 1, "R4": 1, "R5": 1}
+    assert [(d["path"], d["kind"]) for d in pair["details"] if d["rule"] == "R1"] == [
+        ("messages[0].content[0].cache_control", "removed")]
 
 
 def test_three_records_two_in_one_step(tmp_path):
@@ -152,7 +152,7 @@ def test_r1_does_not_hide_other_changes_of_the_same_block(tmp_path):
     change_request(run, 1, lambda body: body["messages"][0]["content"][0].update(text="first prompT"))
     rows, out, _ = check(run, expect_exit=1)
     assert rows["T2.1"] == "FAIL" and "1 difference(s) not covered by a rule" in out
-    assert "messages[0].content[0].text: changed" in out and "R1 applied 1 time(s)" in out
+    assert "messages[0].content[0].text: changed" in out and "rules applied: R1 x1, R3 x1, R4 x1, R5 x1" in out
 
 
 def test_t2_fails_when_the_previous_response_is_incomplete(tmp_path):
