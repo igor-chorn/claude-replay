@@ -44,11 +44,11 @@ responses before it, which also supports completeness.
 
 | Rule | Allowed difference | Finding |
 |---|---|---|
-| R0 | Chain start, checked on the first record of every chain (row `T2.0`, also on a run with a single record): no `cc_prev_req` in the billing line, `diagnostics.previous_message_id` null, `data_flow.previous_message_ids` empty | F-028 |
+| R0 | Chain start, checked on the first record of every chain (row `T2.0`, also on a run with a single record): no `cc_prev_req` in the billing line, `diagnostics.previous_message_id` null, and, if the chain carries `data_flow`, `data_flow.previous_message_ids` empty | F-028, F-042 |
 | R2 | `messages[i].content` is an array of exactly one `text` block in request N and a string in request N+1 (or the reverse); the string equals the block's `text`; the block has no key besides `type`, `text`, `cache_control` | F-027, F-035 |
 | R3 | `system[0].text` (billing-header line of `name=value;` fields): compared field by field. `cc_prompt_id` must equal the request's own `x-claude-code-prompt-id` header; `cc_prev_req` must be absent on the first record of a chain and otherwise equal the `request-id` response header of the previous record; `cc_turn_index` must not decrease; `cch` may differ but must keep its form (5 hex characters). Every other field, and the set of field names apart from `cc_prev_req`, must be equal | F-028 |
 | R4 | `diagnostics.previous_message_id` must be null on the first record of a chain and otherwise equal the message id of the previous record's response | F-028 |
-| R5 | `data_flow.previous_message_ids` must be exactly a list of one entry, the message id of the previous record's response | F-028, F-037 |
+| R5 | Applies to a chain whose requests carry `data_flow` (subscription login; absent with the API key, F-042): `data_flow.previous_message_ids` must be exactly a list of one entry, the message id of the previous record's response. `data_flow` must be present in every request of a chain or in none; a chain where only some requests have it fails T2. For a chain without it the row says "R5 not applicable" | F-028, F-037, F-042 |
 
 ## Terms
 
@@ -84,10 +84,12 @@ Stages:
    all checks pass on two runs; T2 under rules R2–R5.
 3. **Scenario A1-A5** — whole chain. **Done** (task 006): 16 rows, all PASS.
    The offline part of category A is complete under the subscription login.
-4. **With the API key**, in two tasks:
-   - 007 — recording with the key, the replay tool, and a first replay of
-     two records (D1, D2, D3). D1 is the main unknown of the project.
-   - 008 — every record three times (D3, D4) and the online part of K.
+4. **With the API key.**
+   - 007 — recording with the key and the replay tool: done. The key recording
+     passes P1, P2, T1, T3; T2 failed only because R0 and R5 expected
+     `data_flow`, which a key request does not have. No replay was sent.
+   - 008 — rules corrected; first replay of two records (D1, D2, D3); if both
+     pass, every record three times (D3, D4) and the online part of K.
 
 Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -141,3 +143,13 @@ subagents) come later and are out of scope until this file says otherwise.
 - Sending and checking are separate: every response is stored raw, and the D
   rows can be recomputed from the stored responses without the network.
 - Replay never executes tools; it only compares what the model asks for.
+- A replay is sent from a recording that passes `verify`. The age of the
+  recording at the time of each replay is stored and reported; whether age
+  matters (cache, thinking signatures) is a finding, not an assumption.
+- A 429 or 529 answer says nothing about D1: the request may be sent once more
+  after a minute, counted against the budget.
+- K mutations are applied to the last record of the main chain only.
+  `drop-last-exchange` removes the last `assistant` message and the `user`
+  message immediately before it, and refuses if those two are not adjacent.
+  `halve-system-message` halves the text of the first `system`-role message in
+  `messages`.

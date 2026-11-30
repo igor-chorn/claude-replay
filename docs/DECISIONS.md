@@ -2,6 +2,27 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after report 007)
+
+- **R0 and R5 apply only to chains that carry `data_flow`** (report 007,
+  question 1). A key request has no such key (F-042); it must then be absent
+  from every request of the chain. R3 and R4 still tie each request to its
+  predecessor. Reason: the rule was written from subscription recordings and
+  stated more than the protocol guarantees.
+- **The "stop on a verify FAIL" in task 007 did its job** but the FAIL was in
+  our rule, not in the log: P1, P2, T1 and T3 passed and every T2 pair matched
+  on prefix, R2, R3, R4. D1 is still unknown.
+- **K mutations** (questions 2 and 3): last record of the main chain only;
+  `halve-system-message` takes the first `system`-role message;
+  `drop-last-exchange` refuses unless the two messages it removes are adjacent.
+- **The six key-only endpoints of F-043 are default traffic** (question 4).
+- **The existing key recording is replayed first, although it is no longer
+  fresh.** Reason: it costs nothing to record again, and whether an hour-old
+  recording still replays is itself worth knowing. A new recording is made
+  only if a replay is rejected for a reason that points at age.
+- **Task 008 continues to the full matrix on its own** if the first two
+  replays pass D1 and D2; otherwise it stops and reports.
+
 ## 2026-11-30 (after report 006)
 
 - **Stages 2 and 3 are closed.** Scenario `A1-A5` passes all 16 rows; the
