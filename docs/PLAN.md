@@ -34,9 +34,17 @@ N+1 should contain and what it does contain is either covered by a named rule
 of the allow-list below or makes T2 fail. A rule is added here only after the
 difference has been observed and written to `docs/FINDINGS.md`.
 
+Rules R3–R5 are checks rather than exemptions: the value may change, but only
+to the one value the rest of the log predicts. They tie each request to the
+responses before it, which also supports completeness.
+
 | Rule | Allowed difference | Finding |
 |---|---|---|
-| R1 | a `cache_control` key added to, removed from, or changed on a block that is otherwise equal | pending observation (task 005) |
+| R1 | a `cache_control` key added to, removed from, or changed on a block that is otherwise equal | not observed yet (F-029) |
+| R2 | `messages[i].content` is an array of exactly one `text` block in request N and a string in request N+1 (or the reverse); the string equals the block's `text`; the block has no key besides `type`, `text`, `cache_control` | F-027 |
+| R3 | `system[0].text` (billing-header line of `name=value;` fields): compared field by field. `cc_prompt_id` must equal the request's own `x-claude-code-prompt-id` header; `cc_prev_req` must be absent on the first record of a chain and otherwise equal the `request-id` response header of the previous record; `cc_turn_index` must not decrease; `cch` may differ but must keep its form (5 hex characters). Every other field, and the set of field names apart from `cc_prev_req`, must be equal | F-028 |
+| R4 | `diagnostics.previous_message_id` must be null on the first record of a chain and otherwise equal the message id of the previous record's response | F-028 |
+| R5 | `data_flow.previous_message_ids` must be empty on the first record of a chain; otherwise every entry is the message id of an earlier response of the same chain, in chain order, and the last entry is the previous record's. Whether it is always the full list is settled by scenario A1-A5 | F-028 |
 
 ## Terms
 
@@ -68,9 +76,11 @@ Stages:
 
 1. **Case A1** — capture, parsing, P1, P2, T1, T3. **Done** (tasks 001–004):
    a `clean` A1 run passes all four checks.
-2. **Scenario A1-A2** — first `--resume` boundary; chains; T2 with its
-   allow-list; P2 and T3 per step. Task 005.
-3. **Scenario A1-A5** — whole chain, token growth, cache behaviour.
+2. **Scenario A1-A2** — first `--resume` boundary. Recorded and checked
+   (task 005): P1, P2, T1, T3 pass per step; T2 found four differences, now
+   covered by rules R2–R5. Closed when task 006 shows T2 PASS on those runs.
+3. **Scenario A1-A5** — whole chain, echo of a thinking block, token growth,
+   cache behaviour. Task 006.
 4. **With API key** — re-record category A with the key, replay within minutes: D1–D4, K.
 
 Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,

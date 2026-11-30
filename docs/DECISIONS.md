@@ -2,6 +2,30 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after report 005)
+
+- **T2 rules R2–R5 are accepted** as proposed in report 005 (questions 1–4);
+  exact wording in `docs/PLAN.md`. R2 is an equivalence of two spellings of
+  the same content. R3–R5 are checks: the changed value must be the one the
+  log predicts (prompt id header, previous `request-id`, previous message
+  ids). Reason: each of them makes T2 stronger, not weaker — a missing record
+  would now break R3, R4 and R5 as well.
+- **`cch` in the billing-header line is exempt, form only.** Reason: it is a
+  short hash whose input we do not know. If D1 later shows that the API
+  rejects a replay because of it, that is a finding for the replay stage.
+- **`plugin_directory` requests and the host `downloads.claude.ai` are default
+  traffic** under `clean` (report 005, question 5).
+- **The implementing agent's extra T2 rule stands**: an `assistant` message in
+  the new tail of `messages` that no logged response produced is a difference.
+- **Where the API key lives.** Not in shell start-up files and not in the
+  repository: in `~/.config/claude-replay/anthropic-api-key`, mode 600. Tools
+  that need it read that file and put `ANTHROPIC_API_KEY` into the
+  environment of the one child process that needs it. Reason: a globally
+  exported key would silently switch every `claude` session on the machine,
+  including the implementing agent's own, to API billing, and would sit in
+  every process environment. The implementing agent never reads, prints or
+  copies that file itself. Used from stage 4 on; until then nothing reads it.
+
 ## 2026-11-30 (after reports 003 and 004)
 
 - **Stage 1 is closed.** A `clean` run of case A1 passes P1, P2, T1 and T3.

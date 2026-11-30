@@ -36,9 +36,13 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
 3. **No API spend without permission.** Do not run `claude -p`, call the Claude
    API, or run replay unless the task explicitly allows it, and never more runs
    than it allows.
-4. **Replay credentials.** Replay may only ever authenticate with
-   `ANTHROPIC_API_KEY` from the environment. Never reuse a credential found in
-   recorded traffic. Never send a subscription/OAuth token from our own code.
+4. **Credentials.** Replay may only ever authenticate with an API key, passed
+   as `ANTHROPIC_API_KEY` in the environment of the process that needs it.
+   Never reuse a credential found in recorded traffic. Never send a
+   subscription/OAuth token from our own code. The owner's key file
+   (`~/.config/claude-replay/anthropic-api-key`) is read by the tools only:
+   never open, print or copy it yourself, and never export the key in your
+   own shell.
 5. **Raw bytes are the source of truth.** Captured request bodies and response
    streams are stored byte-for-byte. Parsed forms are derived and can be
    regenerated. Never "fix up" raw data.
