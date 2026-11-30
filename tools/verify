@@ -5,7 +5,8 @@
     uv run tools/verify logs/<run-id>
 
 Rows: P1 and T1 for the run, P2.<step> and T3.<step> for every step,
-T2.<n> for every pair of consecutive records of a chain. Each row is PASS,
+T2.0 for the first record of every chain (rule R0), T2.<n> for every pair of
+consecutive records of a chain. Each row is PASS,
 FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
 per difference that no allow-list rule covers. The same goes to
 logs/<run-id>/verify.json. Exit code 1 if any row is FAIL.
@@ -22,8 +23,8 @@ from mitmproxy import http
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rundata import (  # noqa: E402
-    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, compare_pair, flow_class, load_manifest, message_text, read_proxy_log,
-    sanitize_path, sha256, usage_numbers,
+    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, chain_start_problems, compare_pair, flow_class, load_manifest,
+    message_text, read_proxy_log, sanitize_path, sha256, usage_numbers,
 )
 
 MAX_LINES = 40  # differences printed per pair; verify.json always has all of them
@@ -186,15 +187,25 @@ def difference_line(d: dict) -> str:
             f"[{d['rule'] or 'no rule'}]")
 
 
-def check_t2(chains: list[dict], chain_errors: list[str], n_records: int) -> list[dict]:
-    """Exact, per pair: request N+1 is request N plus the assembled response N plus new content."""
+def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
+    """Exact: a chain starts as rule R0 says (T2.0), and per pair request N+1 is request N plus the
+    assembled response N plus new content (T2.<n>)."""
     rows = []
     if chain_errors:
         rows.append({"id": "T2", "status": "FAIL", "reason": "; ".join(chain_errors)})
+    if not chains and not chain_errors:
+        return [{"id": "T2", "status": "SKIP", "reason": "no inference record in a chain"}]
+    for chain in chains:
+        first = chain["records"][0]
+        head = f"chain {chain['id']} starts at flow {first['flow']} (step {first['step']})"
+        problems = chain_start_problems(first)
+        if problems:
+            rows.append({"id": "T2.0", "status": "FAIL", "reason": f"{head}: R0 violated: " + "; ".join(problems)})
+        else:
+            rows.append({"id": "T2.0", "status": "PASS", "reason": (
+                f"{head}: no cc_prev_req in the billing line, previous_message_id null, previous_message_ids "
+                f"empty; rules applied: R0 x1")})
     pairs = [(chain, a, b) for chain in chains for a, b in zip(chain["records"], chain["records"][1:])]
-    if not pairs and not chain_errors:
-        reason = "one record" if n_records == 1 else f"no chain with two records ({n_records} inference records)"
-        return [{"id": "T2", "status": "SKIP", "reason": reason}]
     for number, (chain, previous, following) in enumerate(pairs, start=1):
         pair = compare_pair(chain["records"], chain["records"].index(following))
         head = (f"flows {previous['flow']}->{following['flow']} (chain {chain['id']}, steps "
@@ -236,7 +247,7 @@ def verify(run_dir: Path) -> list[dict]:
     rows = [row("P1", check_p1(run_dir, run["flows"], run["manifest"]))]
     rows += [row(f"P2.{step}", check_p2(step, cli, run["cli_problems"], in_step[step])) for step in steps]
     rows.append(row("T1", check_t1(run_dir, records)))
-    rows += check_t2(run["chains"], run["chain_errors"], len(records))
+    rows += check_t2(run["chains"], run["chain_errors"])
     rows += [row(f"T3.{step}", check_t3(step, cli, in_step[step])) for step in steps]
     return rows
 

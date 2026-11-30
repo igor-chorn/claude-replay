@@ -72,6 +72,22 @@ def test_extract_writes_derived_files(tmp_path):
     assert BODY_SENTINEL not in done.stdout and "Hello" not in done.stdout
 
 
+def test_api_key_header_is_redacted_like_the_other_credentials(tmp_path):
+    run = good_run(tmp_path)
+    (flow,) = read_flows(run)
+    del flow.request.headers["authorization"]
+    flow.request.headers["x-api-key"] = SECRET
+    write_flows(run, [flow])
+    outputs = [run_tool(name, run) for name in ("extract", "verify", "inventory")]
+    assert [done.returncode for done in outputs] == [0, 0, 0], [done.stdout + done.stderr for done in outputs]
+    meta = json.loads((run / "extract" / "001.request.meta.json").read_text())
+    assert "x-api-key" in meta["header_names"] and meta["headers"]["x-api-key"] == "<redacted>"
+    for path in [*(run / "extract").iterdir(), run / "verify.json"]:
+        assert SECRET.encode() not in path.read_bytes(), path.name
+    for done in outputs:
+        assert SECRET not in done.stdout + done.stderr
+
+
 def test_extract_is_deterministic_and_rebuilds(tmp_path):
     run = good_run(tmp_path)
     run_tool("extract", run)
@@ -113,8 +129,8 @@ def test_verify_passes_on_a_good_run(tmp_path):
     run = good_run(tmp_path)
     run_tool("extract", run)
     rows, out = statuses(run, expect_exit=0)
-    assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2": "SKIP", "T3.1": "PASS"}
-    assert "clean: none of" in out and "T2    SKIP one record" in out
+    assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2.0": "PASS", "T3.1": "PASS"}
+    assert "clean: none of" in out and "T2.0  PASS chain c1 starts at flow 1 (step 1)" in out
     assert "Hello" not in out and BODY_SENTINEL not in out and SECRET not in out
 
 

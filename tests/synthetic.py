@@ -99,11 +99,14 @@ def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log
     request = {
         "model": "claude-test", "max_tokens": 100, "stream": True,
         "metadata": {"user_id": USER_ID},
-        "system": [{"type": "text", "text": "attribution"},
+        "system": [{"type": "text", "text": billing_line({"cc_version": "9.9.9.abc", "cch": "abc00",
+                                                          "cc_prompt_id": "prompt-1", "cc_turn_index": "0"})},
                    {"type": "text", "text": BODY_SENTINEL, "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}],
         "tools": [],
         "thinking": {"type": "adaptive"},
+        "data_flow": {"previous_message_ids": []},
+        "diagnostics": {"previous_message_id": None},
     }
     flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
                      json.dumps(request).encode(), "text/event-stream")
@@ -194,11 +197,10 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
     """A run whose inference requests continue each other exactly as T2 expects.
 
     Request k+1 = messages of request k + the assistant message of response k +
-    record["new"], with the bookkeeping that rules R3-R5 predict: the billing
-    line in system[0], diagnostics.previous_message_id and
+    record["new"], with the bookkeeping that rules R0 and R3-R5 predict: the
+    billing line in system[0], diagnostics.previous_message_id and
     data_flow.previous_message_ids. With markers=True every request carries a
-    cache_control marker on the last block of its last message, the way Claude
-    Code moves it.
+    cache_control marker on the last block of its last message.
     """
     run = tmp_path / "run"
     messages, flows, cli, earlier_ids = [], [], {}, []
@@ -216,7 +218,7 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
             "tools": [{"name": "Read", "description": "read", "input_schema": {}},
                       {"name": "Write", "description": "write", "input_schema": {}}],
             "thinking": {"type": "adaptive"},
-            "data_flow": {"previous_message_ids": list(earlier_ids), "complete": True},
+            "data_flow": {"previous_message_ids": earlier_ids[-1:], "complete": True},
             "diagnostics": {"previous_message_id": earlier_ids[-1] if earlier_ids else None},
         }
         if markers:

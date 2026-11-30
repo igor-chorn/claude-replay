@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Replay recorded inference requests against the Claude API, and check the answers.
+
+    uv run tools/replay send logs/<run-id> --record K     one request to the API: costs money
+    uv run tools/replay check logs/<run-id>               offline, free, repeatable
+
+send posts the recorded request body of record K, byte-for-byte, to the
+recorded path and query, with the recorded anthropic-version, anthropic-beta
+and content-type headers, the API key from --key-file and our own user-agent.
+Nothing else from the recording is sent. One request, no retry. Whatever comes
+back is stored under logs/<run-id>/replay/<record>/<attempt>/:
+    attempt.json    what was sent (without the key), status, response headers, times
+    response.body   the response body as received
+    request.body    the body sent, for a --mutation attempt only
+
+check recomputes the rows D1-D4 and K of docs/PLAN.md from the stored
+responses, prints them and writes logs/<run-id>/replay.json. Exit code 1 if
+any row is FAIL. Reasons hold counts, names and hashes only, never recorded text.
+
+Record numbers are the ones tools/extract prints (record=K).
+"""
+
+import argparse
+import datetime
+import http.client
+import itertools
+import json
+import re
+import ssl
+import statistics
+import sys
+import time
+import tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+import keyfile  # noqa: E402
+from rundata import analyse_response, analyse_run, load_manifest, message_text, sha256  # noqa: E402
+
+API_BASE = "https://api.anthropic.com"
+# The only recorded headers a replay carries (docs/PLAN.md, "Replay rules").
+REPLAYED_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
+KEY_HEADER = "x-api-key"
+INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+D4_ATTEMPTS = 3
+
+
+def user_agent() -> str:
+    project = tomllib.loads((TOOLS.parent / "pyproject.toml").read_text())["project"]
+    return f"claude-replay/{project['version']}"
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+# ---- mutations: deliberately damaged copies of a request body (check K) -------
+
+class MutationError(Exception):
+    pass
+
+
+def drop_last_exchange(body: dict) -> None:
+    """Remove the last assistant message and the user message before it; the final prompt stays."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        raise MutationError("the request has no messages list")
+    answers = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    if not answers or answers[-1] == len(messages) - 1:
+        raise MutationError("the request has no assistant message followed by a final prompt")
+    prompts = [i for i, m in enumerate(messages[:answers[-1]]) if m.get("role") == "user"]
+    if not prompts:
+        raise MutationError("no user message before the last assistant message")
+    del messages[answers[-1]]
+    del messages[prompts[-1]]
+
+
+def halve_system_message(body: dict) -> None:
+    """Cut the text of the system-role message in "messages" to its first half."""
+    found = [m for m in body.get("messages") or [] if m.get("role") == "system"]
+    if len(found) != 1:
+        raise MutationError(f"the request has {len(found)} system-role messages, not exactly one")
+    (message,) = found
+    content = message.get("content")
+    if isinstance(content, str):
+        holder, key = message, "content"
+    elif (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+          and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+        holder, key = content[0], "text"
+    else:
+        raise MutationError("the system-role message is neither a string nor one text block")
+    if not holder[key]:
+        raise MutationError("the system-role message is empty")
+    holder[key] = holder[key][:len(holder[key]) // 2]
+
+
+MUTATIONS = {"drop-last-exchange": drop_last_exchange, "halve-system-message": halve_system_message}
+
+
+def mutate(raw: bytes, name: str) -> bytes:
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise MutationError("the recorded request body is not valid JSON") from None
+    if not isinstance(body, dict):
+        raise MutationError("the recorded request body is not a JSON object")
+    MUTATIONS[name](body)
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+# ---- send -----------------------------------------------------------------
+
+def post(base_url: str, path: str, headers: list[tuple[str, str]], body: bytes, timeout: float) -> dict:
+    """One POST, no retry. Returns the response as received, and the error that ended it, if any."""
+    base = urlsplit(base_url)
+    if base.scheme == "https":
+        conn = http.client.HTTPSConnection(base.hostname, base.port, timeout=timeout,
+                                           context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(base.hostname, base.port, timeout=timeout)
+    out = {"response": None, "body": b"", "error": None}
+    started = time.monotonic()
+    try:
+        # no Accept-Encoding: the body comes back as the API produced it
+        conn.putrequest("POST", path, skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        response = conn.getresponse()
+        out["response"] = {"status": response.status, "reason": response.reason,
+                           "headers": [list(pair) for pair in response.getheaders()],
+                           "headers_seconds": round(time.monotonic() - started, 3)}
+        pieces = []
+        try:
+            while piece := response.read(65536):
+                pieces.append(piece)
+            if response.length:
+                # a sized read returns short at a premature end instead of raising
+                raise http.client.IncompleteRead(b"", response.length)
+        finally:
+            out["body"] = b"".join(pieces)
+    except (OSError, http.client.HTTPException) as e:
+        out["error"] = {"type": type(e).__name__, "message": str(e)}
+    finally:
+        conn.close()
+    out["seconds"] = round(time.monotonic() - started, 3)
+    return out
+
+
+def api_error(body: bytes) -> tuple[str, str] | None:
+    """(type, message) of an API error object, or None if the body is not one."""
+    try:
+        error = json.loads(body).get("error")
+        return str(error["type"]), str(error["message"])
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def send(args) -> int:
+    run_dir = args.run_dir
+    manifest = load_manifest(run_dir)
+    if manifest is None:
+        print(f"replay: {run_dir / 'manifest.json'} not found: only a recording made with the API key is replayed",
+              file=sys.stderr)
+        return 2
+    if manifest.get("auth_kind") != "api_key":
+        print(f"replay: refused: the recording was made with auth kind {manifest.get('auth_kind')!r}; only a "
+              f"recording made with the API key is replayed", file=sys.stderr)
+        return 2
+    try:
+        key = keyfile.read_key(args.key_file)
+    except keyfile.KeyFileError as e:
+        print(f"replay: {e}", file=sys.stderr)
+        return 2
+
+    records = {record["number"]: record for record in analyse_run(run_dir)["records"]}
+    record = records.get(args.record)
+    if record is None:
+        print(f"replay: no record {args.record}; the run has {len(records)} inference record(s)", file=sys.stderr)
+        return 2
+    recorded = record["request_raw"]
+    if not recorded:
+        print(f"replay: record {args.record} has no request body in the dump", file=sys.stderr)
+        return 2
+    body = recorded
+    if args.mutation:
+        try:
+            body = mutate(recorded, args.mutation)
+        except MutationError as e:
+            print(f"replay: --mutation {args.mutation} does not apply to record {args.record}: {e}", file=sys.stderr)
+            return 2
+
+    request = record["flow_obj"].request
+    headers = [(name, value) for name in REPLAYED_HEADERS for value in request.headers.get_all(name)]
+    headers.append(("user-agent", user_agent()))
+    url = args.base_url.rstrip("/") + request.path
+
+    record_dir = run_dir / "replay" / f"{args.record:03d}"
+    attempt = 1 + max((int(p.name) for p in record_dir.glob("[0-9]*") if p.name.isdigit()), default=0)
+    out = record_dir / f"{attempt:02d}"
+    out.mkdir(parents=True)
+    meta = {
+        "record": args.record, "attempt": attempt, "flow": record["flow"], "flow_id": record["flow_obj"].id,
+        "step": record["step"], "chain": record["chain"], "position": record["position"],
+        "mutation": args.mutation,
+        "request": {"method": "POST", "url": url, "headers": [*map(list, headers), [KEY_HEADER, "<redacted>"]],
+                    "body_bytes": len(body), "body_sha256": sha256(body), "recorded_body_sha256": sha256(recorded)},
+        "sent_at": utc_now(), "response": None, "error": None,
+    }
+    if args.mutation:
+        (out / "request.body").write_bytes(body)
+    # on disk before the request leaves: an attempt that cost money is never without a trace
+    (out / "attempt.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    result = post(args.base_url, request.path, [*headers, (KEY_HEADER, key)], body, args.timeout)
+
+    meta["error"] = result["error"]
+    meta["seconds"] = result["seconds"]
+    meta["received_at"] = utc_now()
+    if result["response"] is not None:
+        (out / "response.body").write_bytes(result["body"])
+        meta["response"] = result["response"] | {"body_file": "response.body", "body_bytes": len(result["body"]),
+                                                 "body_sha256": sha256(result["body"])}
+    (out / "attempt.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    label = f"record {args.record} attempt {attempt}" + (f" (mutation {args.mutation})" if args.mutation else "")
+    leaks = keyfile.files_containing(key, run_dir / "replay")
+    if leaks:
+        print(f"replay: {label}: the API key is in {', '.join(leaks)}", file=sys.stderr)
+        return 1
+    if result["response"] is None:
+        print(f"{label}: no response, {result['error']['type']}: {result['error']['message']}")
+        return 1
+    status = result["response"]["status"]
+    cut = f", then {result['error']['type']}: {result['error']['message']}" if result["error"] else ""
+    if status == 200:
+        print(f"{label}: status 200{cut}")
+        return 1 if result["error"] else 0
+    error = api_error(result["body"])
+    detail = f"error {error[0]}: {error[1]}" if error else f"body of {len(result['body'])} bytes is not an API error"
+    print(f"{label}: status {status}, {detail}{cut}")
+    return 1
+
+
+# ---- check ----------------------------------------------------------------
+
+def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
+    """Every stored attempt with its response analysed, ordered by record and attempt."""
+    attempts, problems = [], []
+    for path in sorted((run_dir / "replay").glob("*/*/attempt.json")):
+        where = path.parent.relative_to(run_dir)
+        try:
+            meta = json.loads(path.read_text())
+            entry = {"record": meta["record"], "attempt": meta["attempt"], "mutation": meta["mutation"],
+                     "body_sha256": meta["request"]["body_sha256"], "status": None, "analysis": None,
+                     "errors": [], "transport_error": meta.get("error")}
+            response = meta["response"]
+        except (ValueError, KeyError, TypeError):
+            problems.append(f"{where}: attempt.json is not readable")
+            continue
+        if response is not None:
+            entry["status"] = response["status"]
+            body_path = path.parent / response["body_file"]
+            raw = body_path.read_bytes() if body_path.is_file() else None
+            if raw is None or sha256(raw) != response["body_sha256"]:
+                entry["errors"].append("response.body is missing or does not match the sha256 in attempt.json")
+            else:
+                headers = {name.lower(): value for name, value in response["headers"]}
+                entry["raw"] = raw
+                entry["analysis"] = analyse_response(response["status"], headers.get("content-type", ""),
+                                                     headers.get("content-encoding", ""), raw)
+        attempts.append(entry)
+    return attempts, problems
+
+
+def response_problems(attempt: dict) -> list[str]:
+    """Everything that keeps the response from being an accepted, complete stream (D1)."""
+    if attempt["status"] is None:
+        error = attempt["transport_error"] or {}
+        return [f"no response ({error.get('type', 'unknown error')})"]
+    problems = list(attempt["errors"])
+    if attempt["status"] != 200:
+        error = api_error(attempt.get("raw") or b"")
+        problems.append(f"HTTP {attempt['status']}" + (f", error type {error[0]}" if error else ""))
+    elif attempt["analysis"] is not None:
+        problems += attempt["analysis"]["response_errors"]
+    if attempt["transport_error"]:
+        problems.append(f"the connection ended with {attempt['transport_error'].get('type')}")
+    return problems
+
+
+def input_total(message: dict) -> tuple[int | None, str]:
+    """Total input tokens of a response and its three parts as text; None if a part is missing."""
+    parts = [message["usage"].get(field) for field in INPUT_FIELDS]
+    if not all(isinstance(part, int) and not isinstance(part, bool) for part in parts):
+        return None, "/".join("?" if not isinstance(part, int) else str(part) for part in parts)
+    return sum(parts), "/".join(map(str, parts))
+
+
+def check_d1(original: dict, attempt: dict) -> tuple[str, str]:
+    """Sufficient: the API accepted the replayed request and answered with a complete stream."""
+    problems = response_problems(attempt)
+    if attempt["body_sha256"] != sha256(original["request_raw"]):
+        problems.insert(0, "the body sent is not the recorded request body")
+    if problems:
+        return "FAIL", "; ".join(problems)
+    events = attempt["analysis"]["events"]
+    return "PASS", (f"HTTP 200, stream of {len(events)} events runs to message_stop, no error event, only known "
+                    f"types; body sent is the recorded request (sha256 {attempt['body_sha256'][:12]})")
+
+
+def check_d2(original: dict, replayed: dict) -> tuple[str, str]:
+    """Sufficient: the API counted as many input tokens for the replay as for the original."""
+    (before, before_parts), (after, after_parts) = input_total(original), input_total(replayed)
+    split = f"input/cache_creation/cache_read: original {before_parts}, replay {after_parts}"
+    if before is None or after is None:
+        return "FAIL", f"a usage field is missing; {split}"
+    if before != after:
+        return "FAIL", f"total input tokens differ: original {before}, replay {after}; {split}"
+    return "PASS", f"total input tokens {after} in both; {split}"
+
+
+def decision(message: dict) -> dict:
+    return {"stop_reason": message["stop_reason"],
+            "block_types": sorted({b.get("type") for b in message["content"]} - {"thinking"}),
+            "tool_calls": [(b.get("name"), b.get("input")) for b in message["content"] if b.get("type") == "tool_use"]}
+
+
+def check_d3(original: dict, replayed: dict) -> tuple[str, str]:
+    """Sufficient: the replay decides as the original did (stop reason, block types, tool calls)."""
+    before, after = decision(original), decision(replayed)
+    failures = []
+    if before["stop_reason"] != after["stop_reason"]:
+        failures.append(f"stop_reason: original {before['stop_reason']}, replay {after['stop_reason']}")
+    if before["block_types"] != after["block_types"]:
+        failures.append(f"block types apart from thinking: original {before['block_types']}, "
+                        f"replay {after['block_types']}")
+    names = [[name for name, _ in d["tool_calls"]] for d in (before, after)]
+    if names[0] != names[1]:
+        failures.append(f"tool calls: original {names[0]}, replay {names[1]}")
+    elif before["tool_calls"] != after["tool_calls"]:
+        failures.append(f"tool input differs for {names[0]}")
+
+    def thinking(message):
+        return "yes" if any(b.get("type") == "thinking" for b in message["content"]) else "no"
+
+    note = (f"thinking block: original {thinking(original)}, replay {thinking(replayed)}; answer length: "
+            f"original {len(message_text(original))}, replay {len(message_text(replayed))} characters")
+    if failures:
+        return "FAIL", "; ".join(failures) + f"; {note}"
+    calls = f"tool calls {names[0]} with equal input" if names[0] else "no tool call"
+    return "PASS", (f"stop_reason {after['stop_reason']} in both; block types apart from thinking "
+                    f"{after['block_types']} in both; {calls}; {note}")
+
+
+def words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
+def jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if a | b else 1.0
+
+
+def check_d4(original: dict, replays: list[dict]) -> tuple[str, str]:
+    """Sufficient: the original answer lies within the spread of the replays."""
+    if len(replays) < D4_ATTEMPTS:
+        return "SKIP", f"{len(replays)} of {D4_ATTEMPTS} attempts with a complete answer"
+    text = message_text(original)
+    texts = [message_text(replay) for replay in replays]
+    to_original = [jaccard(words(text), words(t)) for t in texts]
+    between = [jaccard(words(a), words(b)) for a, b in itertools.combinations(texts, 2)]
+    median, lowest = statistics.median(to_original), min(between)
+    lengths = [len(t) for t in texts]
+    similar = median >= lowest
+    sized = min(lengths) / 2 <= len(text) <= 2 * max(lengths)
+    reason = (f"{len(replays)} replays; (a) median word-set similarity original-replay {median:.3f} "
+              f"{'>=' if similar else '<'} lowest replay-replay {lowest:.3f}; (b) original length {len(text)} "
+              f"{'inside' if sized else 'outside'} [{min(lengths) / 2:g}, {2 * max(lengths)}] "
+              f"(replays {min(lengths)}..{max(lengths)} characters)")
+    return ("PASS" if similar and sized else "FAIL"), reason
+
+
+def check_k(original: dict, attempt: dict) -> tuple[str, str]:
+    """Control: the API must notice a damaged request — reject it, or count other input tokens."""
+    if attempt["body_sha256"] == sha256(original["request_raw"]):
+        return "FAIL", "the body sent equals the recorded request body: nothing was damaged"
+    if attempt["status"] is None:
+        return "SKIP", f"no response ({(attempt['transport_error'] or {}).get('type', 'unknown error')})"
+    if attempt["errors"]:
+        return "FAIL", "; ".join(attempt["errors"])
+    if attempt["status"] != 200:
+        error = api_error(attempt["raw"])
+        return "PASS", f"rejected: HTTP {attempt['status']}" + (f", error type {error[0]}" if error else "")
+    message = attempt["analysis"]["message"]
+    if message is not None and message["error"]:
+        return "PASS", f"rejected: error event of type {message['error']!r} in the stream"
+    problems = response_problems(attempt)
+    if problems:
+        return "FAIL", "neither a rejection nor a complete stream: " + "; ".join(problems)
+    if original["message"] is None:
+        return "FAIL", "the original response could not be assembled"
+    (before, before_parts), (after, after_parts) = input_total(original["message"]), input_total(message)
+    if before is None or after is None:
+        return "FAIL", f"a usage field is missing: original {before_parts}, replay {after_parts}"
+    if before == after:
+        return "FAIL", f"accepted with the same total input tokens ({after}) as the undamaged request"
+    return "PASS", f"accepted, total input tokens differ: original {before}, damaged {after}"
+
+
+def check(args) -> int:
+    run_dir = args.run_dir
+    if not (run_dir / "flows.mitm").is_file():
+        print(f"replay: {run_dir / 'flows.mitm'} not found", file=sys.stderr)
+        return 2
+    attempts, problems = load_attempts(run_dir)
+    if not attempts and not problems:
+        print(f"replay: no stored attempt under {run_dir / 'replay'}", file=sys.stderr)
+        return 2
+    records = {record["number"]: record for record in analyse_run(run_dir)["records"]}
+    rows = [{"id": "replay", "status": "FAIL", "reason": problem, "record": None, "attempt": None}
+            for problem in problems]
+
+    def row(check_id, attempt, result):
+        rows.append({"id": check_id, "status": result[0], "reason": result[1], "record": attempt["record"],
+                     "attempt": attempt["attempt"], "mutation": attempt["mutation"]})
+
+    for number in sorted({attempt["record"] for attempt in attempts}):
+        original = records.get(number)
+        mine = [attempt for attempt in attempts if attempt["record"] == number]
+        if original is None or original["message"] is None or not original["message"]["complete"]:
+            why = "is not in the dump" if original is None else "has no complete response in the dump"
+            for attempt in mine:
+                row(f"D1.{number}", attempt, ("FAIL", f"attempt {attempt['attempt']}: record {number} {why}"))
+            continue
+        usable = []
+        for attempt in (a for a in mine if not a["mutation"]):
+            label = f"attempt {attempt['attempt']}: "
+            status, reason = check_d1(original, attempt)
+            row(f"D1.{number}", attempt, (status, label + reason))
+            if status != "PASS":
+                for check_id in ("D2", "D3"):
+                    row(f"{check_id}.{number}", attempt, ("SKIP", label + "no accepted, complete response (see D1)"))
+                continue
+            replayed = attempt["analysis"]["message"]
+            usable.append(replayed)
+            for check_id, result in (("D2", check_d2(original["message"], replayed)),
+                                     ("D3", check_d3(original["message"], replayed))):
+                row(f"{check_id}.{number}", attempt, (result[0], label + result[1]))
+        if any(not a["mutation"] for a in mine):
+            rows.append({"id": f"D4.{number}", "record": number, "attempt": None, "mutation": None,
+                         **dict(zip(("status", "reason"), check_d4(original["message"], usable)))})
+        for attempt in (a for a in mine if a["mutation"]):
+            status, reason = check_k(original, attempt)
+            row(f"K.{attempt['mutation']}", attempt, (status, f"record {number} attempt {attempt['attempt']}: {reason}"))
+
+    manifest = load_manifest(run_dir) or {}
+    (run_dir / "replay.json").write_text(json.dumps({"run_id": manifest.get("run_id"), "checks": rows}, indent=2) + "\n")
+    width = max(len(r["id"]) for r in rows)
+    for r in rows:
+        print(f"{r['id']:<{width}} {r['status']:<4} {r['reason']}")
+    return 1 if any(r["status"] == "FAIL" for r in rows) else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    actions = ap.add_subparsers(dest="action", required=True)
+    s = actions.add_parser("send", help="send one recorded request to the API (costs money)")
+    s.add_argument("run_dir", type=Path)
+    s.add_argument("--record", type=int, required=True, metavar="K", help="record number, as tools/extract prints it")
+    s.add_argument("--mutation", choices=sorted(MUTATIONS), help="send a deliberately damaged copy of the body (check K)")
+    s.add_argument("--key-file", type=Path, default=keyfile.DEFAULT_KEY_FILE, help="file holding the API key, mode 600")
+    s.add_argument("--base-url", default=API_BASE, help="where to send; anything but the default is for tests")
+    s.add_argument("--timeout", type=float, default=600.0, help="socket timeout in seconds")
+    s.set_defaults(run=send)
+    c = actions.add_parser("check", help="recompute D1-D4 and K from the stored responses (offline)")
+    c.add_argument("run_dir", type=Path)
+    c.set_defaults(run=check)
+    args = ap.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

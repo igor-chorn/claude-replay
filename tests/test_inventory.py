@@ -153,6 +153,16 @@ def test_classify_and_sanitize_units():
     assert inv.classify("DELETE", "api.githubcopilot.com", "/mcp/") == "UNKNOWN"
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/organizations/abc/skills/list-skills") == "skill_registry"
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile") == "account"
+    # seen only in a recording made with the API key (F-043)
+    assert inv.classify("GET", "api.anthropic.com", "/api/claude_code/settings") == "client_config"
+    assert inv.classify("GET", "api.anthropic.com", "/api/claude_code/policy_limits") == "client_config"
+    assert inv.classify("GET", "api.anthropic.com", "/api/claude_code/organizations/metrics_enabled") == "client_config"
+    assert inv.classify("POST", "api.anthropic.com", "/api/claude_code/metrics") == "telemetry"
+    assert inv.classify("GET", "api.anthropic.com", "/api/claude_code/metrics") == "UNKNOWN"
+    assert inv.classify("GET", "downloads.claude.ai", "/model-catalog/v1/catalog.json") == "client_config"
+    assert inv.classify("GET", "downloads.claude.ai", "/model-catalog/v1/catalog.json.raw-sig.json") == "client_config"
+    assert inv.classify("GET", "downloads.claude.ai", "/model-catalog/v1/catalogXjson") == "UNKNOWN"
+    assert inv.classify("GET", "downloads.claude.ai", "/model-catalog/v2/catalog.json") == "UNKNOWN"
     assert inv.classify("GET", "api.anthropic.com", "/api/oauth/profile/extra") == "UNKNOWN"
     assert inv.classify("GET", "api.anthropic.com", "/api/directory/plugins?limit=500&page=2") == "plugin_directory"
     assert inv.classify("GET", "downloads.claude.ai",

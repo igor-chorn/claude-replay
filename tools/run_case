@@ -6,6 +6,7 @@
     uv run tools/run_case --list              what is defined in cases/*.toml
     uv run tools/run_case --prompt "..."      ad-hoc run, not evidence; repeat for one session
     uv run tools/run_case --profile as-is A1  with the machine's own configuration (see PROFILES)
+    uv run tools/run_case --auth key A1-A5    with the owner's API key instead of the subscription login
 
 Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
 invocation (a step): the first starts a fresh session, the following ones
@@ -19,6 +20,10 @@ in it, as received (see CAPTURE_OPTIONS).
 claude runs in an empty directory <scratch-root>/<run-id>. Claude Code loads
 CLAUDE.md from every ancestor of its working directory, so that directory must
 not live under this repository (or any other tree with instruction files).
+
+With --auth key the key is read from --key-file and given to the claude
+processes as ANTHROPIC_API_KEY, to nothing else. It ends up in flows.mitm (the
+x-api-key request header) and nowhere else under the run directory.
 """
 
 import argparse
@@ -41,6 +46,9 @@ TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import cases as cases_lib  # noqa: E402
+import keyfile  # noqa: E402
+
+KEY_VARIABLE = "ANTHROPIC_API_KEY"
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Pass every body through as it arrives instead of buffering it (Claude Code
 # aborts a silent stream), and still keep the streamed bodies in the dump.
@@ -136,6 +144,10 @@ def main() -> int:
     ap.add_argument("--cases-dir", type=Path, default=REPO / "cases")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="clean",
                     help="clean: no user-level configuration in the session (default); as-is: machine as it is")
+    ap.add_argument("--auth", choices=("subscription", "key"), default="subscription",
+                    help="subscription: the login claude already has (default); key: the API key of --key-file")
+    ap.add_argument("--key-file", type=Path, default=keyfile.DEFAULT_KEY_FILE,
+                    help="file holding the API key, mode 600; used with --auth key only")
     ap.add_argument("--model", help="passed to claude as --model")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs-dir", type=Path, default=REPO / "logs")
@@ -185,6 +197,16 @@ def main() -> int:
         print("run_case: claude or mitmdump not found (run via `uv run`)", file=sys.stderr)
         return 2
     claude = str(Path(args.claude_bin).resolve())
+    if KEY_VARIABLE in args.pass_env:
+        print(f"run_case: --pass-env {KEY_VARIABLE}: the key comes from --key-file with --auth key", file=sys.stderr)
+        return 2
+    key = None
+    if args.auth == "key":
+        try:
+            key = keyfile.read_key(args.key_file)
+        except keyfile.KeyFileError as e:
+            print(f"run_case: {e}", file=sys.stderr)
+            return 2
     if port_accepts(args.port):
         print(f"run_case: port {args.port} is already in use", file=sys.stderr)
         return 2
@@ -212,6 +234,8 @@ def main() -> int:
         child_env[name] = os.environ[name]
     profile = PROFILES[args.profile]
     child_env.update(profile["env"])
+    # only the claude steps get the key; `claude --version` and mitmdump do not
+    step_env = child_env | ({KEY_VARIABLE: key} if key else {})
 
     mitmdump_argv = [
         args.mitmdump_bin,
@@ -229,12 +253,13 @@ def main() -> int:
         "profile": args.profile,
         "profile_flags": profile["flags"],
         "profile_env": profile["env"],
+        "auth": args.auth,
         "model": args.model,
         "proxy_port": args.port,
         "scratch_dir": str(scratch),
         "mitmdump_argv": mitmdump_argv,
         # PWD and SHLVL are not passed by us: bash adds them when it runs viamitm
-        "claude_env_names": sorted([*child_env, "HTTP_PROXY", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PWD", "SHLVL"]),
+        "claude_env_names": sorted([*step_env, "HTTP_PROXY", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PWD", "SHLVL"]),
         "started_at": utc_now(),
         "steps": [],
     }
@@ -268,7 +293,7 @@ def main() -> int:
             manifest["steps"].append(step)
             with open(step_dir / "stdout.jsonl", "wb") as out, open(step_dir / "stderr.txt", "wb") as err:
                 try:
-                    done = subprocess.run(argv, cwd=scratch, env=child_env, stdin=subprocess.DEVNULL,
+                    done = subprocess.run(argv, cwd=scratch, env=step_env, stdin=subprocess.DEVNULL,
                                           stdout=out, stderr=err, timeout=args.step_timeout)
                     step["exit_code"] = done.returncode
                 except subprocess.TimeoutExpired:
@@ -290,6 +315,13 @@ def main() -> int:
         log.close()
         manifest["ended_at"] = utc_now()
         manifest["auth_kind"], manifest["auth_header_names"] = detect_auth(flows_path)
+        if key and not failed and manifest["auth_kind"] != "api_key":
+            failed = (f"run is invalid: --auth key, but the recorded requests show auth kind "
+                      f"{manifest['auth_kind']}")
+        if key:
+            leaks = keyfile.files_containing(key, run_dir, skip=("flows.mitm",))
+            if leaks:
+                failed = f"run is invalid: the API key is in {', '.join(leaks)}"
         manifest["error"] = failed
         manifest["scratch_entries_left"] = len(list(scratch.iterdir()))
         if not manifest["scratch_entries_left"]:

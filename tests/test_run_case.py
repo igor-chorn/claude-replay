@@ -22,7 +22,10 @@ if "--version" in sys.argv:
 print(json.dumps({{"env": sorted(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd()}}), file=sys.stderr)
 proxy = urlsplit(os.environ["HTTPS_PROXY"])
 conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=30)
-conn.request("POST", sys.argv[sys.argv.index("-p") + 1], body=b"{{}}", headers={{"x-api-key": "fake"}})
+url = sys.argv[sys.argv.index("-p") + 1]
+key = os.environ.get("ANTHROPIC_API_KEY")
+auth = {{"x-api-key": key}} if key and "ignore-key" not in url else {{"authorization": "fake-login"}}
+conn.request("POST", url, body=b"{{}}", headers=auth)
 body = conn.getresponse().read()
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-fake-1"}}))
 print(json.dumps({{"type": "result", "subtype": "success", "result": str(len(body))}}))
@@ -94,7 +97,7 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     assert all(s["started_at"] <= s["ended_at"] for s in manifest["steps"])
     assert manifest["claude_code_version"] == "0.0.0 (Fake Claude)"
     assert manifest["mitmproxy_version"].startswith("Mitmproxy")
-    assert manifest["auth_kind"] == "api_key"
+    assert manifest["auth_kind"] == "oauth" and manifest["auth"] == "subscription"
     assert manifest["mitmdump_exit_code"] == 0 and manifest["error"] is None
     assert manifest["claude_env_names"] == ENV_NAMES
     assert manifest["mitmdump_argv"][-4:] == CAPTURE_OPTIONS and "-s" not in manifest["mitmdump_argv"]
@@ -192,6 +195,79 @@ def test_refuses_scratch_under_instruction_files(tmp_path, confdir):
     assert done.returncode == 2
     assert "would inherit instruction files" in done.stderr and "project/CLAUDE.md" in done.stderr
     assert not setup.logs.exists()
+
+
+# ---- --auth key ---------------------------------------------------------------
+
+KEY = "sk-test-KEY-FILE-VALUE-0123456789"
+
+
+def key_file(tmp_path, text=KEY + "\n", mode=0o600):
+    path = tmp_path / "keydir" / "key"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+    return path
+
+
+def test_auth_key_gives_the_key_to_the_claude_steps_only(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    done = setup.run_case("T1-T2", "--auth", "key", "--key-file", str(key_file(tmp_path)))
+    assert done.returncode == 0, done.stdout + done.stderr
+    run, manifest = setup.only_run()
+    assert manifest["auth"] == "key" and manifest["auth_kind"] == "api_key"
+    assert manifest["auth_header_names"] == ["x-api-key"] and manifest["error"] is None
+    assert manifest["claude_env_names"] == sorted([*ENV_NAMES, "ANTHROPIC_API_KEY"])
+    for step in setup.seen_by_claude(run):
+        assert "ANTHROPIC_API_KEY" in step["env"]
+    # the key went out in the request header, so it is in the dump, and nowhere else
+    with open(run / "flows.mitm", "rb") as f:
+        assert [flow.request.headers["x-api-key"] for flow in mitm_io.FlowReader(f).stream()] == [KEY, KEY]
+    holders = [p.name for p in run.rglob("*") if p.is_file() and KEY.encode() in p.read_bytes()]
+    assert holders == ["flows.mitm"]
+    assert KEY not in done.stdout and KEY not in done.stderr
+    assert "auth kind: api_key" in done.stdout
+
+
+def test_subscription_run_gets_no_key(tmp_path, confdir, sse_server, monkeypatch):
+    """Without --auth key nothing reads the key file, and a key in our own environment is not passed on."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    done = setup.run_case("T1", "--key-file", str(tmp_path / "no-such-file"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    run, manifest = setup.only_run()
+    assert manifest["auth_kind"] == "oauth" and manifest["claude_env_names"] == ENV_NAMES
+    assert not [p for p in run.rglob("*") if p.is_file() and KEY.encode() in p.read_bytes()]
+
+    refused = setup.run_case("T1", "--pass-env", "ANTHROPIC_API_KEY")
+    assert refused.returncode == 2 and "the key comes from --key-file" in refused.stderr
+    assert KEY not in refused.stderr
+
+
+def test_auth_key_refuses_a_bad_key_file(tmp_path, confdir):
+    setup = Setup(tmp_path, confdir)
+    for make, complaint in [
+        (lambda: tmp_path / "absent", "is missing or cannot be read"),
+        (lambda: key_file(tmp_path, text=""), "is empty"),
+        (lambda: key_file(tmp_path, text=" \n"), "is empty"),
+        (lambda: key_file(tmp_path, mode=0o640), "is accessible to users other than its owner (mode 640)"),
+        (lambda: key_file(tmp_path, mode=0o604), "is accessible to users other than its owner (mode 604)"),
+        (lambda: key_file(tmp_path, text=KEY + "\n" + KEY + "\n"), "must hold one key and nothing else"),
+    ]:
+        done = setup.run_case("T1", "--auth", "key", "--key-file", str(make()))
+        assert done.returncode == 2 and complaint in done.stderr, done.stderr
+        assert KEY not in done.stdout and KEY not in done.stderr
+    assert not setup.logs.exists() and not (tmp_path / "scratch").exists()
+
+
+def test_auth_key_run_that_did_not_use_the_key_is_invalid(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    setup.cases_file.write_text(setup.cases_file.read_text().replace("?case=", "?ignore-key="))
+    done = setup.run_case("T1", "--auth", "key", "--key-file", str(key_file(tmp_path)))
+    assert done.returncode == 1
+    assert "run is invalid: --auth key, but the recorded requests show auth kind oauth" in done.stderr
+    _, manifest = setup.only_run()
+    assert manifest["auth_kind"] == "oauth" and "run is invalid" in manifest["error"]
 
 
 def test_list_prints_the_real_cases_file():

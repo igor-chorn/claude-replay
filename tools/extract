@@ -4,8 +4,8 @@
     uv run tools/extract logs/<run-id>
 
 Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
-    index.json                   one entry per /v1/messages flow: step, chain, position in
-                                 the chain, hashes, files; plus the list of chains
+    index.json                   one entry per /v1/messages flow: record number, step, chain,
+                                 position in the chain, hashes, files; plus the list of chains
     NNN.request.json             request body, byte-for-byte as in the dump
     NNN.request.meta.json        method, path, header names, safe header values
     NNN.response.sse             response stream, decompressed
@@ -13,6 +13,8 @@ Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
     NNN.message.json             assistant message assembled from the events
 
 NNN is the number of the flow in the dump, the same as in tools/inventory.
+The record number counts inference flows only, in the order their requests
+started; it is what tools/replay takes as --record.
 Everything here is derived from flows.mitm and carries the sha256 of the raw
 bytes it came from. Exit code 1 if any flow could not be processed in full.
 """
@@ -63,6 +65,7 @@ def extract_record(a: dict, out: Path) -> dict:
     entry = {
         "flow": index,
         "flow_id": flow.id,
+        "record": a["number"],
         "step": a["step"],
         "chain": a["chain"],
         "position": a["position"],
@@ -143,7 +146,7 @@ def main(argv=None) -> int:
         print(f"! {error}")
     for e in entries:
         print(f"flow {e['flow']}: step={e['step']} chain={e['chain']} position={e['position']} "
-              f"class={e['chain_key']['request_class']} status={e['status']} "
+              f"record={e['record']} class={e['chain_key']['request_class']} status={e['status']} "
               f"request={e['request_bytes']}b response={e['response_raw_bytes']}b "
               f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
         for error in e["errors"]:

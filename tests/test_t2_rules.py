@@ -1,4 +1,4 @@
-"""Rules R2-R5 of the T2 allow-list (docs/PLAN.md) on synthetic chains."""
+"""Rules R0 and R2-R5 of the T2 allow-list (docs/PLAN.md) on synthetic chains."""
 
 import json
 
@@ -45,15 +45,8 @@ def as_string(body):
 
 def test_r3_r4_r5_pass_on_predicted_values(tmp_path):
     rows, out = t2_rows(chain_run(tmp_path, FIVE))
-    assert rows == {"T2.1": "PASS", "T2.2": "PASS", "T2.3": "PASS", "T2.4": "PASS"}
+    assert rows == {"T2.0": "PASS", "T2.1": "PASS", "T2.2": "PASS", "T2.3": "PASS", "T2.4": "PASS"}
     assert out.count("rules applied: R3 x1, R4 x1, R5 x1") == 4
-
-
-def test_r5_may_list_only_the_last_ids(tmp_path):
-    run = chain_run(tmp_path, FIVE)
-    change_request(run, 4, lambda body: body["data_flow"].update(
-        previous_message_ids=body["data_flow"]["previous_message_ids"][-2:]))
-    assert t2_rows(run)[0]["T2.4"] == "PASS"
 
 
 def test_r2_one_text_block_and_a_string_are_the_same_content(tmp_path):
@@ -61,12 +54,12 @@ def test_r2_one_text_block_and_a_string_are_the_same_content(tmp_path):
     run = chain_run(tmp_path / "a", markers=True)
     change_request(run, 1, as_string)
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "PASS"} and "rules applied: R2 x1, R3 x1, R4 x1, R5 x1" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "PASS"} and "rules applied: R2 x1, R3 x1, R4 x1, R5 x1" in out
     # ... and the reverse
     run = chain_run(tmp_path / "b")
     change_request(run, 0, as_string)
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "PASS"} and "R2 x1" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "PASS"} and "R2 x1" in out
 
 
 # ---- R2 ------------------------------------------------------------------------
@@ -88,7 +81,7 @@ def test_r2_violations(tmp_path, first_request, second_request, note):
         change_request(run, 0, first_request)
     change_request(run, 1, second_request)
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"} and "(R2 violated)" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "FAIL"} and "(R2 violated)" in out
     assert f"messages[0].content: R2 violated: {note}, in user message: array of " in out
     assert "[R2 violated]" in out
 
@@ -97,7 +90,7 @@ def test_r2_does_not_apply_to_the_echoed_assistant_message(tmp_path):
     run = chain_run(tmp_path, [{**TWO_STEPS[0], "blocks": [{"type": "text", "text": "First answer."}]}, TWO_STEPS[1]])
     change_request(run, 1, lambda body: body["messages"][1].update(content="First answer."))
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"} and "messages[1].content: changed, in assistant message" in out
+    assert rows["T2.1"] == "FAIL" and "messages[1].content: changed, in assistant message" in out
     assert "R2" not in out.split("T2.1")[1].split("rules applied")[1].splitlines()[0]
 
 
@@ -108,7 +101,6 @@ def test_r2_does_not_apply_to_the_echoed_assistant_message(tmp_path):
      "cc_prompt_id is not the x-claude-code-prompt-id header of its request"),
     (1, lambda f: f.update(cc_prev_req="req_other"), "cc_prev_req is not the request-id header of the previous response"),
     (1, lambda f: f.pop("cc_prev_req"), "cc_prev_req is missing"),
-    (0, lambda f: f.update(cc_prev_req="req_test0"), "first record of the chain (flow 1): cc_prev_req is present"),
     (0, lambda f: f.update(cc_turn_index="7"), "cc_turn_index decreased"),
     (1, lambda f: f.update(cch="ABCDE"), "cch is missing or not 5 hex characters"),
     (1, lambda f: f.update(cch="abcdef"), "cch is missing or not 5 hex characters"),
@@ -120,7 +112,7 @@ def test_r3_violations(tmp_path, flow_index, change, note):
     run = chain_run(tmp_path)
     change_request(run, flow_index, billing(change))
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"} and "(R3 violated)" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "FAIL"} and "(R3 violated)" in out
     assert f"system[0].text: R3 violated: {note}: string of " in out
 
 
@@ -128,7 +120,7 @@ def test_r3_needs_a_billing_line(tmp_path):
     run = chain_run(tmp_path)
     change_request(run, 1, lambda body: body["system"][0].update(text="attribution"))
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"}
+    assert rows == {"T2.0": "PASS", "T2.1": "FAIL"}
     assert "system[0].text: R3 violated: system[0].text of flow 2 is not a billing-header line" in out
 
 
@@ -138,7 +130,7 @@ def test_r3_unchanged_line_is_a_violation_too(tmp_path):
     first = json.loads(read_flows(run)[0].request.raw_content)["system"][0]["text"]
     change_request(run, 1, lambda body: body["system"][0].update(text=first))
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"}
+    assert rows == {"T2.0": "PASS", "T2.1": "FAIL"}
     assert "R3 violated: cc_prompt_id is not the x-claude-code-prompt-id header of its request" in out
     assert "R3 violated: cc_prev_req is missing" in out
 
@@ -152,14 +144,12 @@ def test_r3_unchanged_line_is_a_violation_too(tmp_path):
      "it is not the message id of the previous response"),
     (1, lambda body: body["diagnostics"].pop("previous_message_id"), "it is missing"),
     (1, lambda body: body.pop("diagnostics"), "it is missing"),
-    (0, lambda body: body["diagnostics"].update(previous_message_id="msg_test0"),
-     "first record of the chain (flow 1): it is not null"),
 ])
 def test_r4_violations(tmp_path, flow_index, change, note):
     run = chain_run(tmp_path)
     change_request(run, flow_index, change)
     rows, out = t2_rows(run)
-    assert rows == {"T2.1": "FAIL"} and "(R4 violated)" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "FAIL"} and "(R4 violated)" in out
     assert f"diagnostics.previous_message_id: R4 violated: {note}: " in out
 
 
@@ -171,22 +161,66 @@ def ids(change):
     return mutate
 
 
-@pytest.mark.parametrize("flow_index, change, note", [
-    (2, ids(lambda v: ["msg_unknown", v[1]]), "1 of its 2 entries is not the message id of an earlier response"),
-    (2, ids(lambda v: [v[1], v[0]]), "its entries are not in chain order"),
-    (2, ids(lambda v: [v[1], v[0]]), "its last entry is not the message id of the previous response"),
-    (2, ids(lambda v: v[:1]), "its last entry is not the message id of the previous response"),
-    (2, ids(lambda v: []), "it is empty or not a list"),
-    (2, lambda body: body["data_flow"].pop("previous_message_ids"), "it is missing"),
-    (0, ids(lambda v: ["msg_test0"]), "first record of the chain (flow 1): it is not empty"),
+@pytest.mark.parametrize("change, note", [
+    (ids(lambda v: ["msg_unknown"]), "its entry is not the message id of the previous response"),
+    (ids(lambda v: ["msg_test1"]), "its entry is not the message id of the previous response"),
+    (ids(lambda v: ["msg_test1", "msg_test2"]), "it has 2 entries, not exactly one"),
+    (ids(lambda v: []), "it has 0 entries, not exactly one"),
+    (ids(lambda v: v[0]), "it is not a list"),
+    (lambda body: body["data_flow"].pop("previous_message_ids"), "it is missing"),
+    (lambda body: body.pop("data_flow"), "it is missing"),
 ])
-def test_r5_violations(tmp_path, flow_index, change, note):
+def test_r5_violations(tmp_path, change, note):
     run = chain_run(tmp_path, FIVE[:3])
-    change_request(run, flow_index, change)
+    change_request(run, 2, change)
     rows, out = t2_rows(run)
-    failing = "T2.1" if flow_index == 0 else "T2.2"
-    assert rows[failing] == "FAIL" and "(R5 violated)" in out
-    assert f"data_flow.previous_message_ids: R5 violated: {note}" in out
+    assert rows == {"T2.0": "PASS", "T2.1": "PASS", "T2.2": "FAIL"} and "(R5 violated)" in out
+    assert f"data_flow.previous_message_ids: R5 violated: {note}: " in out
+
+
+# ---- R0: the first record of a chain ---------------------------------------------
+
+@pytest.mark.parametrize("change, note", [
+    (billing(lambda f: f.update(cc_prev_req="req_test0")), "cc_prev_req is present in the billing line"),
+    (lambda body: body["system"][0].update(text="attribution"), "system[0].text is not a billing-header line"),
+    (lambda body: body["diagnostics"].update(previous_message_id="msg_test0"),
+     "diagnostics.previous_message_id is not null"),
+    (lambda body: body.pop("diagnostics"), "diagnostics.previous_message_id is missing"),
+    (ids(lambda v: ["msg_test0"]), "data_flow.previous_message_ids is not an empty list"),
+    (lambda body: body["data_flow"].pop("previous_message_ids"), "data_flow.previous_message_ids is missing"),
+])
+@pytest.mark.parametrize("records", [1, 2])
+def test_r0_violations(tmp_path, records, change, note):
+    """The chain-start conditions are a row of their own, also when the run has a single record."""
+    run = chain_run(tmp_path, FIVE[:records])
+    change_request(run, 0, change)
+    rows, out = t2_rows(run)
+    assert rows["T2.0"] == "FAIL"
+    assert f"T2.0  FAIL chain c1 starts at flow 1 (step 1): R0 violated: {note}" in out
+
+
+def test_r0_reports_every_broken_condition(tmp_path):
+    run = chain_run(tmp_path, FIVE[:1])
+    change_request(run, 0, lambda body: (body.pop("diagnostics"), body.pop("data_flow")))
+    rows, out = t2_rows(run)
+    assert rows == {"T2.0": "FAIL"}
+    assert ("R0 violated: diagnostics.previous_message_id is missing; "
+            "data_flow.previous_message_ids is missing") in out
+
+
+def test_r0_row_per_chain(tmp_path):
+    """A second chain (another request class) gets its own T2.0 row."""
+    run = chain_run(tmp_path, FIVE[:2])
+    flows = read_flows(run)
+    flows[1].request.headers["x-claude-code-request-class"] = "side"
+    write_flows(run, flows)
+    run_tool("extract", run)
+    out = run_tool("verify", run).stdout
+    starts = [line for line in out.splitlines() if line.startswith("T2.0")]
+    assert len(starts) == 2
+    assert "T2.0  PASS chain c1 starts at flow 1 (step 1)" in starts[0]
+    # the second request names a predecessor, so as the start of a chain it breaks R0
+    assert "T2.0  FAIL chain c2 starts at flow 2 (step 2): R0 violated: cc_prev_req is present" in starts[1]
 
 
 # ---- a record missing from the middle of a chain --------------------------------
@@ -197,15 +231,21 @@ def test_missing_middle_record_is_caught_by_the_rules(tmp_path):
     write_flows(run, flows[:2] + flows[3:])
     rows, out = t2_rows(run)
     # pairs are now 1->2, 2->3 (was 2->4), 3->4
-    assert rows["T2.1"] == "PASS" and rows["T2.2"] == "FAIL"
+    assert rows["T2.0"] == "PASS" and rows["T2.1"] == "PASS" and rows["T2.2"] == "FAIL" and rows["T2.3"] == "PASS"
     broken = [line for line in out.splitlines() if line.startswith("T2.2")][0]
     assert "(R3, R4, R5 violated)" in broken
-    # the pair after it is intact but still lists the id of the lost response
-    assert rows["T2.3"] == "FAIL"
-    assert "(R5 violated)" in [line for line in out.splitlines() if line.startswith("T2.3")][0]
     assert rows["T2"] == "FAIL" and "chain c1 has a gap: no record in step 3" in out
     assert "system[0].text: R3 violated: cc_prev_req is not the request-id header of the previous response" in out
     assert "diagnostics.previous_message_id: R4 violated: it is not the message id of the previous response" in out
-    assert "data_flow.previous_message_ids: R5 violated: 1 of its 3 entries is not the message id of an earlier" in out
+    assert "data_flow.previous_message_ids: R5 violated: its entry is not the message id of the previous" in out
     # the prefix comparison sees it as well, as an assistant message nobody produced
     assert "no logged response produced it [no rule]" in out
+
+
+def test_missing_first_record_is_caught_by_r0(tmp_path):
+    run = chain_run(tmp_path, FIVE[:3])
+    write_flows(run, read_flows(run)[1:])
+    rows, out = t2_rows(run)
+    assert rows["T2.0"] == "FAIL" and rows["T2.1"] == "PASS"
+    assert ("T2.0  FAIL chain c1 starts at flow 1 (step 2): R0 violated: cc_prev_req is present in the billing "
+            "line; diagnostics.previous_message_id is not null; data_flow.previous_message_ids is not an empty list") in out

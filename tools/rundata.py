@@ -1,6 +1,6 @@
 """Shared reading of a run directory: flow classes, SSE parsing, message assembly.
 
-Used by tools/inventory, tools/extract and tools/verify. The dump flows.mitm is
+Used by tools/inventory, tools/extract, tools/verify and tools/replay. The dump flows.mitm is
 the source of truth; everything computed here is derived from it.
 """
 
@@ -28,11 +28,16 @@ RULES = [
     ("count_tokens", API, "POST", r"/v1/messages/count_tokens"),
     ("telemetry", API, "POST", r"/api/event_logging/v2/batch"),
     ("telemetry", r"http-intake\.logs\.us5\.datadoghq\.com", "POST", r"/api/v2/logs"),
+    ("telemetry", API, "POST", r"/api/claude_code/metrics"),
     ("feature_flags", API, "POST", r"/api/eval/sdk-[A-Za-z0-9]+"),
     ("client_config", API, "GET", r"/api/claude_cli/bootstrap"),
     ("client_config", API, "GET", r"/api/claude_code_penguin_mode"),
     ("client_config", API, "GET", r"/api/claude_code_grove"),
     ("client_config", API, "GET", r"/api/organizations/[^/]+/model_selector/cc"),
+    ("client_config", API, "GET", r"/api/claude_code/settings"),
+    ("client_config", API, "GET", r"/api/claude_code/policy_limits"),
+    ("client_config", API, "GET", r"/api/claude_code/organizations/metrics_enabled"),
+    ("client_config", r"downloads\.claude\.ai", "GET", r"/model-catalog/v1/catalog\.json(\.raw-sig\.json)?"),
     ("account", API, "GET", r"/api/oauth/profile"),
     ("account", API, "GET", r"/api/oauth/account/settings"),
     ("account", API, "GET", r"/api/oauth/organizations/[^/]+/referral/eligibility"),
@@ -356,19 +361,31 @@ def analyse_inference(flow) -> dict:
     if resp is None:
         errors.append(f"no response ({flow.error.msg if flow.error else 'incomplete'})")
         return out
-    out["raw"] = resp.raw_content or b""
-    out["encoding"] = resp.headers.get("content-encoding", "")
-    if not out["raw"]:
+    out |= analyse_response(resp.status_code, resp.headers.get("content-type", ""),
+                            resp.headers.get("content-encoding", ""), resp.raw_content or b"")
+    errors += out.pop("response_errors")
+    return out
+
+
+def analyse_response(status: int, content_type: str, content_encoding: str, raw: bytes) -> dict:
+    """An inference response body, recorded or replayed: decoded, parsed and assembled as far as it goes.
+
+    "response_errors" lists what is wrong with it; the first problem ends the analysis.
+    """
+    out = {"raw": raw, "encoding": content_encoding, "decoded": None, "is_stream": False, "events": None,
+           "message": None, "response_errors": []}
+    errors = out["response_errors"]
+    if not raw:
         errors.append("response body is missing")
         return out
     try:
-        out["decoded"] = decompress(out["raw"], out["encoding"]) if out["encoding"] else out["raw"]
+        out["decoded"] = decompress(raw, content_encoding) if content_encoding else raw
     except ValueError as e:
-        errors.append(f"response body does not decompress ({out['encoding']}): {e}")
+        errors.append(f"response body does not decompress ({content_encoding}): {e}")
         return out
-    out["is_stream"] = resp.headers.get("content-type", "").startswith("text/event-stream")
+    out["is_stream"] = content_type.startswith("text/event-stream")
     if not out["is_stream"]:
-        errors.append(f"response is not an event stream (status {resp.status_code})")
+        errors.append(f"response is not an event stream (status {status})")
         return out
     try:
         out["events"] = parse_sse(out["decoded"])
@@ -455,7 +472,10 @@ def build_chains(records: list[dict]) -> tuple[list[dict], list[str]]:
 
 
 def analyse_run(run_dir: Path) -> dict:
-    """Manifest, flows, CLI output and every inference record with its step, chain and position."""
+    """Manifest, flows, CLI output and every inference record with its number, step, chain and position.
+
+    Records are numbered from 1 in the order their requests started.
+    """
     manifest = load_manifest(run_dir)
     flows = load_flows(run_dir)
     cli_problems: list[str] = []
@@ -470,6 +490,9 @@ def analyse_run(run_dir: Path) -> dict:
                    "chain_key": (headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id"),
                                  headers.get("x-claude-code-request-class"))}
         records.append(record)
+    records.sort(key=lambda r: r["started"])
+    for number, record in enumerate(records, start=1):
+        record["number"] = number
     assign_steps(records, manifest, cli)
     chains, chain_errors = build_chains(records)
     return {"manifest": manifest, "flows": flows, "cli": cli, "cli_problems": cli_problems, "records": records,
@@ -483,9 +506,6 @@ MISSING = object()
 # results) and injected system-role messages. An assistant message there was
 # produced by a response that is not in the chain.
 NEW_CONTENT_ROLES = {"user", "system"}
-# R1 of the allow-list in docs/PLAN.md: a cache_control key added to, removed
-# from or changed on a block that is otherwise equal.
-R1_PATH = re.compile(r"(messages\[\d+\]\.content\[\d+\]|system\[\d+\]|tools\[\d+\])\.cache_control(\W.*)?")
 
 
 def _describe(value) -> dict | None:
@@ -527,8 +547,9 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
     return [entry]
 
 
-# Rules R2-R5 of the allow-list in docs/PLAN.md. R2 is an equivalence. R3-R5
-# are checks: the value may change, but only to the value the log predicts.
+# Rules R0 and R2-R5 of the allow-list in docs/PLAN.md. R2 is an equivalence.
+# R0 and R3-R5 are checks: the value may change, but only to the value the log
+# predicts. R0 covers the first record of a chain, R3-R5 every following one.
 BILLING_HEADER = "x-anthropic-billing-header"
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
 R2_BLOCK_KEYS = {"type", "text", "cache_control"}
@@ -560,6 +581,37 @@ def _system0_text(request: dict):
     if isinstance(system, list) and system and isinstance(system[0], dict):
         return system[0].get("text", MISSING)
     return MISSING
+
+
+def _previous_message_id(request: dict):
+    diagnostics = request.get("diagnostics")
+    return diagnostics.get("previous_message_id", MISSING) if isinstance(diagnostics, dict) else MISSING
+
+
+def _previous_message_ids(request: dict):
+    data_flow = request.get("data_flow")
+    return data_flow.get("previous_message_ids", MISSING) if isinstance(data_flow, dict) else MISSING
+
+
+def chain_start_problems(record: dict) -> list[str]:
+    """R0: what the first record of a chain says about a predecessor. Empty list = nothing, as it must."""
+    request = record["request"]
+    if request is None:
+        return ["the request body is not valid JSON"]
+    problems = []
+    billing = parse_billing(_system0_text(request))
+    if billing is None:
+        problems.append("system[0].text is not a billing-header line")
+    elif "cc_prev_req" in billing:
+        problems.append("cc_prev_req is present in the billing line")
+    previous_id = _previous_message_id(request)
+    if previous_id is not None:
+        problems.append("diagnostics.previous_message_id is " + ("missing" if previous_id is MISSING else "not null"))
+    previous_ids = _previous_message_ids(request)
+    if previous_ids != []:
+        problems.append("data_flow.previous_message_ids is "
+                        + ("missing" if previous_ids is MISSING else "not an empty list"))
+    return problems
 
 
 def _r2_problem(before, after) -> str | None:
@@ -601,8 +653,6 @@ def _r3_problems(previous: dict, following: dict, first: bool) -> list[str]:
     if first:
         label = f"first record of the chain (flow {previous['flow']}): "
         own_record(previous, before, label)
-        if "cc_prev_req" in before:
-            problems.append(f"{label}cc_prev_req is present")
     own_record(following, after, "")
 
     response = previous["flow_obj"].response
@@ -628,49 +678,28 @@ def _r3_problems(previous: dict, following: dict, first: bool) -> list[str]:
     return problems
 
 
-def _r4_problems(previous: dict, following: dict, first: bool) -> list[str]:
+def _r4_problems(previous: dict, following: dict) -> list[str]:
     """R4: diagnostics.previous_message_id names the response of the previous record."""
-    problems = []
-
-    def value(record):
-        diagnostics = record["request"].get("diagnostics")
-        return diagnostics.get("previous_message_id", MISSING) if isinstance(diagnostics, dict) else MISSING
-
-    if first and value(previous) is not None:
-        problems.append(f"first record of the chain (flow {previous['flow']}): "
-                        + ("it is missing" if value(previous) is MISSING else "it is not null"))
-    if value(following) is MISSING:
-        problems.append("it is missing")
-    elif value(following) != previous["message"]["id"]:
-        problems.append("it is not the message id of the previous response")
-    return problems
+    value = _previous_message_id(following["request"])
+    if value is MISSING:
+        return ["it is missing"]
+    if value != previous["message"]["id"]:
+        return ["it is not the message id of the previous response"]
+    return []
 
 
-def _r5_problems(previous: dict, following: dict, first: bool, earlier: list[dict]) -> list[str]:
-    """R5: data_flow.previous_message_ids lists earlier responses of the chain, in order, ending with the last."""
-    problems = []
-
-    def value(record):
-        data_flow = record["request"].get("data_flow")
-        return data_flow.get("previous_message_ids", MISSING) if isinstance(data_flow, dict) else MISSING
-
-    if first and value(previous) != []:
-        problems.append(f"first record of the chain (flow {previous['flow']}): "
-                        + ("it is missing" if value(previous) is MISSING else "it is not empty"))
-    ids = value(following)
-    if not isinstance(ids, list) or not ids:
-        problems.append("it is missing" if ids is MISSING else "it is empty or not a list")
-        return problems
-    known = [record["message"]["id"] if record["message"] else None for record in earlier]
-    places = [known.index(i) if i in known else None for i in ids]
-    if None in places:
-        problems.append(f"{places.count(None)} of its {len(ids)} entries is not the message id of an earlier "
-                        f"response of the chain")
-    elif places != sorted(set(places)):
-        problems.append("its entries are not in chain order")
-    if ids[-1] != previous["message"]["id"]:
-        problems.append("its last entry is not the message id of the previous response")
-    return problems
+def _r5_problems(previous: dict, following: dict) -> list[str]:
+    """R5: data_flow.previous_message_ids is a list of one entry, the message id of the previous response."""
+    ids = _previous_message_ids(following["request"])
+    if ids is MISSING:
+        return ["it is missing"]
+    if not isinstance(ids, list):
+        return ["it is not a list"]
+    if len(ids) != 1:
+        return [f"it has {len(ids)} entries, not exactly one"]
+    if ids[0] != previous["message"]["id"]:
+        return ["its entry is not the message id of the previous response"]
+    return []
 
 
 def compare_pair(records: list[dict], position: int) -> dict:
@@ -719,16 +748,12 @@ def compare_pair(records: list[dict], position: int) -> dict:
                 for rule, path in RULE_PATHS.items()}
     taken = {id(d) for entries in governed.values() for d in entries}
     differences = [d for d in differences if id(d) not in taken]
-    values = {
-        "R3": (_system0_text(a), _system0_text(b)),
-        "R4": tuple((r.get("diagnostics") or {}).get("previous_message_id", MISSING)
-                    if isinstance(r.get("diagnostics"), dict) else MISSING for r in (a, b)),
-        "R5": tuple((r.get("data_flow") or {}).get("previous_message_ids", MISSING)
-                    if isinstance(r.get("data_flow"), dict) else MISSING for r in (a, b)),
-    }
+    values = {"R3": (_system0_text(a), _system0_text(b)),
+              "R4": (_previous_message_id(a), _previous_message_id(b)),
+              "R5": (_previous_message_ids(a), _previous_message_ids(b))}
     problems = {"R3": _r3_problems(previous, following, first),
-                "R4": _r4_problems(previous, following, first),
-                "R5": _r5_problems(previous, following, first, records[:position])}
+                "R4": _r4_problems(previous, following),
+                "R5": _r5_problems(previous, following)}
     for rule, path in RULE_PATHS.items():
         before, after = values[rule]
         entry = {"path": path, "kind": "changed", "block_type": "text" if rule == "R3" else None,
@@ -746,7 +771,7 @@ def compare_pair(records: list[dict], position: int) -> dict:
             difference["message_role"] = message.get("role") if isinstance(message, dict) else None
         if "rule" in difference:
             continue
-        difference["rule"] = "R1" if R1_PATH.fullmatch(difference["path"]) else None
+        difference["rule"] = None
         # R2 speaks of the messages of request N, not of the assistant message assembled from response N
         r2 = R2_PATH.fullmatch(difference["path"])
         if r2 and int(r2[1]) < len(from_request) and {difference["before"]["json_type"],

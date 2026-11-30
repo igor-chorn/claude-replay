@@ -500,3 +500,98 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   `anthropic-beta` and the top-level keys of the body are the same in all five
   requests.
 - Affects: P2 (unknown CLI event types are counted, not interpreted)
+
+## F-042 — With the API key the request body has no `data_flow` key at all; rules R0 and R5 cannot hold
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5/extract/*.request.json (key names only), verify.json
+- Detail: all five requests have 12 top-level keys, the 13 of the subscription recording
+  (F-038) minus `data_flow`. `diagnostics.previous_message_id` and the billing line are
+  there and behave as before: null and no `cc_prev_req` on record 1, then the previous
+  message id and the previous `request-id`. `verify` on this recording: P1, P2.1–P2.5,
+  T1, T3.1–T3.5 PASS; T2.0 FAIL (R0: `data_flow.previous_message_ids` is missing) and
+  T2.1–T2.4 FAIL (R5: it is missing). Nothing else fails: in every pair the expected
+  prefix matches and R2, R3 and R4 apply once each.
+- Affects: T2 (R0, R5), stage 4
+
+## F-043 — Six endpoints appear only with the API key; three subscription endpoints are gone
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5 (tools/inventory), compared with logs/20261130T130734Z-A1-A5
+- Detail: new on `api.anthropic.com`, all sent with `x-api-key`:
+  `GET /api/claude_code/settings` (once per step, answers 404 with an error object),
+  `GET /api/claude_code/policy_limits` (once per step; a `restrictions` object),
+  `GET /api/claude_code/organizations/metrics_enabled` (once; one boolean),
+  `POST /api/claude_code/metrics` (once per step; body keys `resource_attributes`,
+  `metrics`; answer `accepted_count`, `rejected_count`). New on `downloads.claude.ai`,
+  without any credential header: `GET /model-catalog/v1/catalog.json` (176 kB) and
+  `.../catalog.json.raw-sig.json` (its signature), once each. Classes given: `telemetry`
+  for the metrics upload, `client_config` for the other five. Not requested with the
+  key: `/api/oauth/account/settings` (class `account`), `/api/claude_code_grove`,
+  `/api/organizations/<id>/model_selector/cc`. Flows per run: 63 with the key, 49 with
+  the subscription; 4 telemetry flows without a response (F-014).
+- Affects: P1
+
+## F-044 — Key vs subscription, inference requests of A1-A5: same model, path, header names and billing fields; two beta values fewer
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key vs oauth, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5 and logs/20261130T130734Z-A1-A5, extract/*.request.meta.json
+- Detail: both: one inference request per step, class `main`, `POST /v1/messages?beta=true`,
+  model `claude-fable-5-2` in request and response (no `--model` given), `anthropic-version`
+  `2023-06-01`. The 27 request header names are the same except `x-api-key` in place of
+  `authorization`. `anthropic-beta` has 16 values with the key and 18 with the
+  subscription; the two missing are `oauth-2025-04-20` and `extended-cache-ttl-2025-04-11`,
+  the other 16 are equal and in the same order (confirms E-6). Billing line: the same
+  seven field names on record 1 (`cc_version`, `cc_entrypoint`, `cch`, `cc_prompt_id`,
+  `cc_turn_origin`, `cc_prompt_index`, `cc_turn_index`) plus `cc_prev_req` from record 2
+  on; `cc_entrypoint` `sdk-cli`, `cc_turn_origin` `sdk`, `cc_turn_index` 1 to 5 in both.
+  `thinking`, `max_tokens`, `output_config`, `context_management`, `thread` and the key
+  names of `metadata` and `diagnostics` are equal. Response headers: 12 names
+  `anthropic-ratelimit-unified-*` only with the subscription, 12 names
+  `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`
+  only with the key.
+- Affects: D1 (what a replay sends), T2
+
+## F-045 — With the key the prompt differs in size and shape: 13 tools, a shorter last system block, and a second system-role message from step 2 on
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key vs oauth, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5/extract/*.request.json (lengths, roles and names only)
+- Detail: request 1 is 55,811 bytes with the key and 50,318 with the subscription. `tools`
+  has 13 entries instead of 12 (the extra name is `Workflow`). System blocks: 192 / 62 /
+  2,025 / 7,869 characters against 192 / 62 / 2,025 / 8,497. The first user message has
+  2 text blocks instead of 3 (the 647-character block is absent). The system-role message
+  at `messages[1]` has 12,271 characters instead of 12,325. Request 2 of the key
+  recording adds, after the new user message, a second system-role message (one text
+  block, 1,616 characters); it stays at `messages[4]` as a string from request 3 on. So
+  `messages` has 2 / 5 / 7 / 9 / 11 entries against 2 / 4 / 6 / 8 / 10, and from record 2
+  on a key request has two system-role messages. The subscription recording has one
+  throughout.
+- Affects: T2 (new tail of pair 1 holds two messages), K (`halve-system-message` names "the" system-role message)
+
+## F-046 — Usage with the key: the same pattern as F-039, but a request reads back everything only from request 4 on
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5/extract/*.message.json
+- Detail: per request: body bytes / `messages` / input / cache creation / cache read /
+  output tokens. 1: 55,811 / 2 / 2 / 6,968 / 11,962 / 13. 2: 57,705 / 5 / 2 / 4,800 /
+  14,678 / 849. 3: 59,925 / 7 / 4 / 1,389 / 18,961 / 178. 4: 60,542 / 9 / 4 / 193 /
+  20,350 / 249. 5: 62,651 / 11 / 4 / 263 / 20,543 / 2,525. Input-side totals: 18,932,
+  19,480, 20,354, 20,547, 20,810 (subscription, F-039: 16,854 to 18,221). Share read from
+  cache: 63%, 75%, 93%, 99%, 99%. Request 4 reads 20,350 = 18,961 + 1,389 and request 5
+  reads 20,543 = 20,350 + 193. Request 2 reads 14,678 of the 18,930 that request 1 read
+  and wrote; request 3 reads 18,961 of 19,478. In both recordings the requests that do
+  not read back everything are exactly those in which a system-role message that was a
+  block array in the previous request is now a string (F-027): request 2 in both,
+  request 3 with the key only (F-045). Request 1 reads 11,962 tokens from a cache it
+  did not write in this run. Cost by the CLI's own count: 0.31 USD for the five steps.
+- Affects: D2
+
+## F-047 — Answers and CLI output with the key: same decisions, thinking on other steps, three differences in the CLI events
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind api_key vs oauth, profile clean
+- Evidence: logs/20261130T145733Z-A1-A5/steps/*/stdout.jsonl, extract/*.message.json
+- Detail: every response ends with `end_turn` and has one text block; a thinking block
+  (empty text, signature of 1,020 and 3,852 characters) precedes it in steps 4 and 5,
+  where the subscription recording had one in steps 2 and 5. Answer lengths: 32 / 2,008 /
+  484 / 523 / 4,226 characters against 32 / 1,969 / 540 / 593 / 3,552. No new SSE event,
+  block or delta type. CLI events: `system/init` has `apiKeySource` `ANTHROPIC_API_KEY`
+  (`none` with the subscription); there is no `rate_limit_event` (one per step with the
+  subscription); the `result` event has no `credential_expires_at` key; 7
+  `system/thinking_tokens` events against 15. The manifest's auth kind is `api_key`,
+  from the single auth header name `x-api-key`; `claude -p --safe-mode` used the key
+  from `ANTHROPIC_API_KEY` although the subscription login was present in `HOME`.
+- Affects: P2, D3, D4

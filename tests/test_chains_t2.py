@@ -9,7 +9,7 @@ from synthetic import (
     BODY_SENTINEL, T0, THREE_RECORDS, TWO_STEPS, chain_run, read_flows, run_tool, user, write_flows,
 )
 
-ALL_PASS_TWO = {"P1": "PASS", "P2.1": "PASS", "P2.2": "PASS", "T1": "PASS", "T2.1": "PASS",
+ALL_PASS_TWO = {"P1": "PASS", "P2.1": "PASS", "P2.2": "PASS", "T1": "PASS", "T2.0": "PASS", "T2.1": "PASS",
                 "T3.1": "PASS", "T3.2": "PASS"}
 
 
@@ -51,26 +51,27 @@ def test_two_steps_built_exactly_pass(tmp_path):
     assert "flow 2: step=2 chain=c1 position=2" in extracted.stdout
 
     index = json.loads((run / "extract" / "index.json").read_text())
-    assert [(e["flow"], e["step"], e["chain"], e["position"]) for e in index["inference"]] == [
-        (1, 1, "c1", 1), (2, 2, "c1", 2)]
+    assert [(e["flow"], e["record"], e["step"], e["chain"], e["position"]) for e in index["inference"]] == [
+        (1, 1, 1, "c1", 1), (2, 2, 2, "c1", 2)]
+    assert "position=2 record=2 class=main" in extracted.stdout
     assert index["chains"] == [{"id": "c1", "session_id": "SENTINEL-SESSION", "agent_id": None,
                                 "request_class": "main", "flows": [1, 2], "steps": [1, 2]}]
     assert index["chain_errors"] == []
 
 
-def test_moved_cache_control_marker_is_rule_r1(tmp_path):
+def test_moved_cache_control_marker_has_no_rule(tmp_path):
+    """R1 is gone: a marker that leaves an otherwise equal block is a difference like any other."""
     run = chain_run(tmp_path, markers=True)
-    rows, out, _ = check(run, expect_exit=0)
-    assert rows == ALL_PASS_TWO
-    assert "rules applied: R1 x1, R3 x1, R4 x1, R5 x1" in out
+    rows, out, _ = check(run, expect_exit=1)
+    assert rows == ALL_PASS_TWO | {"T2.1": "FAIL"}
+    assert "1 difference(s) not covered by a rule" in out and "rules applied: R3 x1, R4 x1, R5 x1" in out
+    assert "messages[0].content[0].cache_control: removed, in user message" in out and "[no rule]" in out
     (pair,) = [c for c in json.loads((run / "verify.json").read_text())["checks"] if c["id"] == "T2.1"]
-    assert pair["rules"] == {"R1": 1, "R3": 1, "R4": 1, "R5": 1}
-    assert [(d["path"], d["kind"]) for d in pair["details"] if d["rule"] == "R1"] == [
-        ("messages[0].content[0].cache_control", "removed")]
+    assert pair["rules"] == {"R3": 1, "R4": 1, "R5": 1}
 
 
 def test_three_records_two_in_one_step(tmp_path):
-    run = chain_run(tmp_path, THREE_RECORDS, markers=True)
+    run = chain_run(tmp_path, THREE_RECORDS)
     rows, out, _ = check(run, expect_exit=0)
     assert rows == ALL_PASS_TWO | {"T2.2": "PASS"}
     assert "T2.1  PASS flows 1->2 (chain c1, steps 1->1)" in out and "new tail: user[tool_result x1]" in out
@@ -79,10 +80,11 @@ def test_three_records_two_in_one_step(tmp_path):
     assert "T3.1  PASS flow 2:" in out and "T3.2  PASS flow 3:" in out
 
 
-def test_single_record_run_skips_t2(tmp_path):
+def test_single_record_run_checks_the_chain_start(tmp_path):
     rows, out, _ = check(chain_run(tmp_path, TWO_STEPS[:1]), expect_exit=0)
-    assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2": "SKIP", "T3.1": "PASS"}
-    assert "T2    SKIP one record" in out
+    assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2.0": "PASS", "T3.1": "PASS"}
+    assert "T2.0  PASS chain c1 starts at flow 1 (step 1): no cc_prev_req in the billing line" in out
+    assert "rules applied: R0 x1" in out and "SKIP" not in out
 
 
 def test_without_manifest_steps_come_from_the_cli_output(tmp_path):
@@ -147,14 +149,6 @@ def test_t2_fails_and_names_the_path(tmp_path, mutation, lines):
         assert line in out, out
 
 
-def test_r1_does_not_hide_other_changes_of_the_same_block(tmp_path):
-    run = chain_run(tmp_path, markers=True)
-    change_request(run, 1, lambda body: body["messages"][0]["content"][0].update(text="first prompT"))
-    rows, out, _ = check(run, expect_exit=1)
-    assert rows["T2.1"] == "FAIL" and "1 difference(s) not covered by a rule" in out
-    assert "messages[0].content[0].text: changed" in out and "rules applied: R1 x1, R3 x1, R4 x1, R5 x1" in out
-
-
 def test_t2_fails_when_the_previous_response_is_incomplete(tmp_path):
     run = chain_run(tmp_path)
     flows = read_flows(run)
@@ -198,7 +192,7 @@ def test_chain_with_a_gap_is_an_error(tmp_path):
     assert extracted.returncode == 1 and "! chain c1 has a gap: no record in step 2" in extracted.stdout
     assert rows["T2"] == "FAIL" and "T2    FAIL chain c1 has a gap: no record in step 2" in out
     assert rows["P2.2"] == "FAIL" and rows["T3.2"] == "FAIL"
-    assert rows["P2.1"] == "PASS" and rows["P2.3"] == "PASS" and rows["T2.1"] == "FAIL"
+    assert rows["P2.1"] == "PASS" and rows["P2.3"] == "PASS" and rows["T2.0"] == "PASS" and rows["T2.1"] == "FAIL"
     # the request of step 3 carries an assistant message that no logged response produced
     assert "messages[3]: added, in assistant message: absent -> object of 2 " in out
     assert "no logged response produced it [no rule]" in out
@@ -254,18 +248,3 @@ def test_diff_json_describes_structure_only():
     assert "secret" not in json.dumps(list(found.values()))
     assert rundata.diff_json({"x": 1}, {"x": 1}, "root") == []
     assert rundata.diff_json(1, True, "root")[0]["kind"] == "changed"  # 1 == True in Python, not in JSON
-
-
-@pytest.mark.parametrize("path, covered", [
-    ("messages[3].content[0].cache_control", True),
-    ("messages[3].content[0].cache_control.ttl", True),
-    ("system[2].cache_control", True),
-    ("tools[11].cache_control.scope", True),
-    ("cache_control", False),
-    ("messages[3].cache_control", False),
-    ("messages[3].content[0].cache_controls", False),
-    ("messages[3].content[0].text", False),
-    ("metadata.cache_control", False),
-])
-def test_rule_r1_paths(path, covered):
-    assert bool(rundata.R1_PATH.fullmatch(path)) is covered
