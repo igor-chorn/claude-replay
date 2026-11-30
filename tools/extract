@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Derived, readable records of every inference call of one run.
+
+    uv run tools/extract logs/<run-id>
+
+Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
+    index.json                   one entry per /v1/messages flow: chain key, hashes, files
+    NNN.request.json             request body, byte-for-byte as in the dump
+    NNN.request.meta.json        method, path, header names, safe header values
+    NNN.response.sse             response stream, decompressed
+    NNN.response.events.jsonl    the events of the stream, one per line
+    NNN.message.json             assistant message assembled from the events
+
+NNN is the number of the flow in the dump, the same as in tools/inventory.
+Everything here is derived from flows.mitm and carries the sha256 of the raw
+bytes it came from. Exit code 1 if any flow could not be processed in full.
+"""
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rundata import (  # noqa: E402
+    CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_inference, flow_class, load_flows, sha256,
+)
+
+
+def dump_json(path: Path, obj) -> None:
+    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+
+def request_meta(index: int, flow) -> dict:
+    req = flow.request
+    headers = {}
+    for name, value in req.headers.items(multi=True):
+        name = name.lower()
+        if name in CREDENTIAL_HEADERS:
+            headers[name] = "<redacted>"
+        elif name in SAFE_HEADER_VALUES or name.startswith("x-claude-code-"):
+            headers[name] = value
+    return {
+        "flow": index,
+        "flow_id": flow.id,
+        "method": req.method,
+        "host": req.pretty_host,
+        "path": req.path,
+        "header_names": sorted({name.lower() for name in req.headers.keys()}),
+        "headers": headers,
+    }
+
+
+def extract_flow(index: int, flow, out: Path) -> dict:
+    """Write the files of one inference flow; return its index entry (with 'errors')."""
+    stem = f"{index:03d}"
+    a = analyse_inference(flow)
+    req = flow.request
+    files = {"request": f"{stem}.request.json", "request_meta": f"{stem}.request.meta.json"}
+    (out / files["request"]).write_bytes(a["request_raw"])
+    dump_json(out / files["request_meta"], request_meta(index, flow) | {"request_sha256": sha256(a["request_raw"])})
+
+    entry = {
+        "flow": index,
+        "flow_id": flow.id,
+        "chain": {
+            "session_id": req.headers.get("x-claude-code-session-id"),
+            "agent_id": req.headers.get("x-claude-code-agent-id"),
+            "request_class": a["request_class"],
+        },
+        "request_bytes": len(a["request_raw"]),
+        "request_sha256": sha256(a["request_raw"]),
+        "status": a["status"],
+        "response_encoding": a["encoding"] or None,
+        "response_raw_bytes": len(a["raw"]) if a["raw"] is not None else None,
+        "response_raw_sha256": sha256(a["raw"]) if a["raw"] is not None else None,
+        "response_sse_sha256": None,
+        "message_id": None,
+        "model": None,
+        "stop_reason": None,
+        "complete": False,
+        "files": files,
+        "errors": a["errors"],
+    }
+    if a["decoded"] is not None and not a["is_stream"]:
+        files["response_body"] = f"{stem}.response.body"
+        (out / files["response_body"]).write_bytes(a["decoded"])
+    if a["is_stream"]:
+        files["response_sse"] = f"{stem}.response.sse"
+        (out / files["response_sse"]).write_bytes(a["decoded"])
+        entry["response_sse_sha256"] = sha256(a["decoded"])
+    if a["events"] is not None:
+        files["response_events"] = f"{stem}.response.events.jsonl"
+        with open(out / files["response_events"], "w") as f:
+            for name, payload in a["events"]:
+                try:
+                    data = json.loads(payload)
+                except ValueError:
+                    data = {"_unparsed": payload}
+                f.write(json.dumps({"event": name, "data": data}, ensure_ascii=False) + "\n")
+    message = a["message"]
+    if message is not None:
+        files["message"] = f"{stem}.message.json"
+        dump_json(out / files["message"], message | {
+            "flow": index,
+            "derived_from": {"response_raw_sha256": entry["response_raw_sha256"],
+                             "response_sse_sha256": entry["response_sse_sha256"]},
+        })
+        entry |= {"message_id": message["id"], "model": message["model"], "stop_reason": message["stop_reason"],
+                  "complete": message["complete"]}
+    return entry
+
+
+def extract(run_dir: Path) -> tuple[list[dict], Path]:
+    out = run_dir / "extract"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir()
+    entries = [extract_flow(index, flow, out)
+               for index, flow in enumerate(load_flows(run_dir), start=1) if flow_class(flow) == "inference"]
+    dump_json(out / "index.json", {"dump_sha256": sha256((run_dir / "flows.mitm").read_bytes()), "inference": entries})
+    return entries, out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("run_dir", type=Path)
+    args = ap.parse_args(argv)
+    if not (args.run_dir / "flows.mitm").is_file():
+        print(f"extract: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
+        return 2
+    entries, out = extract(args.run_dir)
+    print(f"{len(entries)} inference flow(s) -> {out}")
+    failed = False
+    for e in entries:
+        chain = e["chain"]
+        print(f"flow {e['flow']}: class={chain['request_class']} status={e['status']} "
+              f"request={e['request_bytes']}b response={e['response_raw_bytes']}b "
+              f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
+        for error in e["errors"]:
+            failed = True
+            print(f"! flow {e['flow']}: {error}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

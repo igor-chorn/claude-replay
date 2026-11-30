@@ -5,6 +5,7 @@
     uv run tools/run_case A1-A5               a scenario: several cases in one session
     uv run tools/run_case --list              what is defined in cases/*.toml
     uv run tools/run_case --prompt "..."      ad-hoc run, not evidence; repeat for one session
+    uv run tools/run_case --profile as-is A1  with the machine's own configuration (see PROFILES)
 
 Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
 invocation (a step): the first starts a fresh session, the following ones
@@ -44,6 +45,14 @@ SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Pass every body through as it arrives instead of buffering it (Claude Code
 # aborts a silent stream), and still keep the streamed bodies in the dump.
 CAPTURE_OPTIONS = ["--set", "stream_large_bodies=1", "--set", "store_streamed_bodies=true"]
+# Recording profiles: extra claude flags and environment variables.
+# clean  — nothing from the user-level configuration reaches the session; the
+#          default system prompt, built-in tools and the login stay as they are.
+# as-is  — the machine's configuration untouched; for comparison only.
+PROFILES = {
+    "clean": {"flags": ["--safe-mode"], "env": {}},
+    "as-is": {"flags": [], "env": {}},
+}
 
 
 def utc_now() -> str:
@@ -125,6 +134,8 @@ def main() -> int:
                     help="ad-hoc prompt instead of a name; repeat for several prompts in one session")
     ap.add_argument("--list", action="store_true", help="print categories, cases and scenarios, start nothing")
     ap.add_argument("--cases-dir", type=Path, default=REPO / "cases")
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="clean",
+                    help="clean: no user-level configuration in the session (default); as-is: machine as it is")
     ap.add_argument("--model", help="passed to claude as --model")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs-dir", type=Path, default=REPO / "logs")
@@ -193,6 +204,8 @@ def main() -> int:
             print(f"run_case: --pass-env {name}: not set", file=sys.stderr)
             return 2
         child_env[name] = os.environ[name]
+    profile = PROFILES[args.profile]
+    child_env.update(profile["env"])
 
     mitmdump_argv = [
         args.mitmdump_bin,
@@ -207,6 +220,9 @@ def main() -> int:
         **what,
         "claude_code_version": first_line([claude, "--version"], child_env),
         "mitmproxy_version": first_line([args.mitmdump_bin, "--version"], dict(os.environ)),
+        "profile": args.profile,
+        "profile_flags": profile["flags"],
+        "profile_env": profile["env"],
         "model": args.model,
         "proxy_port": args.port,
         "scratch_dir": str(scratch),
@@ -231,7 +247,7 @@ def main() -> int:
 
         session_id = None
         for n, (case_id, prompt) in enumerate(zip(case_ids, prompts), start=1):
-            flags = ["--output-format", "stream-json", "--verbose"]
+            flags = ["--output-format", "stream-json", "--verbose", *profile["flags"]]
             if args.model:
                 flags += ["--model", args.model]
             if n > 1:

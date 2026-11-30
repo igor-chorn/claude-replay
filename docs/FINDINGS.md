@@ -39,7 +39,10 @@ refers to it (for example "confirms E-3").
 ## Observed
 
 All entries below come from case A1 (`claude -p "Say hello."`, one step).
-Class names in backticks are the labels used by `tools/inventory`.
+Class names in backticks are the labels used by `tools/inventory`. Since task 003
+`GET /api/directory/server-urls` has its own class `mcp_directory`; entries written
+before that count it under `mcp_registry`. The two 2026-11-27 recordings cited as
+evidence are no longer on disk.
 
 ## F-001 — One A1 run produces 16 HTTP requests to 4 hosts; exactly one is inference
 - Observed: 2026-11-27, Claude Code 2.1.332, auth kind oauth
@@ -228,7 +231,8 @@ Entries from here on: capture without an addon (task 002), mitmproxy 12.3.1 with
   `/api/claude_code_grove`, `/api/organizations/<uuid>/model_selector/cc`
   (`client_config`); `/api/oauth/organizations/<uuid>/skills/list-skills`
   (`skill_registry`). The run four minutes later made none of them. The inference
-  request is the same size in all three runs.
+  request differs between these runs only by the length of the working directory
+  name it contains (70,444 and 70,418 bytes).
 - Affects: P1 (the class table has to cover requests that appear only in some runs)
 
 ## F-020 — Apart from F-019, the addon-free recording does not differ from the task 001 recording
@@ -240,3 +244,59 @@ Entries from here on: capture without an addon (task 002), mitmproxy 12.3.1 with
   setting `HTTP_PROXY` caught nothing new. The proxy log now has a "Streaming ..."
   line for almost every body, not only for SSE responses.
 - Affects: P1, T1
+
+Entries from here on: recording profiles (task 003). `clean` is logs/20261130T112004Z-A1,
+`as-is` is logs/20261130T112805Z-A1, recorded eight minutes apart.
+
+## F-021 — The `clean` profile is the single flag `--safe-mode`; no environment variable is needed
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T112004Z-A1 vs logs/20261130T112805Z-A1: manifest.json, steps/01/stdout.jsonl, flows.mitm
+- Detail: with `--safe-mode` the `system/init` event lists 0 MCP servers (3 without),
+  4 plugins, all with source `@builtin` (5 without: the same 4 plus one user plugin),
+  18 skills (31 without: the 13 skills of the account are gone), 24 tools (32 without:
+  the 8 MCP tools are gone), no memory path, 5 agents (6 without). The user-level
+  `CLAUDE.md` text and the auto-memory text are absent from the inference request.
+  No `mcp`, `mcp_registry`, `plugin_registry` or `skill_registry` request is made. The
+  subscription login keeps working; no file under the user's configuration was
+  touched. Nothing in the request mentions safe mode.
+- Affects: recording rules in PLAN, P1
+
+## F-022 — `clean` vs `as-is` for A1: 11 vs 16 requests, 50 kB vs 70 kB request body, about half the cache-creation tokens
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T112004Z-A1 vs logs/20261130T112805Z-A1
+- Detail: requests per class, clean / as-is: `inference` 1/1, `telemetry` 3/3,
+  `feature_flags` 1/1, `mcp_directory` 1/1, `client_config` 4/2, `account` 1/0, `mcp` 0/5,
+  `mcp_registry` 0/1, `plugin_registry` 0/2 (the extra `client_config` and `account`
+  requests are of the kind that varies between runs, F-019). Inference request body
+  50,185 / 70,444 bytes. `system`: 4 blocks in both, the first three identical in size,
+  the fourth 8,368 / 10,470 characters. `messages`: 2 entries in both; the `user`
+  message has 3 / 4 text blocks; the `system`-role message is one text block of 12,322
+  characters / one of 26,431 plus 3 `tool_addition` blocks. `tools`: 12 entries with
+  the same names in both. Input-side usage: `input_tokens` 2 / 2,
+  `cache_creation_input_tokens` 7,365 / 14,243, `cache_read_input_tokens` 9,444 / 9,444.
+- Affects: D2, T2
+
+## F-023 — Non-inference classes that remain under `clean`
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T112004Z-A1/flows.mitm
+- Detail: `client_config`, `feature_flags`, `telemetry` (including the Datadog request
+  cut off at exit), `account` (`/api/oauth/account/settings`) and `mcp_directory`:
+  `GET /api/directory/server-urls` is still requested although no MCP server is
+  configured; it carries no auth header. All of them go to `api.anthropic.com` except
+  the Datadog intake.
+- Affects: P1
+
+## F-024 — What the assembler and verify had to allow for in the stream and the CLI output
+- Observed: 2026-11-30, Claude Code 2.1.332, auth kind oauth
+- Evidence: logs/20261130T112004Z-A1/flows.mitm, steps/01/stdout.jsonl
+- Detail: (1) `data:` JSON is padded with spaces before its closing brace in 7 of 8
+  events, so events must be parsed, not compared as text. (2) `message_start.message`
+  has more keys than id/model/role/content/usage (`container`, `context_management`,
+  `diagnostics`, `input_transformations`, `stop_details`). (3) `message_delta.delta`
+  carries `stop_reason`, `stop_sequence`, `stop_details`, `container`; its `usage`
+  repeats all four token counts and adds `iterations` and `output_tokens_details`.
+  (4) `usage` in `message_start` holds a nested object and strings (`cache_creation`,
+  `service_tier`, `inference_geo`, `speed`), so P2 compares the four integer token
+  fields only. (5) The CLI `result` string equals the concatenated `text_delta`s
+  exactly; T3 needed no normalization.
+- Affects: P2, T1, T3

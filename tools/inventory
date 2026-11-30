@@ -12,135 +12,16 @@ inconsistent (see "Problems" at the end).
 import argparse
 import collections
 import json
-import re
 import sys
-import zlib
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
 
 from mitmproxy import http
-from mitmproxy import io as mitm_io
-from mitmproxy.net import encoding
 
-SAFE_HEADER_VALUES = ("anthropic-version", "anthropic-beta", "content-type", "x-claude-code-request-class")
-
-# (class, host regex, method regex, path regex) — full match, path without query.
-# Only endpoints that were observed and recorded in docs/FINDINGS.md, or that
-# are documented (E-1), belong here. Everything else is UNKNOWN.
-API = r"api\.anthropic\.com"
-RULES = [
-    ("inference", API, "POST", r"/v1/messages"),
-    ("count_tokens", API, "POST", r"/v1/messages/count_tokens"),
-    ("telemetry", API, "POST", r"/api/event_logging/v2/batch"),
-    ("telemetry", r"http-intake\.logs\.us5\.datadoghq\.com", "POST", r"/api/v2/logs"),
-    ("feature_flags", API, "POST", r"/api/eval/sdk-[A-Za-z0-9]+"),
-    ("client_config", API, "GET", r"/api/claude_cli/bootstrap"),
-    ("client_config", API, "GET", r"/api/claude_code_penguin_mode"),
-    ("client_config", API, "GET", r"/api/claude_code_grove"),
-    ("client_config", API, "GET", r"/api/organizations/[^/]+/model_selector/cc"),
-    ("account", API, "GET", r"/api/oauth/profile"),
-    ("account", API, "GET", r"/api/oauth/account/settings"),
-    ("account", API, "GET", r"/api/oauth/organizations/[^/]+/referral/eligibility"),
-    ("skill_registry", API, "GET", r"/api/oauth/organizations/[^/]+/skills/list-skills"),
-    ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/plugins/list-plugins"),
-    ("plugin_registry", API, "GET", r"/api/oauth/organizations/[^/]+/marketplaces"),
-    ("mcp_registry", API, "GET", r"/v1/mcp_servers"),
-    ("mcp_registry", API, "GET", r"/api/directory/server-urls"),
-    ("mcp", r"mcp-proxy\.anthropic\.com", "POST", r"/v1/mcp/[^/]+"),
-    ("mcp", r"api\.githubcopilot\.com", "GET|POST", r"/mcp/"),
-]
-# A flow of these classes without a complete response is a problem; for the
-# rest (e.g. telemetry cut off when the CLI exits) it is only a note.
-MUST_COMPLETE = {"inference", "count_tokens", "UNKNOWN"}
-
-KNOWN_SSE_EVENTS = {
-    "message_start", "content_block_start", "content_block_delta", "content_block_stop",
-    "message_delta", "message_stop", "ping", "error",
-}
-KNOWN_BLOCK_TYPES = {"text", "thinking", "redacted_thinking", "tool_use"}
-KNOWN_DELTA_TYPES = {"text_delta", "thinking_delta", "signature_delta", "input_json_delta"}
-USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
-
-# mitmdump.log: lines that are expected in every run. A log record starts with
-# "[time]", optionally followed by "[client address]"; the other lines are the
-# flow summaries printed by mitmdump itself.
-LOG_RECORD = re.compile(r"\[\d\d:\d\d:\d\d\.\d+\](\[[^\]]*\])? (.*)")
-LOG_ROUTINE = re.compile(
-    r"client (dis)?connect|server (dis)?connect .*|Streaming (response from|request to) \S+|"
-    r"HTTP\(S\) proxy listening at \S+"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rundata import (  # noqa: E402
+    KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, MUST_COMPLETE, SAFE_HEADER_VALUES, USAGE_FIELDS, UUID_RE,
+    classify, decompress, load_flows, parse_sse, read_cli, read_proxy_log, sanitize_path, usage_numbers,
 )
-LOG_FLOW_SUMMARY = re.compile(r"\S+:\d+: [A-Z]+ \S+( HTTP/\S+)?|\s+<< .*")
-TLS_FAILURE = re.compile(r"Client TLS handshake failed\.(?:.*? for ([^\s,]+))?")
-
-UUID_RE = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def classify(method: str, host: str, path: str) -> str:
-    path = path.split("?", 1)[0]
-    for cls, host_re, rule_method, path_re in RULES:
-        if re.fullmatch(rule_method, method) and re.fullmatch(host_re, host) and re.fullmatch(path_re, path):
-            return cls
-    return "UNKNOWN"
-
-
-def sanitize_path(path: str) -> str:
-    """Mask path segments and query values that could be identifiers."""
-    parts = urlsplit(path)
-    segs = []
-    for seg in parts.path.split("/"):
-        if UUID_RE.fullmatch(seg):
-            seg = "<uuid>"
-        elif "@" in seg or (len(seg) >= 16 and re.search(r"[0-9A-Z]", seg)):
-            seg = "<id>"
-        segs.append(seg)
-    out = "/".join(segs)
-    if parts.query:
-        pairs = parse_qsl(parts.query, keep_blank_values=True)
-        out += "?" + "&".join(
-            f"{k}={v}" if re.fullmatch(r"true|false|\d{1,6}", v) else f"{k}=<v>" for k, v in pairs
-        )
-    return out
-
-
-def parse_sse(data: bytes) -> list[tuple[str, str]]:
-    """Return (event, data) pairs; raises ValueError on non-UTF-8 input."""
-    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    events = []
-    for block in text.split("\n\n"):
-        name, payload, seen = "message", [], False
-        for line in block.split("\n"):
-            if not line or line.startswith(":"):
-                continue
-            field, _, value = line.partition(":")
-            value = value.removeprefix(" ")
-            if field == "event":
-                name, seen = value, True
-            elif field == "data":
-                payload.append(value)
-                seen = True
-        if seen:
-            events.append((name, "\n".join(payload)))
-    return events
-
-
-def decompress(body: bytes, content_encoding: str) -> bytes:
-    """Strict decoding: mitmproxy's own gzip decoder returns partial data for a truncated stream."""
-    if content_encoding != "gzip":
-        return encoding.decode(body, content_encoding)
-    try:
-        unpacker = zlib.decompressobj(wbits=31)
-        out = unpacker.decompress(body)
-    except zlib.error as e:
-        raise ValueError(str(e)) from None
-    if not unpacker.eof or unpacker.unused_data:
-        raise ValueError("gzip stream is truncated or has trailing data")
-    return out
-
-
-def usage_numbers(usage) -> dict:
-    if not isinstance(usage, dict):
-        return {}
-    return {k: usage[k] for k in USAGE_FIELDS if isinstance(usage.get(k), int)}
 
 
 def summarize_sse(data: bytes, problems: list[str], label: str) -> dict:
@@ -225,54 +106,6 @@ def summarize_request(body: bytes, problems: list[str], label: str) -> dict | No
     }
 
 
-def read_proxy_log(path: Path) -> tuple[collections.Counter, collections.Counter]:
-    """TLS handshake failures per host, and every other line that is not routine."""
-    tls, other = collections.Counter(), collections.Counter()
-    for line in path.read_text(errors="replace").splitlines():
-        record = LOG_RECORD.fullmatch(line)
-        if record is None:
-            if line.strip() and not LOG_FLOW_SUMMARY.fullmatch(line):
-                other[line.strip()] += 1
-            continue
-        message = record[2]
-        failure = TLS_FAILURE.match(message)
-        if failure:
-            tls[re.sub(r":\d+$", "", failure[1] or "?")] += 1
-        elif not LOG_ROUTINE.fullmatch(message):
-            other[message] += 1
-    return tls, other
-
-
-def read_cli(run_dir: Path, problems: list[str]) -> dict:
-    """Assistant message ids/usage and result events from the saved stream-json output."""
-    cli = {"types": collections.Counter(), "messages": {}, "results": []}
-    for path in sorted(run_dir.glob("steps/*/stdout.jsonl")):
-        step = path.parent.name
-        for n, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
-            if not line.strip():
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                problems.append(f"step {step}: stdout line {n} is not JSON")
-                continue
-            kind = ev.get("type")
-            cli["types"][f"{kind}/{ev['subtype']}" if ev.get("subtype") else str(kind)] += 1
-            if kind == "assistant":
-                msg = ev.get("message", {})
-                cli["messages"].setdefault(msg.get("id"), []).append(usage_numbers(msg.get("usage")))
-            elif kind == "result":
-                cli["results"].append({
-                    "step": step,
-                    "subtype": ev.get("subtype"),
-                    "is_error": ev.get("is_error"),
-                    "num_turns": ev.get("num_turns"),
-                    "result_chars": len(ev["result"]) if isinstance(ev.get("result"), str) else None,
-                    "usage": usage_numbers(ev.get("usage")),
-                })
-    return cli
-
-
 def fmt_usage(usage: dict) -> str:
     return " ".join(f"{k}={usage.get(k, '-')}" for k in USAGE_FIELDS)
 
@@ -301,7 +134,8 @@ def main(argv=None) -> int:
     if manifest_path.is_file():
         m = json.loads(manifest_path.read_text())
         print("== Run ==")
-        print(f"run id: {m.get('run_id')}   model flag: {m.get('model')}")
+        print(f"run id: {m.get('run_id')}   model flag: {m.get('model')}   "
+              f"profile: {m.get('profile', 'as-is (manifest without profile)')}")
         if "adhoc" in m:
             print(f"category: {m['category']}   scenario: {m['scenario']}   "
                   f"cases: {' '.join(m['cases']) if m['cases'] else None}   adhoc: {m['adhoc']}   "
@@ -323,8 +157,7 @@ def main(argv=None) -> int:
     totals = collections.defaultdict(lambda: {"n": 0, "req": 0, "resp": 0, "headers": set(),
                                              "safe": collections.defaultdict(set)})
     inference = []
-    with open(flows_path, "rb") as f:
-        flows = list(mitm_io.FlowReader(f).stream())
+    flows = load_flows(run_dir)
 
     for idx, flow in enumerate(flows, start=1):
         label = f"flow {idx}"

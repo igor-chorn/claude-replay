@@ -6,7 +6,7 @@ import sys
 
 from mitmproxy import io as mitm_io
 
-from conftest import CAPTURE_OPTIONS, MITMDUMP, SSE_EVENTS, TOOLS, free_port
+from conftest import CAPTURE_OPTIONS, MITMDUMP, SSE_EVENTS, TOOLS, free_port, load_tool
 
 ENV_NAMES = ["HOME", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "PWD", "SHLVL"]
 
@@ -79,7 +79,7 @@ class Setup:
 def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
     urls = [f"{setup.base}/v1/messages?case={n}" for n in (1, 2)]
-    done = setup.run_case("T1-T2", "--model", "test-model")
+    done = setup.run_case("T1-T2", "--model", "test-model", "--profile", "as-is")
     assert done.returncode == 0, done.stdout + done.stderr
 
     run, manifest = setup.only_run()
@@ -97,6 +97,7 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     assert manifest["mitmdump_exit_code"] == 0 and manifest["error"] is None
     assert manifest["claude_env_names"] == ENV_NAMES
     assert manifest["mitmdump_argv"][-4:] == CAPTURE_OPTIONS and "-s" not in manifest["mitmdump_argv"]
+    assert (manifest["profile"], manifest["profile_flags"], manifest["profile_env"]) == ("as-is", [], {})
 
     first, second = setup.seen_by_claude(run)
     for step, url in ((first, urls[0]), (second, urls[1])):
@@ -127,6 +128,12 @@ def test_case_name_gives_one_invocation(tmp_path, confdir, sse_server):
     assert manifest["prompts"] == [f"{setup.base}/v1/messages?case=2"] and manifest["adhoc"] is False
     (seen,) = setup.seen_by_claude(run)
     assert seen["argv"][:2] == ["-p", f"{setup.base}/v1/messages?case=2"] and "--resume" not in seen["argv"]
+    # the default profile is clean
+    profiles = load_tool("run_case").PROFILES
+    assert manifest["profile"] == "clean" and manifest["profile_flags"] == profiles["clean"]["flags"]
+    assert manifest["profile_env"] == profiles["clean"]["env"]
+    assert seen["argv"][5:] == profiles["clean"]["flags"]
+    assert set(profiles["clean"]["env"]) <= set(seen["env"])
 
 
 def test_adhoc_prompts_make_one_session(tmp_path, confdir, sse_server):

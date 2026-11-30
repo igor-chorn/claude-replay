@@ -58,7 +58,7 @@ uv run mitmdump -nr logs/<run-id>/flows.mitm --flow-detail 4 "~u /v1/messages" |
 
 Тела на уровнях 3 и 4 показаны в читаемом виде: сжатие снято, JSON
 отформатирован. Это не те байты, что лежат в дампе. Точные байты — в разделе
-«Как сохранить тела в файлы».
+«Как разложить запись по файлам».
 
 То же в браузере, с поиском и переключением вида тела:
 
@@ -77,32 +77,8 @@ uv run mitmweb -n -r logs/<run-id>/flows.mitm
 uv run mitmdump -nr logs/<run-id>/flows.mitm --flow-detail 4 "~u /v1/messages" | tail -n 40
 ```
 
-Только поток событий ответа, без запроса и заголовков:
-
-```bash
-uv run python -c '
-import sys
-from mitmproxy import io
-for f in io.FlowReader(open(sys.argv[1], "rb")).stream():
-    if f.request.path.startswith("/v1/messages"):
-        print(f.response.text)
-' logs/<run-id>/flows.mitm
-```
-
-Только текст, который написала модель (та же команда, плюс сборка текста из
-событий):
-
-```bash
-uv run python -c '
-import sys
-from mitmproxy import io
-for f in io.FlowReader(open(sys.argv[1], "rb")).stream():
-    if f.request.path.startswith("/v1/messages"):
-        print(f.response.text)
-' logs/<run-id>/flows.mitm \
-  | grep "^data: " | cut -c7- \
-  | jq -rj 'select(.type == "content_block_delta") | .delta.text // empty'; echo
-```
+Удобнее — через `extract` (см. следующий раздел): он кладёт распакованный
+поток и собранное из него сообщение в отдельные файлы.
 
 Для сверки — тот же текст глазами самого CLI:
 
@@ -110,28 +86,44 @@ for f in io.FlowReader(open(sys.argv[1], "rb")).stream():
 jq -r 'select(.type == "result").result' logs/<run-id>/steps/01/stdout.jsonl
 ```
 
-## Как сохранить тела в файлы
-
-Команда кладёт рядом с дампом тело запроса и тело ответа каждого обращения к
-`/v1/messages`, байт в байт как в дампе:
+## Как разложить запись по файлам
 
 ```bash
-uv run python -c '
-import pathlib, sys
-from mitmproxy import io
-out = pathlib.Path(sys.argv[1]).parent
-for n, f in enumerate(io.FlowReader(open(sys.argv[1], "rb")).stream(), 1):
-    if f.request.path.startswith("/v1/messages"):
-        (out / f"flow{n}.request.json").write_bytes(f.request.raw_content)
-        (out / f"flow{n}.response.sse.gz").write_bytes(f.response.raw_content)
-' logs/<run-id>/flows.mitm
+uv run tools/extract logs/<run-id>
 ```
 
-`n` — номер потока, тот же, что в первой колонке `inventory`. Посмотреть:
+Для каждого обращения к `/v1/messages` создаёт в `logs/<run-id>/extract/`:
+
+| Файл | Содержимое |
+|---|---|
+| `index.json` | список обращений: номер потока, сеанс, класс запроса, sha256, имена файлов |
+| `NNN.request.json` | тело запроса, байт в байт как в дампе |
+| `NNN.request.meta.json` | метод, путь, имена заголовков, значения безопасных заголовков; токен заменён на `<redacted>` |
+| `NNN.response.sse` | поток событий ответа, распакованный |
+| `NNN.response.events.jsonl` | те же события по одному в строке |
+| `NNN.message.json` | сообщение модели, собранное из событий: блоки, `stop_reason`, usage |
+
+`NNN` — номер потока в дампе, тот же, что в первой колонке `inventory`.
+Каталог `extract/` — производный: его можно удалить и построить заново, при
+каждом вызове он пересоздаётся. Источник истины — только `flows.mitm`.
+
+Что есть в записи и где лежит:
 
 ```bash
-jq . logs/<run-id>/flow<n>.request.json | less
-gunzip -c logs/<run-id>/flow<n>.response.sse.gz
+jq -r '.inference[] | "\(.flow) \(.chain.request_class) \(.files.message)"' logs/<run-id>/extract/index.json
+```
+
+Текст, который написала модель:
+
+```bash
+jq -r '.content[] | select(.type == "text") | .text' logs/<run-id>/extract/<NNN>.message.json
+```
+
+Поток событий и тело запроса:
+
+```bash
+cat logs/<run-id>/extract/<NNN>.response.sse
+jq . logs/<run-id>/extract/<NNN>.request.json | less
 ```
 
 Отдельный маленький дамп только с обращениями к модели (его так же читают
@@ -141,8 +133,28 @@ gunzip -c logs/<run-id>/flow<n>.response.sse.gz
 uv run mitmdump -nr logs/<run-id>/flows.mitm -w logs/<run-id>/inference.mitm "~u /v1/messages"
 ```
 
-Все эти файлы содержат токен или полный текст запроса. Держите их внутри
+Файлы в `extract/` содержат полный текст запроса и ответа. Держите их внутри
 `logs/`.
+
+## Как проверить запись
+
+```bash
+uv run tools/extract logs/<run-id>
+uv run tools/verify logs/<run-id>
+```
+
+`verify` печатает по строке на проверку — `PASS` или `FAIL` и причину — и
+пишет то же в `logs/<run-id>/verify.json`. Код выхода 1, если есть хоть один
+`FAIL`.
+
+| Проверка | Что утверждает |
+|---|---|
+| P1 | запись полна: все потоки отнесены к известным классам, сбоев TLS-рукопожатия нет, без ответа остались только потоки телеметрии; для профиля `clean` нет трафика плагинов и MCP |
+| P2 | CLI и запись называют одни и те же сообщения модели, и суммарный usage у них совпадает |
+| T1 | тела запроса и ответа есть в дампе, ответ распаковывается и разбирается до `message_stop`, неизвестных типов нет, файлы `extract/` соответствуют дампу |
+| T3 | текст, собранный из последнего ответа модели, в точности равен тексту `result` из вывода CLI |
+
+В причинах только числа, имена и номера потоков, текста из записи там нет.
 
 ## Обзор запуска без секретов
 
@@ -194,6 +206,13 @@ uv run tools/inventory logs/<run-id>
 запуска он печатает в конце: время и имя кейса или сценария.
 
 - Сценарий записывается так же, по имени: `uv run tools/run_case A1-A2`.
+- Профиль записи — `--profile clean` (по умолчанию) или `--profile as-is`.
+  `clean`: в сеанс не попадает ничего из личной конфигурации — ни
+  `~/.claude/CLAUDE.md`, ни плагины, ни MCP-серверы, ни хуки, ни скиллы
+  аккаунта, ни авто-память; делается это флагом `claude --safe-mode`.
+  Системный промпт, встроенные инструменты и вход в аккаунт остаются как есть.
+  `as-is`: машина как она есть, только для сравнения:
+  `uv run tools/run_case --profile as-is A1`.
 - Пробный запуск со своим текстом: `uv run tools/run_case --prompt "..."`.
   Несколько `--prompt` — один сеанс. Имя каталога кончается на `adhoc`; такая
   запись доказательством не считается. Совмещать `--prompt` с именем нельзя.
@@ -205,10 +224,12 @@ uv run tools/inventory logs/<run-id>
 | Файл | Содержимое |
 |---|---|
 | `flows.mitm` | дамп mitmproxy: все запросы и ответы целиком |
-| `manifest.json` | категория, сценарий, кейсы и их промпты, файл кейсов с sha256, версии, флаги, время, коды выхода, вид авторизации |
+| `manifest.json` | категория, сценарий, кейсы и их промпты, файл кейсов с sha256, профиль и его флаги, версии, время, коды выхода, вид авторизации |
 | `steps/NN/stdout.jsonl` | вывод CLI для кейса номер NN по порядку, формат stream-json; ответ модели — в событии `result` |
 | `steps/NN/stderr.txt` | stderr CLI для того же кейса |
 | `mitmdump.log` | журнал прокси |
+| `extract/` | появляется после `tools/extract`: производные файлы по каждому обращению к модели |
+| `verify.json` | появляется после `tools/verify`: результаты проверок |
 
 ### По шагам, в двух терминалах
 
@@ -252,8 +273,11 @@ uv run tools/inventory logs/manual
 - `env -i` не даёт окружению терминала протечь в записываемый сеанс.
 - `viamitm` задаёт `HTTPS_PROXY`, `HTTP_PROXY` и `NODE_EXTRA_CA_CERTS` только
   для запускаемой команды.
+- Команда выше соответствует профилю `as-is`. Для `clean` добавьте к `claude`
+  флаг `--safe-mode`.
 - `inventory` для ручной записи вернёт код 1 с единственной проблемой
-  `manifest.json is missing`: манифест пишет только `run_case`.
+  `manifest.json is missing`: манифест пишет только `run_case`. `extract` и
+  `verify` на ручной записи работают.
 
 ## Тесты
 
