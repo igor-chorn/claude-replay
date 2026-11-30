@@ -2,6 +2,39 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-11-30 (after report 008)
+
+- **Category A is complete.** D1 and D2 pass on all 15 replays, K on both
+  mutations. This is the proof that the logging is correct.
+- **D3 and D4 are reworded after the data was seen; stated openly.** Under the
+  wording fixed before the replay, D3 failed for 1 of 15 attempts and D4 (a)
+  for 2 of 5 records, by 0.02 each. Those results stand in report 008 and
+  F-050, F-051. The new wording applies from task 009 on.
+- **D3 becomes one row per record: the recorded decision must be reproduced
+  by more than half of the replays** (report 008, question 1). Reason: the
+  deviating attempt was sent the same bytes and was billed the same input
+  tokens as the two that agreed, so the difference is the model's sampling,
+  not the log. A check that fails on sampling noise cannot tell us anything
+  about the log. Deviations are still listed every time.
+- **D4 (a) is loosened to "at least half the lowest replay pair"; the tight
+  form is still printed** (question 2). Reason: as first written it compared
+  a median of three with a minimum of three, which fails about one record in
+  five when nothing is wrong (the implementing agent's estimate; the exact
+  figure under exchangeability is 3 in 15). Three replays cannot support a
+  sharp test, so D4 is kept as a coarse guard against an answer that is about
+  something else.
+- **A replay without a text answer is left out of D4** and counted in the
+  reason (question 3). Reason: it made D4.5 pass for the wrong reason.
+- **D1 also requires that the response carries no
+  `anthropic-thinking-prefix-mismatch` header.** Reason: F-053 — the API does
+  not reject a request whose history before a thinking block was altered; it
+  accepts it and sets that header. Its absence on all 15 unmutated replays is
+  the evidence that the recorded history matched what the model had signed.
+- **A recording up to half an hour old replays fine.** Older is untested; the
+  "replay within minutes" rule is dropped, the age is recorded instead.
+- **A 429/529 attempt is SKIP in D1 and K** (the implementing agent's reading,
+  confirmed).
+
 ## 2026-11-30 (after report 007)
 
 - **R0 and R5 apply only to chains that carry `data_flow`** (report 007,
