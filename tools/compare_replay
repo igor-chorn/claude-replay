@@ -5,7 +5,8 @@
 
 Reads extract/index.json, the assembled original messages under extract/ and
 the attempts that tools/replay stored under replay/. It never opens the dump
-and sends nothing. Prints the rows and writes logs/<run-id>/compare_replay.json.
+and sends nothing. Like tools/replay it refuses an extract that tools/verify
+has not passed: verify.json must have no FAIL and name the index.json present. Prints the rows and writes logs/<run-id>/compare_replay.json.
 
 Rows for strict attempts (a recording made with the API key, sent as recorded):
 D1.<record>.<attempt> and D2.<record>.<attempt> for every unmutated attempt,
@@ -28,7 +29,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from extracted import ExtractError, load_index, load_manifest, read_extract_file  # noqa: E402
+from extracted import ExtractError, load_index, load_manifest, read_extract_file, verify_problem  # noqa: E402
 from streams import SAYS_NOTHING, analyse_response, api_error, message_text, sha256  # noqa: E402
 
 INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -332,6 +333,11 @@ def main(argv=None) -> int:
         index, index_sha256 = load_index(run_dir)
     except ExtractError as e:
         print(f"compare_replay: {e}", file=sys.stderr)
+        return 2
+    # the original side of every comparison comes from this extract: it must be one that verify passed
+    untrusted = verify_problem(run_dir, index_sha256)
+    if untrusted:
+        print(f"compare_replay: refused: {untrusted}", file=sys.stderr)
         return 2
     attempts, problems = load_attempts(run_dir)
     if not attempts and not problems:

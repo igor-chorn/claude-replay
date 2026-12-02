@@ -508,3 +508,46 @@ def test_one_strict_and_one_adapted_attempt_do_not_add_up_to_two(setup):
     assert by_id["D3.3"][1:] == ["SKIP", "1 complete attempt(s), 2 needed"]
     assert by_id["D3a.3"][1:] == ["SKIP", "1 complete attempt(s), 2 needed"]
     assert by_id["D4.3"][1] == by_id["D4a.3"][1] == "SKIP"
+
+
+# ---- only an extract that verify passed ---------------------------------------------------
+
+def not_judged(setup, complaint):
+    done = run_tool(setup)
+    assert done.returncode == 2 and done.stderr.startswith("compare_replay: refused: "), done.stdout + done.stderr
+    assert complaint in done.stderr and done.stdout == ""
+    assert not (setup.run / "compare_replay.json").exists()
+
+
+def test_refuses_without_a_verify_result(setup):
+    setup.store(3)
+    (setup.run / "verify.json").unlink()
+    not_judged(setup, "verify.json not found: run tools/verify first")
+    (setup.run / "verify.json").write_text("{not json")
+    not_judged(setup, "verify.json is not readable: run tools/verify again")
+
+
+def test_refuses_when_verify_has_a_fail(setup):
+    setup.store(3)
+
+    def fail_t3(result):
+        (row,) = [check for check in result["checks"] if check["id"] == "T3.2"]
+        row["status"] = "FAIL"
+
+    setup.edit_json("verify.json", fail_t3)
+    not_judged(setup, "verify did not pass on this recording: FAIL in T3.2")
+
+
+def test_refuses_when_verify_judged_another_index(setup):
+    setup.store(3)
+    path = setup.run / "extract" / "index.json"
+    path.write_text(json.dumps(json.loads(path.read_text())))
+    not_judged(setup, "verify judged another extract/index.json than the one present")
+    # a verify.json written before the index was named in it
+    assert setup.prepare() == 0
+    setup.edit_json("verify.json", lambda result: result.pop("index_sha256"))
+    not_judged(setup, "verify judged another extract/index.json than the one present")
+    # verify again on the extract that is there: the stored attempts are judged
+    assert setup.prepare() == 0
+    done, rows = setup.check()
+    assert done.returncode == 0 and statuses(rows)[0] == ("D1.3.1", "PASS")

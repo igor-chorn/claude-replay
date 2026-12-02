@@ -1,4 +1,7 @@
 import gzip
+import json
+
+import pytest
 
 from mitmproxy import flow as mitm_flow
 
@@ -225,23 +228,65 @@ def test_old_manifests_still_load(tmp_path):
                                      "model asked: no manifest"]
 
 
-def test_asked_and_seen_model_differ(tmp_path):
-    asked = NAMED | {"auth_requested": "subscription", "model": "claude-other-1-0", "model_role": "confirm"}
+ASKED = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
+
+
+def test_main_request_with_another_model_is_a_problem(tmp_path):
+    asked = ASKED | {"model": "claude-other-1-0", "model_role": "confirm"}
     done = inventory(make_run(tmp_path, good_stream(), manifest_extra=asked))
     assert done.returncode == 1
     assert first_lines(done)[1:] == ["model asked: claude-other-1-0 (confirm)",
                                      "model seen: requests claude-test x1; responses claude-test x1"]
-    assert "! model asked claude-other-1-0, seen in the inference traffic: claude-test" in done.stdout
+    assert "! flow 1: main request names model claude-test, asked claude-other-1-0" in done.stdout
+    assert "! flow 1: response to a main request names model claude-test, neither claude-other-1-0 nor that id " \
+           "with a date suffix" in done.stdout
 
 
-def test_model_of_the_response_differs_from_the_one_asked(tmp_path):
+def with_response_model(tmp_path, model):
     events = good_events()
-    events[0][1]["message"]["model"] = "claude-test-20990101"
-    asked = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
-    done = inventory(make_run(tmp_path, sse(*events), manifest_extra=asked))
-    assert done.returncode == 1
+    events[0][1]["message"]["model"] = model
+    return inventory(make_run(tmp_path, sse(*events), manifest_extra=ASKED))
+
+
+def test_response_may_name_the_asked_id_with_a_date_suffix(tmp_path):
+    done = with_response_model(tmp_path, "claude-test-20990101")
+    assert done.returncode == 0, done.stdout
     assert first_lines(done)[2] == "model seen: requests claude-test x1; responses claude-test-20990101 x1"
-    assert "! model asked claude-test, seen in the inference traffic: claude-test-20990101" in done.stdout
+
+
+@pytest.mark.parametrize("model", ["claude-test-2099", "claude-test-20990101-v2", "claude-testy", "claude-other",
+                                   "claude-test-latest"])
+def test_response_with_another_model_is_a_problem(tmp_path, model):
+    done = with_response_model(tmp_path, model)
+    assert done.returncode == 1
+    assert f"! flow 1: response to a main request names model {model}, neither claude-test nor that id with a " \
+           f"date suffix" in done.stdout
+
+
+def test_other_request_classes_are_listed_not_flagged(tmp_path):
+    def aside(cls, model, n):
+        events = good_events()
+        events[0][1]["message"] |= {"id": f"msg_aside{n}", "model": model + "-20990101"}
+        flow = make_flow("api.anthropic.com", "POST", "/v1/messages?beta=true",
+                         json.dumps({"model": model, "messages": []}).encode(), "text/event-stream")
+        if cls is None:
+            del flow.request.headers["x-claude-code-request-class"]
+        else:
+            flow.request.headers["x-claude-code-request-class"] = cls
+        flow.response.raw_content = sse(*events)
+        return flow
+
+    extra = [aside("title", "claude-small-1-0", 1), aside("title", "claude-small-1-0", 2), aside(None, "claude-x-2-0", 3)]
+    done = inventory(make_run(tmp_path, good_stream(), extra_flows=extra, manifest_extra=ASKED))
+    assert done.stdout.splitlines()[:5] == [
+        "auth: subscription (from the traffic: oauth x4); asked: subscription",
+        "model asked: claude-test (dev)",
+        "model seen: requests claude-test x1; responses claude-test x1",
+        "model seen, class - (listed, not checked): requests claude-x-2-0 x1; responses claude-x-2-0-20990101 x1",
+        "model seen, class title (listed, not checked): requests claude-small-1-0 x2; responses "
+        "claude-small-1-0-20990101 x2",
+    ]
+    assert "names model" not in done.stdout
 
 
 def test_asked_and_seen_auth_differ(tmp_path):

@@ -6,7 +6,9 @@
 Reads flows.mitm (requests and responses), mitmdump.log, manifest.json and the
 saved CLI output. The first lines state the auth kind seen in the traffic and
 the model: the one asked for and the ones seen in the inference requests and
-responses. Prints structure only: no header values outside the safelist, no
+responses. A main request with another model, or a response to one that names
+neither the asked id nor that id with a date suffix, is a problem; requests
+of other classes are listed with their models. Prints structure only: no header values outside the safelist, no
 bodies. Exit code 1 if anything is unknown, missing or inconsistent (see
 "Problems" at the end).
 """
@@ -14,6 +16,7 @@ bodies. Exit code 1 if anything is unknown, missing or inconsistent (see
 import argparse
 import collections
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -139,17 +142,30 @@ def auth_and_model(manifest: dict | None, inference: list[dict], problems: list[
         asked_model, role = manifest.get("model") or "not recorded", manifest.get("model_role")
         if asked_auth in AUTH_NAMES.values() and asked_auth != seen_auth:
             problems.append(f"auth asked {asked_auth}, the traffic shows {seen_auth}")
-    in_requests = collections.Counter(e["request"]["model"] for e in inference if e["request"])
-    in_responses = collections.Counter(e["response"]["model"] for e in inference if e["response"])
-    known = manifest is not None and manifest.get("model")
-    other = sorted({str(model) for model in (*in_requests, *in_responses) if model != asked_model})
-    if known and other:
-        problems.append(f"model asked {asked_model}, seen in the inference traffic: {', '.join(other)}")
-    return [
-        f"auth: {seen_auth} (from the traffic: {fmt_counter(kinds)}); asked: {asked_auth}",
-        f"model asked: {asked_model}" + (f" ({role})" if role else ""),
-        f"model seen: requests {fmt_counter(in_requests)}; responses {fmt_counter(in_responses)}",
-    ]
+    lines = [f"auth: {seen_auth} (from the traffic: {fmt_counter(kinds)}); asked: {asked_auth}",
+             f"model asked: {asked_model}" + (f" ({role})" if role else "")]
+
+    def seen(entries) -> str:
+        requests = collections.Counter(e["request"]["model"] for e in entries if e["request"])
+        responses = collections.Counter(e["response"]["model"] for e in entries if e["response"])
+        return f"requests {fmt_counter(requests)}; responses {fmt_counter(responses)}"
+
+    main = [e for e in inference if e["request_class"] == "main"]
+    lines.append(f"model seen: {seen(main)}")
+    # only main requests must use the model asked for; Claude Code may send auxiliary ones elsewhere
+    for cls in sorted({e["request_class"] for e in inference} - {"main"}):
+        lines.append(f"model seen, class {cls} (listed, not checked): "
+                     f"{seen([e for e in inference if e['request_class'] == cls])}")
+    if manifest is not None and manifest.get("model"):
+        dated = re.compile(re.escape(asked_model) + r"(-\d{8})?")
+        for e in main:
+            if e["request"] and e["request"]["model"] != asked_model:
+                problems.append(f"flow {e['idx']}: main request names model {e['request']['model']}, "
+                                f"asked {asked_model}")
+            if e["response"] and not dated.fullmatch(str(e["response"]["model"])):
+                problems.append(f"flow {e['idx']}: response to a main request names model {e['response']['model']}, "
+                                f"neither {asked_model} nor that id with a date suffix")
+    return lines
 
 
 def main(argv=None) -> int:

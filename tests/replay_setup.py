@@ -68,9 +68,9 @@ class _Api(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
 
-def stream(blocks, usage=None, stop_reason="end_turn", complete=True, extra=()) -> bytes:
+def stream(blocks, usage=None, stop_reason="end_turn", complete=True, extra=(), message_id="msg_replay") -> bytes:
     """An SSE body that assembles to `blocks`, with the given final input usage."""
-    events = copy.deepcopy(events_for("msg_replay", blocks))
+    events = copy.deepcopy(events_for(message_id, blocks))
     events[0][1]["message"]["usage"] = dict(USAGE_START | (usage or {}))
     events[-2][1]["delta"]["stop_reason"] = stop_reason
     if not complete:
@@ -127,10 +127,14 @@ class Setup:
         return code
 
     def change_original(self, blocks, stop_reason="end_turn"):
-        """Give record 3 another recorded answer. verify no longer passes then (the CLI output still
-        has the old one), so this comes after the attempts are stored."""
-        self.flows[2].response.raw_content = stream(blocks, stop_reason=stop_reason)
-        self.prepare()
+        """Give record 3 another recorded answer, in the dump and in the CLI output, so that verify
+        still passes. The index changes, so this comes after the attempts are stored."""
+        self.flows[2].response.raw_content = stream(blocks, stop_reason=stop_reason, message_id="msg_test3")
+        path = self.run / "steps" / "03" / "stdout.jsonl"
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        events[-1]["result"] = "".join(block["text"] for block in blocks if block["type"] == "text")
+        path.write_text("".join(json.dumps(event) + "\n" for event in events))
+        assert self.prepare() == 0
 
     def arguments(self, record, extra, base=None):
         what = [] if record is None else ["--all"] if record == "all" else ["--record", str(record)]

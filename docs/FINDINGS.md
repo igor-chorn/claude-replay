@@ -707,3 +707,140 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   0.445 < 0.452). Length condition (b) holds for all five; for record 5 the range is now
   [1,882.5, 8,926] instead of [0, 8,926]. K (2 rows): unchanged, PASS.
 - Affects: D1, D3, D4
+
+## F-056 — With `--model` the request names exactly the id asked for, and so does the response; one `main` request per step on both models
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth (dev) and api_key (dev, confirm), profile clean
+- Evidence: logs/20261202T120037Z-A1-A5 (dev, subscription), logs/20261202T120214Z-A1-A5 (dev, key), logs/20261202T120357Z-A1-A5 (confirm, key): extract/index.json, tools/inventory
+- Detail: `--model claude-haiku-5-5` gives `"model": "claude-haiku-5-5"` in all 5 requests and
+  `claude-haiku-5-5` in all 5 responses; likewise `claude-sonnet-5-5`. No date suffix, no
+  other model, no request of another class: 5 inference requests, class `main`, one per
+  step, `POST /v1/messages?beta=true`, in each of the three recordings. Flows: 39 in 6
+  classes (subscription), 54 and 52 in 5 classes (key); no unknown endpoint under 2.1.333.
+- Affects: P1, inventory model check
+
+## F-057 — Request shape per model against the `claude-fable-5-2` key recording: same keys and fields, `effort` medium, another last system block, another beta order on haiku
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind api_key, profile clean
+- Evidence: logs/20261202T120214Z-A1-A5 and logs/20261202T120357Z-A1-A5 against logs/20261130T145733Z-A1-A5, extract/*.request.json (names, sizes and safelisted header values only)
+- Detail: equal in all three: the 12 top-level body keys (`model`, `messages`, `system`,
+  `tools`, `metadata`, `max_tokens`, `thinking`, `context_management`, `output_config`,
+  `thread`, `diagnostics`, `stream`), `thinking` `{type: adaptive, display: updates}`,
+  `context_management` (one entry in `edits`), `max_tokens` 128000, 13 tools with the same
+  names, the billing-line fields (7 on record 1, plus `cc_prev_req` after), 2 cache markers
+  in `system` and 1 in `messages`, no `data_flow`. Different: `output_config.effort` is
+  `medium` on both models (`high` on fable); system blocks 192/234 / 62 / 2,025 and then
+  5,921 (haiku), 2,799 (sonnet), 7,869 (fable); the system-role message at `messages[1]`
+  has 12,322 (haiku), 9,615 (sonnet), 12,271 (fable) characters. `anthropic-beta`: the same
+  16 values; on sonnet in the same order as on fable, on haiku `claude-code-20250219` is
+  4th instead of 1st and the rest keeps its order. Body sizes: haiku 53,905–60,487 bytes,
+  sonnet 48,045–51,757, fable 55,811–62,651.
+- Affects: D1 (what a replay sends), T2
+
+## F-058 — Haiku gets a system-role message with every prompt; sonnet has one for the whole session
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth and api_key, profile clean
+- Evidence: the three recordings of F-056, extract/*.request.json (roles and lengths only), verify.json
+- Detail: roles of `messages` in record 5, haiku (both logins): user, system, then four
+  times assistant, user, system — 2 / 5 / 8 / 11 / 14 messages over the five records. Each
+  new system-role message arrives as one text block and is a string from the next request
+  on (R2). Their lengths with the key: 12,322, then 1,667, then 49 three times; with the
+  subscription 12,376, then 49 four times. Sonnet: user, system, then assistant, user —
+  2 / 4 / 6 / 8 / 10 messages, one system-role message of 9,615 characters. T2 new tail per
+  pair: haiku `user[string], system[text]`, sonnet `user[text]`. Rules applied in every
+  pair of all three recordings: R2 x1, R3 x1, R4 x1, and R5 x1 with the subscription
+  (R5 not applicable with the key); R0 x1 per chain.
+- Affects: T2, K (`drop-last-exchange` finds no user message before the last answer on haiku)
+
+## F-059 — Thinking on haiku and sonnet: present in some responses, echoed in later requests only in the haiku key recording; no new types
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth and api_key, profile clean
+- Evidence: the three recordings of F-056, extract/*.message.json, extract/*.request.json, steps/*/stdout.jsonl
+- Detail: a thinking block (empty text, signature of 964 to 1,868 characters) precedes the
+  text in: haiku key steps 2 and 5; haiku subscription step 5; sonnet key step 5. Requests
+  3, 4 and 5 of the haiku key recording echo one thinking block each; no request of the
+  other two recordings echoes one, since their only thinking block is in the last
+  response. Every response ends with `end_turn`. Answer lengths: haiku key 132 / 1,761 /
+  372 / 392 / 3,056 characters, haiku subscription 193 / 1,745 / 407 / 417 / 2,984, sonnet
+  32 / 1,891 / 390 / 422 / 4,730. No new SSE event, block or delta type. CLI event types as
+  in F-047: `system/init`, `assistant`, `result/success`, `system/thinking_tokens` (2 per
+  recording), and `rate_limit_event` with the subscription only.
+- Affects: D1 (echoed thinking is replayed on `dev`, not on `confirm`), D3
+
+## F-060 — Usage per request on haiku and sonnet; request 1 reads 11,962 tokens from cache with the key whatever the model
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth and api_key, profile clean
+- Evidence: the three recordings of F-056, extract/*.message.json
+- Detail: input / cache creation / cache read / output, and the input-side total.
+  Haiku, key: 2/6,363/11,962/66 (18,327); 2/4,901/14,048/799 (18,951); 2/848/18,949/120
+  (19,799); 2/160/19,797/153 (19,959); 2/190/19,957/1,413 (20,149). Sonnet, key:
+  2/4,630/11,962/13 (16,594); 4/3,458/13,165/844 (16,627); 4/868/16,623/135 (17,495);
+  4/150/17,491/167 (17,645); 4/179/17,641/2,056 (17,824). Haiku, subscription:
+  2/6,803/9,444/85 (16,249); 2/4,451/11,924/746 (16,377); 2/819/16,350/138 (17,171);
+  2/202/17,144/174 (17,348); 2/235/17,321/1,429 (17,558). With the key, from request 3 on a
+  request reads exactly what the previous one read plus wrote, on both models (fable: from
+  request 4, F-046). In the haiku subscription recording requests 3, 4 and 5 each read 25
+  tokens less than that. Request 1 reads 11,962 tokens in all three key recordings (fable,
+  haiku, sonnet) and 9,444 in both subscription recordings. Cache creation is counted
+  under `ephemeral_5m_input_tokens` with the key and under `ephemeral_1h_input_tokens` with
+  the subscription. Cost by the CLI's own count: 0.012 USD (haiku, key), 0.184 USD
+  (sonnet, key), 0.016 USD (haiku, subscription).
+- Affects: D2, budget
+
+## F-061 — A subscription request differs from the key request of the same model in four places
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth vs api_key, model `claude-haiku-5-5`, profile clean
+- Evidence: logs/20261202T120037Z-A1-A5 against logs/20261202T120214Z-A1-A5, extract/*.request.json, extract/index.json
+- Detail: (1) `anthropic-beta` has 18 values instead of 16: `oauth-2025-04-20` (first) and
+  `extended-cache-ttl-2025-04-11` (16th); without these two the list equals the key's, in
+  the same order. (2) The body has the 13th top-level key `data_flow` (F-042). (3) The
+  three `cache_control` markers carry `"ttl": "1h"`; with the key they have no `ttl`.
+  (4) Prompt content: 12 tools instead of 13 (no `Workflow`), last system block 6,549
+  instead of 5,921 characters, first user message 3 text blocks instead of 2, and the
+  second system-role message has 49 instead of 1,667 characters. Bodies are 48,412–52,497
+  bytes against 53,905–60,487.
+- Affects: adapted replay
+
+## F-062 — The API accepts an adapted replay of a subscription recording: 6 of 6, with equal input totals
+- Observed: 2026-12-02, recording auth kind oauth, replay with the API key, adaptation `oauth-to-key` (step `drop-oauth-beta`)
+- Evidence: logs/20261202T120037Z-A1-A5/replay/*/*/attempt.json, compare_replay.json
+- Detail: 6 requests (record 1 twice, records 2–5 once), 48 to 70 s after the recording:
+  every one HTTP 200 with a complete stream, no error event, no
+  `anthropic-thinking-prefix-mismatch` header. The request kept the 17 other beta values,
+  `extended-cache-ttl-2025-04-11` among them, and the body unchanged, with `data_flow` and
+  the `ttl` markers. D2a: totals equal in 6 of 6 — 16,249, 16,377, 17,171, 17,348, 17,558.
+  The first adapted attempt of each record repeats the original split exactly (input /
+  creation / read 2/6,803/9,444; 2/4,451/11,924; 2/819/16,350; 2/202/17,144; 2/235/17,321),
+  creation again under `ephemeral_1h_input_tokens`; the second attempt of record 1 reads
+  everything (2/0/16,247). The response has the same 30 header names, the same SSE event
+  types and the same `usage` keys as a strict replay: nothing sets it apart. D3a for
+  record 1: 2 of 2 decide as recorded; the replay of record 5 has a thinking block like
+  the original. D4a for record 1 fails: both replays gave the same 147-character answer
+  (similarity 1.000), the original has 193 characters and similarity 0.462, below the
+  0.500 that the rule then demands; the length condition holds. Records 2–5 have one
+  attempt each, so D3a and D4a are SKIP. Tokens over the 6 requests: input 12, cache
+  creation 12,510, cache read 88,430, output 2,802.
+- Affects: adapted replay (D1a, D2a, D4a)
+
+## F-063 — Strict replay on `dev` (haiku): D1, D2, D3, D4 pass for all five records; one K mutation applied, the other does not apply
+- Observed: 2026-12-02, auth kind api_key, model `claude-haiku-5-5`
+- Evidence: logs/20261202T120214Z-A1-A5/replay/*/*/attempt.json, compare_replay.json
+- Detail: 15 replays, 29 to 62 s after the recording, 3 passes. D1 15 of 15, with the
+  echoed thinking block in records 3–5 and no prefix-mismatch header. D2 15 of 15; every
+  replay reads the whole input from cache (creation 0), so the split differs from the
+  original's and the total is equal: 18,327, 18,951, 19,799, 19,959, 20,149. D3: 3 of 3
+  for every record; replays of records 2 and 5 have a thinking block like the original,
+  the others none. D4, median original–replay against half the lowest replay pair:
+  record 1 0.607 ≥ 0.243; 2 0.612 ≥ 0.291; 3 0.759 ≥ 0.246; 4 0.621 ≥ 0.331; 5 0.449 ≥
+  0.180; the tight form holds for records 1, 2, 3, 5 and not for 4 (0.621 < 0.661);
+  lengths in range for all. K `halve-system-message` on record 5: accepted, total 17,921
+  against 20,149, header `anthropic-thinking-prefix-mismatch` present (70 s old).
+  K `drop-last-exchange` on record 5: the tool refused and sent nothing, because the
+  message before the last assistant message is a system-role message (F-058). Tokens over
+  the 16 requests: input 32, cache creation 3,871, cache read 305,573, output 8,366.
+  Answer time 0.9 to 6.4 s.
+- Affects: D1, D2, D3, D4, K
+
+## F-064 — Strict replay on `confirm` (sonnet): D1 and D2 pass for all five records
+- Observed: 2026-12-02, auth kind api_key, model `claude-sonnet-5-5`
+- Evidence: logs/20261202T120357Z-A1-A5/replay/*/*/attempt.json, compare_replay.json
+- Detail: 5 replays, one per record, 46 to 53 s after the recording. D1 5 of 5. D2 5 of 5:
+  totals 16,594, 16,627, 17,495, 17,645, 17,824, all read from cache (creation 0). D3 and
+  D4 are SKIP with one attempt per record. The replay of record 5 has a thinking block
+  like the original. Tokens over the 5 requests: input 18, cache creation 0, cache read
+  86,167, output 3,227. Answer time 0.8 to 15.9 s.
+- Affects: D1, D2
