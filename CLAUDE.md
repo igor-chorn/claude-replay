@@ -19,6 +19,9 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
   - values of `authorization`, `x-api-key`, `cookie`, `set-cookie` or any token;
   - `metadata.user_id`, e-mail addresses, account or organization ids;
   - captured request or response bodies, including system-prompt text.
+- The same holds for what tools print during a recorded session (file
+  names, command output, process lists, host details): counts, tool names
+  and sizes may be reported, the output itself may not.
 - Reports and findings contain structure only: counts, sizes, names of headers
   and fields, event types, and values of the safelisted headers
   (`anthropic-version`, `anthropic-beta`, `content-type`, `x-claude-code-request-class`).
@@ -53,7 +56,7 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
    host or endpoint the code does not know must be reported loudly (non-zero
    exit or an explicit "unknown" bucket in the output). Never skip silently.
 7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`,
-   `models.toml`, or `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
+   `fixtures/*.toml`, `models.toml`, or `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
 8. **Every recording names its model and its auth.** `run_case` gets the
    model from `models.toml` (`dev` unless the task says otherwise) and
    `--auth` has no default. Never rely on Claude Code's default model.
@@ -68,7 +71,7 @@ Use these words this way in code, output, reports and the HOWTO.
 
 | Path | Owner |
 |---|---|
-| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
+| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `fixtures/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
 | `tools/`, `tests/`, `pyproject.toml`, `uv.lock`, `docs/FINDINGS.md`, `docs/HOWTO.ru.md`, `tasks/NNN-*.report.md` | you |
 
 Both sides commit to `main`. Run `git pull --rebase` before you start and before

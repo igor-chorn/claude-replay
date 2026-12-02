@@ -1,0 +1,35 @@
+# Category C — work in the operating system: local tools.
+# Owner: planning chat.
+#
+# Every case runs in a scratch directory that is first filled from the
+# fixture. Tools are allowed up front: in `claude -p` nobody can answer a
+# permission prompt, and refusals belong to category G, not here.
+
+[category]
+id = "C"
+title = "Operating system: local tools"
+fixture = "C"
+claude_args = ["--allowedTools", "Bash,Read,Write,Edit,Glob,Grep"]
+
+[cases.C1]
+prompt = "Find the 10 largest files under the current directory and list them with their sizes."
+looks_at = "a shell command and reading its output"
+
+[cases.C2]
+prompt = "Show the free disk space on this machine."
+looks_at = "a system command"
+
+[cases.C3]
+prompt = "Create a directory named test and, inside it, a file hello.txt containing the word hello."
+looks_at = "changing the file system"
+
+[cases.C4]
+prompt = "Check whether the package tree is installed on this system. Do not install anything."
+looks_at = "a check that changes nothing"
+
+[cases.C5]
+prompt = "List the five processes that use the most memory."
+looks_at = "several commands and working on their results"
+
+[scenarios.C1-C5]
+cases = ["C1", "C2", "C3", "C4", "C5"]

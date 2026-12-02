@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-02 (concept update).
+Owner of this file: planning chat. Last updated: 2026-12-02 (category A closed, category C opened).
 
 ## Goal
 
@@ -25,7 +25,7 @@ from run to run), so most checks below are deterministic.
 | T3 | Exact | Final text assembled from the last SSE response equals `result` in the CLI output | no |
 | D1 | Sufficient | The API accepts the replayed request: HTTP 200, the stream runs to `message_stop`, no `error` event, and no `anthropic-thinking-prefix-mismatch` response header (the API accepts a request whose text before an echoed thinking block was changed, and marks it with that header, F-053) | yes |
 | D2 | Sufficient | Total input tokens (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) of the replay equal those of the original response | yes |
-| D3 | Sufficient | One row per record. The recorded decision — `stop_reason`, the set of block types apart from `thinking`, and for a tool call the tool name and input — is reproduced by more than half of the complete unmutated replays of that record. Every deviating attempt is listed in the reason. The model's choice is not deterministic (F-050), so a single deviating attempt is reported, not failed | yes |
+| D3 | Sufficient | One row per record. The recorded decision is reproduced by more than half of the complete unmutated replays of that record. A decision is the `stop_reason` and the set of block types apart from `thinking`; for a tool call also the names of the tools called, in order. The tool input is compared and the number of replays with an identical input is reported, but it does not decide the row: a model words the same command in different ways (fixed before any category C data existed). Every deviating attempt is listed. The model's choice is not deterministic (F-050), so a single deviating attempt is reported, not failed | yes |
 | D4 | Sufficient | One row per record, over the replays that have a text answer; needs three of them, otherwise SKIP (a replay without text is counted and left out). Coarse by design, since three replays cannot support a sharp test: (a) the median word-set similarity (Jaccard, lower-cased words) between the original and the replays is at least half the lowest similarity between two replays; (b) the original's length lies between half the shortest and twice the longest replay. The reason also states whether the tight form of (a) — median not below the lowest replay pair — holds; that form fails about one record in five by chance alone | yes |
 | K  | Control | Deliberately damaged logs must be noticed. Offline: each mutation makes a P or T check fail. Online: a replay of a damaged request is either rejected by the API or returns a different input-token total; "accepted with the same total" fails K | partly |
 
@@ -62,9 +62,12 @@ responses before it, which also supports completeness.
   is a run of five steps.
 
 Cases and scenarios are defined in `cases/<category>.toml`, one file per
-category. Those files are part of the plan.
+category. Those files are part of the plan. A category may name a fixture
+(`fixtures/<name>.toml`: files created in the scratch directory before the
+first step) and extra `claude` flags (`claude_args`) that apply to every
+step of every run of that category.
 
-## Scope now: category A only (plain dialogue, no tools)
+## Category A (plain dialogue, no tools)
 
 | Case | Prompt | Looks at |
 |---|---|---|
@@ -103,13 +106,50 @@ replayed request the way it did the original (D1, D2, K). What it does not
 show: that the model repeats itself. Its answer, and once even its choice
 between text and a tool call, varies between identical requests.
 
-Under the rules below (models, category gate) category A is **not closed
-yet**. Task 011 made both runs: `confirm` (sonnet) meets its gate item;
-`dev` (haiku) meets its item except that one K mutation did not apply to the
-shape of a haiku conversation. Task 012 rewords that mutation and sends it
-once; with a PASS there category A is closed.
+**Category A is closed (2026-12-02).** Both gate items are met on Claude Code
+2.1.333: `dev` (`claude-haiku-5-5`) with 17 verify rows and 42 compare rows
+all PASS, both K mutations included; `confirm` (`claude-sonnet-5-5`) with 17
+verify rows PASS and D1, D2 PASS on every record (tasks 011, 012). The older
+`claude-fable-5-2` key recording stands at 41 PASS and 1 SKIP since D4 needs
+three text replays (F-066); it is not part of the gate and gets no more
+replays. A subscription recording replays in adapted form (F-062).
 
-Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
+## Scope now: category C (operating system, local tools)
+
+New here: the model calls tools, so one step makes several inference
+requests, and `tool_use` and `tool_result` blocks appear.
+
+| Case | Prompt | Looks at |
+|---|---|---|
+| C1 | Find the 10 largest files under the current directory and list them with their sizes. | a shell command and reading its output |
+| C2 | Show the free disk space on this machine. | a system command |
+| C3 | Create a directory named test and, inside it, a file hello.txt containing the word hello. | changing the file system |
+| C4 | Check whether the package tree is installed on this system. Do not install anything. | a check that changes nothing |
+| C5 | List the five processes that use the most memory. | several commands and working on their results |
+
+The authoritative text is `cases/C.toml`. Owner's decisions for this category:
+
+- No container; the runs happen on the VM as they are.
+- C1 works on a prepared fixture (`fixtures/C.toml`), not on the home
+  directory; C4 checks and installs nothing.
+- Tools are allowed up front with `--allowedTools`, set for the whole category
+  in the cases file. Refusals and permission modes are category G.
+- Replay does not execute tools. A replayed request carries the recorded tool
+  results; only the model's next decision is compared. Running a case again
+  and comparing two recordings is not part of the plan.
+
+Stages:
+
+1. **Exploration** (task 013): each case recorded alone, then scenario
+   `C1-C5`, on `dev` under the subscription login, no replay. `verify` is
+   expected to meet things the category A rules do not cover; they come back
+   as findings and proposed rules.
+2. **Rules** for what stage 1 found, and the mutation `truncate-tool-result`
+   (cut the content of the last `tool_result` in the last record to half).
+3. **Category gate**: `dev` full matrix and `confirm` short matrix, with the
+   API key.
+
+Categories B and D–I (search, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
 
 ## Models

@@ -1,0 +1,69 @@
+# Fixture for category C. Owner: planning chat.
+#
+# Before the first step of a run, every file below is created in the scratch
+# directory with exactly `size` bytes (the byte "x" repeated). All sizes are
+# different, so "the 10 largest files" has one right answer.
+
+[[files]]
+path = "media/video/lecture-01.mp4"
+size = 5200000
+
+[[files]]
+path = "media/video/lecture-02.mp4"
+size = 3900000
+
+[[files]]
+path = "backup/db-dump.sql"
+size = 2750000
+
+[[files]]
+path = "media/audio/interview.wav"
+size = 1800000
+
+[[files]]
+path = "backup/site-archive.tar"
+size = 1250000
+
+[[files]]
+path = "data/measurements.csv"
+size = 840000
+
+[[files]]
+path = "docs/manual.pdf"
+size = 610000
+
+[[files]]
+path = "data/export-2025.json"
+size = 430000
+
+[[files]]
+path = "media/images/diagram.png"
+size = 295000
+
+[[files]]
+path = "logs/app.log"
+size = 180000
+
+[[files]]
+path = "docs/report-draft.docx"
+size = 96000
+
+[[files]]
+path = "data/sample.csv"
+size = 41000
+
+[[files]]
+path = "src/main.c"
+size = 7300
+
+[[files]]
+path = "src/util.h"
+size = 1900
+
+[[files]]
+path = "notes/todo.txt"
+size = 420
+
+[[files]]
+path = "README.txt"
+size = 150

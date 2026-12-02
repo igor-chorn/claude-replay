@@ -2,6 +2,30 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-02 (after report 012; category C opened)
+
+- **Category A is closed.** Both gate items met on Claude Code 2.1.333
+  (report 012). The owner was reminded of the gate before category C.
+- **The fable key recording stays at 41 PASS and 1 SKIP** (report 012,
+  question 1); no further replay. It is outside the gate.
+- **Next category: C** (owner). Owner's decisions: no container; C1 on a
+  fixture instead of the home directory; C4 checks and installs nothing;
+  tools allowed up front by `--allowedTools "Bash,Read,Write,Edit,Glob,Grep"`
+  for the whole category; replay does not execute tools; no comparison of two
+  recordings of one case.
+- **Known and accepted**: an allowed `Bash` can run any command as the owner's
+  user on the VM, also outside the scratch directory. The prompts are harmless
+  and name the current directory.
+- **D3 for a tool call is fixed before any data**: `stop_reason`, block types
+  and tool names decide; the tool input is reported, not judged.
+- **The cases file gains two category-level keys**, `fixture` and
+  `claude_args`. `fixtures/*.toml` are owned by the planning chat.
+- **Category C starts with an exploration under the subscription login**, no
+  replay, as category A did. Reason: it costs no credits, and the rules for
+  tool loops should be written from what is seen.
+- **A step gets a time limit** in `run_case`. Reason: an agent loop that does
+  not end would otherwise run unattended.
+
 ## 2026-12-02 (after report 011)
 
 - **Category A on `confirm` (sonnet): gate item met.** On `dev` (haiku): met
