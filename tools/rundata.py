@@ -1,21 +1,26 @@
-"""Shared reading of a run directory: flow classes, SSE parsing, message assembly.
+"""Shared reading of the dump of a run directory: flow classes, records, steps, chains, T2.
 
-Used by tools/inventory, tools/extract, tools/verify and tools/replay. The dump flows.mitm is
-the source of truth; everything computed here is derived from it.
+Used by tools/inventory, tools/extract and tools/verify, the tools that read flows.mitm. The dump
+is the source of truth; everything computed here is derived from it. What needs no mitmproxy
+lives in streams.py and extracted.py and is re-exported from here.
 """
 
 import collections
 import datetime
-import hashlib
 import json
 import re
-import zlib
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from mitmproxy import http
 from mitmproxy import io as mitm_io
 from mitmproxy.net import encoding
+
+from extracted import FORMAT_VERSION, REPLAYED_HEADERS, load_manifest  # noqa: F401
+from streams import (  # noqa: F401
+    KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, StreamError, analyse_response, assemble, gunzip,
+    message_text, parse_sse, sha256,
+)
 
 SAFE_HEADER_VALUES = ("anthropic-version", "anthropic-beta", "content-type", "x-claude-code-request-class")
 
@@ -59,12 +64,6 @@ MUST_COMPLETE = {"inference", "count_tokens", "UNKNOWN"}
 # MCP servers, account skills). The clean profile must leave none of them (F-021).
 CLEAN_REMOVES = {"mcp", "mcp_registry", "plugin_registry", "skill_registry"}
 
-KNOWN_SSE_EVENTS = {
-    "message_start", "content_block_start", "content_block_delta", "content_block_stop",
-    "message_delta", "message_stop", "ping", "error",
-}
-KNOWN_BLOCK_TYPES = {"text", "thinking", "redacted_thinking", "tool_use"}
-KNOWN_DELTA_TYPES = {"text_delta", "thinking_delta", "signature_delta", "input_json_delta"}
 # Request side (F-007): roles of "messages" entries and types of their content blocks.
 KNOWN_REQUEST_ROLES = {"user", "assistant", "system"}
 KNOWN_REQUEST_BLOCK_TYPES = {"text", "tool_use", "tool_result", "thinking", "redacted_thinking", "tool_addition"}
@@ -110,38 +109,11 @@ def sanitize_path(path: str) -> str:
         )
     return out
 
-def parse_sse(data: bytes) -> list[tuple[str, str]]:
-    """Return (event, data) pairs; raises ValueError on non-UTF-8 input."""
-    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    events = []
-    for block in text.split("\n\n"):
-        name, payload, seen = "message", [], False
-        for line in block.split("\n"):
-            if not line or line.startswith(":"):
-                continue
-            field, _, value = line.partition(":")
-            value = value.removeprefix(" ")
-            if field == "event":
-                name, seen = value, True
-            elif field == "data":
-                payload.append(value)
-                seen = True
-        if seen:
-            events.append((name, "\n".join(payload)))
-    return events
-
 def decompress(body: bytes, content_encoding: str) -> bytes:
     """Strict decoding: mitmproxy's own gzip decoder returns partial data for a truncated stream."""
     if content_encoding != "gzip":
         return encoding.decode(body, content_encoding)
-    try:
-        unpacker = zlib.decompressobj(wbits=31)
-        out = unpacker.decompress(body)
-    except zlib.error as e:
-        raise ValueError(str(e)) from None
-    if not unpacker.eof or unpacker.unused_data:
-        raise ValueError("gzip stream is truncated or has trailing data")
-    return out
+    return gunzip(body)
 
 def usage_numbers(usage) -> dict:
     if not isinstance(usage, dict):
@@ -205,10 +177,6 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
     return cli
 
 
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def load_flows(run_dir: Path) -> list:
     with open(run_dir / "flows.mitm", "rb") as f:
         return list(mitm_io.FlowReader(f).stream())
@@ -218,15 +186,6 @@ def flow_class(flow) -> str:
     if not isinstance(flow, http.HTTPFlow):
         return "UNKNOWN"
     return classify(flow.request.method, flow.request.pretty_host, flow.request.path)
-
-
-def load_manifest(run_dir: Path) -> dict | None:
-    path = run_dir / "manifest.json"
-    return json.loads(path.read_text()) if path.is_file() else None
-
-
-class StreamError(Exception):
-    """The stream holds something the assembler does not know or cannot place."""
 
 
 def check_request_types(body: dict) -> None:
@@ -242,102 +201,6 @@ def check_request_types(body: dict) -> None:
             kind = block.get("type") if isinstance(block, dict) else None
             if kind not in KNOWN_REQUEST_BLOCK_TYPES:
                 raise StreamError(f"unknown request content block type {kind!r}")
-
-
-def assemble(events: list[tuple[str, str]]) -> dict:
-    """Assistant message from the (event, data) pairs of one SSE stream.
-
-    Unknown event, block or delta types raise StreamError with the type name.
-    A stream without message_stop, or with an error event, is returned with
-    complete = False (and error set), not raised: it is a fact about the
-    recording, not about our parser.
-    """
-    message = {"id": None, "model": None, "role": None, "content": [], "stop_reason": None,
-               "stop_sequence": None, "usage": {}, "usage_message_start": {}, "complete": False, "error": None}
-    partial_json: dict[int, str] = {}
-    open_blocks: set[int] = set()
-    started = False
-    for name, payload in events:
-        if name not in KNOWN_SSE_EVENTS:
-            raise StreamError(f"unknown SSE event type {name!r}")
-        try:
-            data = json.loads(payload)
-        except ValueError:
-            raise StreamError(f"SSE event {name!r} has non-JSON data") from None
-        if data.get("type") != name:
-            raise StreamError(f"SSE event {name!r} carries data type {data.get('type')!r}")
-        if name == "ping":
-            continue
-        if name == "error":
-            message["error"] = (data.get("error") or {}).get("type") or "unknown"
-            continue
-        if message["complete"]:
-            raise StreamError(f"SSE event {name!r} after message_stop")
-        if name == "message_start":
-            if started:
-                raise StreamError("second message_start in one stream")
-            started = True
-            start = data.get("message") or {}
-            for key in ("id", "model", "role", "stop_reason", "stop_sequence"):
-                message[key] = start.get(key)
-            if start.get("content"):
-                raise StreamError("message_start already carries content blocks")
-            message["usage_message_start"] = dict(start.get("usage") or {})
-            message["usage"] = dict(start.get("usage") or {})
-            continue
-        if not started:
-            raise StreamError(f"SSE event {name!r} before message_start")
-        if name == "content_block_start":
-            block = dict(data.get("content_block") or {})
-            if block.get("type") not in KNOWN_BLOCK_TYPES:
-                raise StreamError(f"unknown content block type {block.get('type')!r}")
-            if data.get("index") != len(message["content"]):
-                raise StreamError(f"content block index {data.get('index')!r} out of order")
-            message["content"].append(block)
-            open_blocks.add(data["index"])
-        elif name == "content_block_delta":
-            delta = data.get("delta") or {}
-            kind, index = delta.get("type"), data.get("index")
-            if kind not in KNOWN_DELTA_TYPES:
-                raise StreamError(f"unknown delta type {kind!r}")
-            if index not in open_blocks:
-                raise StreamError(f"delta for content block {index!r} that is not open")
-            block = message["content"][index]
-            expected = {"text_delta": "text", "input_json_delta": "tool_use",
-                        "thinking_delta": "thinking", "signature_delta": "thinking"}[kind]
-            if block["type"] != expected:
-                raise StreamError(f"delta type {kind!r} in a {block['type']!r} block")
-            if kind == "text_delta":
-                block["text"] = block.get("text", "") + delta.get("text", "")
-            elif kind == "thinking_delta":
-                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
-            elif kind == "signature_delta":
-                block["signature"] = block.get("signature", "") + delta.get("signature", "")
-            else:
-                partial_json[index] = partial_json.get(index, "") + delta.get("partial_json", "")
-        elif name == "content_block_stop":
-            index = data.get("index")
-            if index not in open_blocks:
-                raise StreamError(f"content_block_stop for block {index!r} that is not open")
-            open_blocks.discard(index)
-            if partial_json.get(index):
-                try:
-                    message["content"][index]["input"] = json.loads(partial_json[index])
-                except ValueError:
-                    raise StreamError("tool_use input is not valid JSON once assembled") from None
-        elif name == "message_delta":
-            for key, value in (data.get("delta") or {}).items():
-                message[key] = value
-            message["usage"].update(data.get("usage") or {})
-        elif name == "message_stop":
-            if open_blocks:
-                raise StreamError("message_stop while a content block is open")
-            message["complete"] = True
-    return message
-
-
-def message_text(message: dict) -> str:
-    return "".join(block.get("text", "") for block in message["content"] if block.get("type") == "text")
 
 
 def analyse_inference(flow) -> dict:
@@ -362,45 +225,8 @@ def analyse_inference(flow) -> dict:
         errors.append(f"no response ({flow.error.msg if flow.error else 'incomplete'})")
         return out
     out |= analyse_response(resp.status_code, resp.headers.get("content-type", ""),
-                            resp.headers.get("content-encoding", ""), resp.raw_content or b"")
+                            resp.headers.get("content-encoding", ""), resp.raw_content or b"", decode=decompress)
     errors += out.pop("response_errors")
-    return out
-
-
-def analyse_response(status: int, content_type: str, content_encoding: str, raw: bytes) -> dict:
-    """An inference response body, recorded or replayed: decoded, parsed and assembled as far as it goes.
-
-    "response_errors" lists what is wrong with it; the first problem ends the analysis.
-    """
-    out = {"raw": raw, "encoding": content_encoding, "decoded": None, "is_stream": False, "events": None,
-           "message": None, "response_errors": []}
-    errors = out["response_errors"]
-    if not raw:
-        errors.append("response body is missing")
-        return out
-    try:
-        out["decoded"] = decompress(raw, content_encoding) if content_encoding else raw
-    except ValueError as e:
-        errors.append(f"response body does not decompress ({content_encoding}): {e}")
-        return out
-    out["is_stream"] = content_type.startswith("text/event-stream")
-    if not out["is_stream"]:
-        errors.append(f"response is not an event stream (status {status})")
-        return out
-    try:
-        out["events"] = parse_sse(out["decoded"])
-    except ValueError:
-        errors.append("response stream is not UTF-8")
-        return out
-    try:
-        out["message"] = assemble(out["events"])
-    except StreamError as e:
-        errors.append(str(e))
-        return out
-    if out["message"]["error"]:
-        errors.append(f"stream carries an error event of type {out['message']['error']!r}")
-    if not out["message"]["complete"]:
-        errors.append("stream is incomplete: no message_stop")
     return out
 
 
@@ -497,6 +323,89 @@ def analyse_run(run_dir: Path) -> dict:
     chains, chain_errors = build_chains(records)
     return {"manifest": manifest, "flows": flows, "cli": cli, "cli_problems": cli_problems, "records": records,
             "chains": chains, "chain_errors": chain_errors}
+
+
+# ---- the extract: what tools/extract writes and tools/verify compares with the dump ----
+
+def auth_kind_of(header_names) -> str:
+    """The kind of credential a request carried, from the names of its headers alone."""
+    names = frozenset(name.lower() for name in header_names) & {"x-api-key", "authorization"}
+    return {frozenset({"x-api-key"}): "api_key", frozenset({"authorization"}): "oauth"}.get(names, "unknown")
+
+
+def json_document(obj) -> bytes:
+    return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def message_document(record: dict) -> bytes | None:
+    """The bytes of NNN.message.json: the assembled message and the hashes of what it came from."""
+    if record["message"] is None:
+        return None
+    return json_document(record["message"] | {"flow": record["flow"], "derived_from": {
+        "response_raw_sha256": sha256(record["raw"]),
+        "response_sse_sha256": sha256(record["decoded"]) if record["is_stream"] else None}})
+
+
+def index_entry(record: dict) -> dict:
+    """The entry of one inference record in extract/index.json. Everything in it follows from the dump,
+    so tools/verify can build it again and compare."""
+    request, raw, message = record["flow_obj"].request, record["raw"], record["message"]
+    stem = f"{record['flow']:03d}"
+    files = {"request": f"{stem}.request.json", "request_meta": f"{stem}.request.meta.json"}
+    if record["decoded"] is not None and not record["is_stream"]:
+        files["response_body"] = f"{stem}.response.body"
+    if record["is_stream"]:
+        files["response_sse"] = f"{stem}.response.sse"
+    if record["events"] is not None:
+        files["response_events"] = f"{stem}.response.events.jsonl"
+    document = message_document(record)
+    if document is not None:
+        files["message"] = f"{stem}.message.json"
+    return {
+        "flow": record["flow"],
+        "flow_id": record["flow_obj"].id,
+        "record": record["number"],
+        "step": record["step"],
+        "chain": record["chain"],
+        "position": record["position"],
+        "chain_key": {
+            "session_id": request.headers.get("x-claude-code-session-id"),
+            "agent_id": request.headers.get("x-claude-code-agent-id"),
+            "request_class": record["request_class"],
+        },
+        "method": request.method,
+        "path": request.path,
+        "replay_headers": [[name, value] for name in REPLAYED_HEADERS for value in request.headers.get_all(name)],
+        "auth_kind": auth_kind_of(request.headers.keys()),
+        "request_timestamp": request.timestamp_start,
+        "request_model": record["request"].get("model") if isinstance(record["request"], dict) else None,
+        "request_bytes": len(record["request_raw"]),
+        "request_sha256": sha256(record["request_raw"]),
+        "status": record["status"],
+        "response_encoding": record["encoding"] or None,
+        "response_raw_bytes": len(raw) if raw is not None else None,
+        "response_raw_sha256": sha256(raw) if raw is not None else None,
+        "response_sse_sha256": sha256(record["decoded"]) if record["is_stream"] else None,
+        "message_sha256": sha256(document) if document is not None else None,
+        "message_id": message["id"] if message is not None else None,
+        "model": message["model"] if message is not None else None,
+        "stop_reason": message["stop_reason"] if message is not None else None,
+        "complete": message["complete"] if message is not None else False,
+        "files": files,
+        "errors": list(record["errors"]),
+    }
+
+
+def build_index(run: dict, dump_sha256: str) -> dict:
+    """extract/index.json for the result of analyse_run, as plain JSON values."""
+    chains = [{"id": c["id"], "session_id": c["session_id"], "agent_id": c["agent_id"],
+               "request_class": c["request_class"], "flows": [r["flow"] for r in c["records"]],
+               "records": [r["number"] for r in c["records"]], "steps": [r["step"] for r in c["records"]]}
+              for c in run["chains"]]
+    index = {"format_version": FORMAT_VERSION, "dump_sha256": dump_sha256,
+             "inference": [index_entry(record) for record in run["records"]],
+             "chains": chains, "chain_errors": run["chain_errors"]}
+    return json.loads(json.dumps(index))
 
 
 # ---- T2: request N+1 against request N and response N ---------------------

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Record one run: start mitmdump, run a case or a scenario with claude -p, write a manifest.
 
-    uv run tools/run_case A1                  a case: one prompt, one session
-    uv run tools/run_case A1-A5               a scenario: several cases in one session
-    uv run tools/run_case --list              what is defined in cases/*.toml
-    uv run tools/run_case --prompt "..."      ad-hoc run, not evidence; repeat for one session
-    uv run tools/run_case --profile as-is A1  with the machine's own configuration (see PROFILES)
-    uv run tools/run_case --auth key A1-A5    with the owner's API key instead of the subscription login
+    uv run tools/run_case --auth subscription A1      a case: one prompt, one session
+    uv run tools/run_case --auth key A1-A5            a scenario: several cases in one session
+    uv run tools/run_case --auth key --model confirm A1-A5
+    uv run tools/run_case --list                      what is defined in cases/*.toml and models.toml
+    uv run tools/run_case --auth key --prompt "..."   ad-hoc run, not evidence; repeat for one session
+    uv run tools/run_case --auth subscription --profile as-is A1   the machine's own configuration (see PROFILES)
+
+Every recording names its auth and its model. --auth has no default:
+subscription is the login claude already has, key is the owner's API key.
+--model is a role of models.toml (dev, the default, or confirm) or a full
+model id; the id goes to every step as --model, so nothing depends on Claude
+Code's default model. An alias such as haiku is refused.
 
 Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
 invocation (a step): the first starts a fresh session, the following ones
@@ -30,6 +36,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -37,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 from mitmproxy import http
@@ -49,6 +57,13 @@ import cases as cases_lib  # noqa: E402
 import keyfile  # noqa: E402
 
 KEY_VARIABLE = "ANTHROPIC_API_KEY"
+# --auth value -> the auth kind the recorded requests must then show
+AUTH_KINDS = {"subscription": "oauth", "key": "api_key"}
+AUTH_CHOICES = """\
+--auth is required, there is no default. Choose how the recording authenticates:
+  --auth subscription   the login claude already has on this machine
+  --auth key            the owner's API key, read from --key-file (costs API credits)"""
+MODEL_ROLES = ("dev", "confirm")
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Pass every body through as it arrives instead of buffering it (Claude Code
 # aborts a silent stream), and still keep the streamed bodies in the dump.
@@ -61,6 +76,40 @@ PROFILES = {
     "clean": {"flags": ["--safe-mode"], "env": {}},
     "as-is": {"flags": [], "env": {}},
 }
+
+
+class ModelError(Exception):
+    pass
+
+
+def is_full_model_id(value) -> bool:
+    """A full id has "claude-" and a version number after it; an alias (haiku, sonnet, opus) has neither."""
+    return (isinstance(value, str) and re.fullmatch(r"claude(-[a-z0-9]+)+", value) is not None
+            and re.search(r"-\d", value) is not None)
+
+
+def load_models(path: Path) -> dict:
+    """The model id of every role in models.toml."""
+    try:
+        data = tomllib.loads(path.read_text())
+    except OSError:
+        raise ModelError(f"{path}: cannot be read") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ModelError(f"{path}: {e}") from None
+    for role in MODEL_ROLES:
+        if not is_full_model_id(data.get(role)):
+            raise ModelError(f"{path}: {role}: must be a full model id, got {data.get(role)!r}")
+    return {role: data[role] for role in MODEL_ROLES}
+
+
+def resolve_model(value: str, models: dict) -> tuple[str, str | None]:
+    """(full model id, role or None) for a --model value."""
+    if value in models:
+        return models[value], value
+    if is_full_model_id(value):
+        return value, None
+    raise ModelError(f"--model {value}: neither a role of models.toml ({', '.join(MODEL_ROLES)}) nor a full model "
+                     f"id; an alias can come to mean another model and is refused")
 
 
 def utc_now() -> str:
@@ -144,11 +193,14 @@ def main() -> int:
     ap.add_argument("--cases-dir", type=Path, default=REPO / "cases")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="clean",
                     help="clean: no user-level configuration in the session (default); as-is: machine as it is")
-    ap.add_argument("--auth", choices=("subscription", "key"), default="subscription",
-                    help="subscription: the login claude already has (default); key: the API key of --key-file")
+    ap.add_argument("--auth", choices=sorted(AUTH_KINDS),
+                    help="required, no default. subscription: the login claude already has; key: the API key "
+                         "of --key-file")
     ap.add_argument("--key-file", type=Path, default=keyfile.DEFAULT_KEY_FILE,
                     help="file holding the API key, mode 600; used with --auth key only")
-    ap.add_argument("--model", help="passed to claude as --model")
+    ap.add_argument("--model", default="dev", metavar="dev|confirm|ID",
+                    help="a role of models.toml (default dev) or a full model id; passed to every step as --model")
+    ap.add_argument("--models-file", type=Path, default=REPO / "models.toml")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs-dir", type=Path, default=REPO / "logs")
     ap.add_argument("--scratch-root", type=Path, default=Path(tempfile.gettempdir()) / "claude-replay-scratch",
@@ -163,14 +215,22 @@ def main() -> int:
 
     try:
         catalog = cases_lib.load(args.cases_dir)
+        models = load_models(args.models_file)
         if args.list:
             print(cases_lib.listing(catalog))
+            print(f"Models ({args.models_file.name})")
+            for role in MODEL_ROLES:
+                print(f"  {role:<8} {models[role]}" + ("  (default)" if role == "dev" else ""))
             return 0
+        if args.auth is None:
+            print(f"run_case: {AUTH_CHOICES}", file=sys.stderr)
+            return 2
+        model, model_role = resolve_model(args.model, models)
         if bool(args.name) == bool(args.prompt):
             raise cases_lib.CasesError("give either a case or scenario name, or --prompt (not both)")
         if args.name:
             category, scenario, members = catalog.resolve(args.name)
-    except cases_lib.CasesError as e:
+    except (cases_lib.CasesError, ModelError) as e:
         print(f"run_case: {e}", file=sys.stderr)
         return 2
     if args.name:
@@ -253,8 +313,9 @@ def main() -> int:
         "profile": args.profile,
         "profile_flags": profile["flags"],
         "profile_env": profile["env"],
-        "auth": args.auth,
-        "model": args.model,
+        "auth_requested": args.auth,
+        "model": model,
+        "model_role": model_role,
         "proxy_port": args.port,
         "scratch_dir": str(scratch),
         "mitmdump_argv": mitmdump_argv,
@@ -278,9 +339,7 @@ def main() -> int:
 
         session_id = None
         for n, (case_id, prompt) in enumerate(zip(case_ids, prompts), start=1):
-            flags = ["--output-format", "stream-json", "--verbose", *profile["flags"]]
-            if args.model:
-                flags += ["--model", args.model]
+            flags = ["--output-format", "stream-json", "--verbose", *profile["flags"], "--model", model]
             if n > 1:
                 if not session_id:
                     raise RuntimeError("no session_id in the output of step 1, cannot resume")
@@ -315,8 +374,8 @@ def main() -> int:
         log.close()
         manifest["ended_at"] = utc_now()
         manifest["auth_kind"], manifest["auth_header_names"] = detect_auth(flows_path)
-        if key and not failed and manifest["auth_kind"] != "api_key":
-            failed = (f"run is invalid: --auth key, but the recorded requests show auth kind "
+        if not failed and manifest["auth_kind"] != AUTH_KINDS[args.auth]:
+            failed = (f"run is invalid: --auth {args.auth}, but the recorded requests show auth kind "
                       f"{manifest['auth_kind']}")
         if key:
             leaks = keyfile.files_containing(key, run_dir, skip=("flows.mitm",))
@@ -331,7 +390,8 @@ def main() -> int:
     print(f"run directory: {run_dir}")
     print("steps: " + ", ".join(f"{s['n']}{'/' + s['case'] if s['case'] else ''}:exit={s.get('exit_code')}"
                                 for s in manifest["steps"]))
-    print(f"auth kind: {manifest['auth_kind']}")
+    print(f"model: {model}" + (f" ({model_role})" if model_role else ""))
+    print(f"auth: asked {args.auth}, auth kind: {manifest['auth_kind']}")
     if failed:
         print(f"run_case: FAILED: {failed}", file=sys.stderr)
         return 1

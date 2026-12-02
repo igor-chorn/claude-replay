@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Derived, readable records of every inference call of one run.
+"""Recording to JSON: derived, readable records of every inference call of one run.
 
     uv run tools/extract logs/<run-id>
 
 Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
-    index.json                   one entry per /v1/messages flow: record number, step, chain,
-                                 position in the chain, hashes, files; plus the list of chains
+    index.json                   format_version, and one entry per /v1/messages flow: record number,
+                                 step, chain, position in the chain, method, path, the replayable
+                                 header values, auth kind, model, hashes, files; plus the list of chains
     NNN.request.json             request body, byte-for-byte as in the dump
     NNN.request.meta.json        method, path, header names, safe header values
     NNN.response.sse             response stream, decompressed
@@ -16,7 +17,9 @@ NNN is the number of the flow in the dump, the same as in tools/inventory.
 The record number counts inference flows only, in the order their requests
 started; it is what tools/replay takes as --record.
 Everything here is derived from flows.mitm and carries the sha256 of the raw
-bytes it came from. Exit code 1 if any flow could not be processed in full.
+bytes it came from. From here on these files are the interface: tools/replay
+and tools/compare_replay read them and never the dump (tools/verify checks
+that they agree with it). Exit code 1 if any flow could not be processed in full.
 """
 
 import argparse
@@ -26,7 +29,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rundata import CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_run, sha256  # noqa: E402
+from rundata import (  # noqa: E402
+    CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_run, build_index, message_document, sha256,
+)
 
 
 def dump_json(path: Path, obj) -> None:
@@ -53,68 +58,26 @@ def request_meta(index: int, flow) -> dict:
     }
 
 
-def extract_record(a: dict, out: Path) -> dict:
-    """Write the files of one inference record; return its index entry (with 'errors')."""
-    index, flow = a["flow"], a["flow_obj"]
-    stem = f"{index:03d}"
-    req = flow.request
-    files = {"request": f"{stem}.request.json", "request_meta": f"{stem}.request.meta.json"}
-    (out / files["request"]).write_bytes(a["request_raw"])
-    dump_json(out / files["request_meta"], request_meta(index, flow) | {"request_sha256": sha256(a["request_raw"])})
-
-    entry = {
-        "flow": index,
-        "flow_id": flow.id,
-        "record": a["number"],
-        "step": a["step"],
-        "chain": a["chain"],
-        "position": a["position"],
-        "chain_key": {
-            "session_id": req.headers.get("x-claude-code-session-id"),
-            "agent_id": req.headers.get("x-claude-code-agent-id"),
-            "request_class": a["request_class"],
-        },
-        "request_bytes": len(a["request_raw"]),
-        "request_sha256": sha256(a["request_raw"]),
-        "status": a["status"],
-        "response_encoding": a["encoding"] or None,
-        "response_raw_bytes": len(a["raw"]) if a["raw"] is not None else None,
-        "response_raw_sha256": sha256(a["raw"]) if a["raw"] is not None else None,
-        "response_sse_sha256": None,
-        "message_id": None,
-        "model": None,
-        "stop_reason": None,
-        "complete": False,
-        "files": files,
-        "errors": a["errors"],
-    }
-    if a["decoded"] is not None and not a["is_stream"]:
-        files["response_body"] = f"{stem}.response.body"
-        (out / files["response_body"]).write_bytes(a["decoded"])
-    if a["is_stream"]:
-        files["response_sse"] = f"{stem}.response.sse"
-        (out / files["response_sse"]).write_bytes(a["decoded"])
-        entry["response_sse_sha256"] = sha256(a["decoded"])
-    if a["events"] is not None:
-        files["response_events"] = f"{stem}.response.events.jsonl"
+def extract_record(record: dict, entry: dict, out: Path) -> None:
+    """Write the files that the index entry of one inference record names."""
+    files = entry["files"]
+    (out / files["request"]).write_bytes(record["request_raw"])
+    dump_json(out / files["request_meta"], request_meta(record["flow"], record["flow_obj"])
+              | {"request_sha256": entry["request_sha256"]})
+    if "response_body" in files:
+        (out / files["response_body"]).write_bytes(record["decoded"])
+    if "response_sse" in files:
+        (out / files["response_sse"]).write_bytes(record["decoded"])
+    if "response_events" in files:
         with open(out / files["response_events"], "w") as f:
-            for name, payload in a["events"]:
+            for name, payload in record["events"]:
                 try:
                     data = json.loads(payload)
                 except ValueError:
                     data = {"_unparsed": payload}
                 f.write(json.dumps({"event": name, "data": data}, ensure_ascii=False) + "\n")
-    message = a["message"]
-    if message is not None:
-        files["message"] = f"{stem}.message.json"
-        dump_json(out / files["message"], message | {
-            "flow": index,
-            "derived_from": {"response_raw_sha256": entry["response_raw_sha256"],
-                             "response_sse_sha256": entry["response_sse_sha256"]},
-        })
-        entry |= {"message_id": message["id"], "model": message["model"], "stop_reason": message["stop_reason"],
-                  "complete": message["complete"]}
-    return entry
+    if "message" in files:
+        (out / files["message"]).write_bytes(message_document(record))
 
 
 def extract(run_dir: Path) -> tuple[list[dict], list[str], Path]:
@@ -123,13 +86,11 @@ def extract(run_dir: Path) -> tuple[list[dict], list[str], Path]:
         shutil.rmtree(out)
     out.mkdir()
     run = analyse_run(run_dir)
-    entries = [extract_record(record, out) for record in run["records"]]
-    chains = [{"id": c["id"], "session_id": c["session_id"], "agent_id": c["agent_id"],
-               "request_class": c["request_class"], "flows": [r["flow"] for r in c["records"]],
-               "steps": [r["step"] for r in c["records"]]} for c in run["chains"]]
-    dump_json(out / "index.json", {"dump_sha256": sha256((run_dir / "flows.mitm").read_bytes()),
-                                   "inference": entries, "chains": chains, "chain_errors": run["chain_errors"]})
-    return entries, run["chain_errors"], out
+    index = build_index(run, sha256((run_dir / "flows.mitm").read_bytes()))
+    for record, entry in zip(run["records"], index["inference"]):
+        extract_record(record, entry, out)
+    dump_json(out / "index.json", index)
+    return index["inference"], run["chain_errors"], out
 
 
 def main(argv=None) -> int:
@@ -146,7 +107,8 @@ def main(argv=None) -> int:
         print(f"! {error}")
     for e in entries:
         print(f"flow {e['flow']}: step={e['step']} chain={e['chain']} position={e['position']} "
-              f"record={e['record']} class={e['chain_key']['request_class']} status={e['status']} "
+              f"record={e['record']} class={e['chain_key']['request_class']} auth={e['auth_kind']} "
+              f"model={e['request_model']} status={e['status']} "
               f"request={e['request_bytes']}b response={e['response_raw_bytes']}b "
               f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
         for error in e["errors"]:

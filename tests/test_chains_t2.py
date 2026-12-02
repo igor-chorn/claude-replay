@@ -55,7 +55,7 @@ def test_two_steps_built_exactly_pass(tmp_path):
         (1, 1, 1, "c1", 1), (2, 2, 2, "c1", 2)]
     assert "position=2 record=2 class=main" in extracted.stdout
     assert index["chains"] == [{"id": "c1", "session_id": "SENTINEL-SESSION", "agent_id": None,
-                                "request_class": "main", "flows": [1, 2], "steps": [1, 2]}]
+                                "request_class": "main", "flows": [1, 2], "records": [1, 2], "steps": [1, 2]}]
     assert index["chain_errors"] == []
 
 

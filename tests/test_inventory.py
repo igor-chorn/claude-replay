@@ -4,7 +4,8 @@ from mitmproxy import flow as mitm_flow
 
 from conftest import load_tool
 from synthetic import (
-    BODY_SENTINEL, NAMED, ROUTINE_LOG, SECRET, USER_ID, good_stream, make_flow, make_run, run_tool, sse,
+    BODY_SENTINEL, NAMED, ROUTINE_LOG, SECRET, USER_ID, good_events, good_stream, make_flow, make_run, read_flows,
+    run_tool, sse, write_flows,
 )
 
 
@@ -173,3 +174,88 @@ def test_classify_and_sanitize_units():
     assert inv.sanitize_path("/a/123e4567-e89b-12d3-a456-426614174000/b?beta=true&limit=1000&q=me@x.y") \
         == "/a/<uuid>/b?beta=true&limit=1000&q=<v>"
     assert inv.parse_sse(b"event: a\r\ndata: 1\r\ndata: 2\r\n\r\n: c\n\ndata: x\n\n") == [("a", "1\n2"), ("message", "x")]
+
+
+# ---- the first lines: auth kind and model -------------------------------------
+
+def first_lines(done):
+    return done.stdout.splitlines()[:3]
+
+
+def test_first_lines_state_auth_and_model(tmp_path):
+    asked = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
+    done = inventory(make_run(tmp_path / "a", good_stream(), manifest_extra=asked))
+    assert done.returncode == 0, done.stdout
+    assert first_lines(done) == [
+        "auth: subscription (from the traffic: oauth x1); asked: subscription",
+        "model asked: claude-test (dev)",
+        "model seen: requests claude-test x1; responses claude-test x1",
+    ]
+
+    # a recording made with the key, asked for by full id
+    run = make_run(tmp_path / "b", good_stream(),
+                   manifest_extra=NAMED | {"auth_requested": "key", "model": "claude-test", "model_role": None})
+    (flow,) = read_flows(run)
+    del flow.request.headers["authorization"]
+    flow.request.headers["x-api-key"] = SECRET
+    write_flows(run, [flow])
+    done = inventory(run)
+    assert done.returncode == 0, done.stdout
+    assert first_lines(done)[:2] == ["auth: key (from the traffic: api_key x1); asked: key",
+                                     "model asked: claude-test"]
+
+
+def test_old_manifests_still_load(tmp_path):
+    # tasks 001-006: neither the auth asked for nor a model
+    old = inventory(make_run(tmp_path / "a", good_stream()))
+    assert old.returncode == 0, old.stdout
+    assert first_lines(old)[:2] == ["auth: subscription (from the traffic: oauth x1); asked: not recorded",
+                                    "model asked: not recorded"]
+    # tasks 007-009: "auth", and "model": null
+    older = inventory(make_run(tmp_path / "b", good_stream(), manifest_extra=NAMED | {"auth": "subscription",
+                                                                                      "model": None}))
+    assert older.returncode == 0, older.stdout
+    assert first_lines(older)[:2] == ["auth: subscription (from the traffic: oauth x1); asked: subscription",
+                                      "model asked: not recorded"]
+    # a recording made by hand
+    manual = make_run(tmp_path / "c", good_stream())
+    (manual / "manifest.json").unlink()
+    done = inventory(manual)
+    assert first_lines(done)[:2] == ["auth: subscription (from the traffic: oauth x1); asked: no manifest",
+                                     "model asked: no manifest"]
+
+
+def test_asked_and_seen_model_differ(tmp_path):
+    asked = NAMED | {"auth_requested": "subscription", "model": "claude-other-1-0", "model_role": "confirm"}
+    done = inventory(make_run(tmp_path, good_stream(), manifest_extra=asked))
+    assert done.returncode == 1
+    assert first_lines(done)[1:] == ["model asked: claude-other-1-0 (confirm)",
+                                     "model seen: requests claude-test x1; responses claude-test x1"]
+    assert "! model asked claude-other-1-0, seen in the inference traffic: claude-test" in done.stdout
+
+
+def test_model_of_the_response_differs_from_the_one_asked(tmp_path):
+    events = good_events()
+    events[0][1]["message"]["model"] = "claude-test-20990101"
+    asked = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
+    done = inventory(make_run(tmp_path, sse(*events), manifest_extra=asked))
+    assert done.returncode == 1
+    assert first_lines(done)[2] == "model seen: requests claude-test x1; responses claude-test-20990101 x1"
+    assert "! model asked claude-test, seen in the inference traffic: claude-test-20990101" in done.stdout
+
+
+def test_asked_and_seen_auth_differ(tmp_path):
+    done = inventory(make_run(tmp_path / "a", good_stream(), manifest_extra=NAMED | {"auth_requested": "key"}))
+    assert done.returncode == 1
+    assert first_lines(done)[0] == "auth: subscription (from the traffic: oauth x1); asked: key"
+    assert "! auth asked key, the traffic shows subscription" in done.stdout
+
+    run = make_run(tmp_path / "b", good_stream())
+    (flow,) = read_flows(run)
+    flow.request.headers["x-api-key"] = SECRET
+    write_flows(run, [flow])
+    done = inventory(run)
+    assert done.returncode == 1
+    assert first_lines(done)[0] == "auth: unknown (from the traffic: unknown x1); asked: not recorded"
+    assert "! the inference requests do not show one known auth kind: unknown x1" in done.stdout
+    assert SECRET not in done.stdout

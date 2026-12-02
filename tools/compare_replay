@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""The replays match the recording: checks D1-D4 and K of docs/PLAN.md on the stored replay responses.
+
+    uv run tools/compare_replay logs/<run-id>        offline, free, repeatable
+
+Reads extract/index.json, the assembled original messages under extract/ and
+the attempts that tools/replay stored under replay/. It never opens the dump
+and sends nothing. Prints the rows and writes logs/<run-id>/compare_replay.json.
+
+Rows for strict attempts (a recording made with the API key, sent as recorded):
+D1.<record>.<attempt> and D2.<record>.<attempt> for every unmutated attempt,
+D3.<record> and D4.<record> once per record, K.<mutation>.<record>.<attempt>
+for every mutation attempt. Adapted attempts (a recording made under the
+subscription, sent with --adapt) get rows of their own, D1a, D2a, D3a, D4a and
+Ka, and are never counted together with strict ones: they are no evidence for
+the strict claim. The first line says how many strict and how many adapted
+rows failed. Exit code 1 if any row is FAIL. Reasons hold counts, names and
+hashes only, never recorded text; compare_replay.json adds the per-attempt
+numbers behind D3 and D4.
+"""
+
+import argparse
+import itertools
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extracted import ExtractError, load_index, load_manifest, read_extract_file  # noqa: E402
+from streams import SAYS_NOTHING, analyse_response, api_error, message_text, sha256  # noqa: E402
+
+INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# The API accepts a request whose text before an echoed thinking block was changed, and says so here (F-053).
+PREFIX_MISMATCH = "anthropic-thinking-prefix-mismatch"
+D3_MIN_ATTEMPTS = 2
+D4_MIN_TEXTS = 2
+
+
+def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
+    """Every stored attempt with its response analysed, ordered by record and attempt."""
+    attempts, problems = [], []
+    for path in sorted((run_dir / "replay").glob("*/*/attempt.json")):
+        where = path.parent.relative_to(run_dir)
+        try:
+            meta = json.loads(path.read_text())
+            changes = meta.get("adaptation_changes") or []
+            entry = {"record": meta["record"], "attempt": meta["attempt"], "mutation": meta["mutation"],
+                     "adaptation": meta.get("adaptation"), "adaptation_steps": [change["step"] for change in changes],
+                     "body_sha256": meta["request"]["body_sha256"], "status": None, "analysis": None,
+                     "errors": [], "transport_error": meta.get("error"),
+                     "age": meta.get("recording_age_seconds"), "header_names": set()}
+            response = meta["response"]
+        except (ValueError, KeyError, TypeError):
+            problems.append(f"{where}: attempt.json is not readable")
+            continue
+        if response is not None:
+            entry["status"] = response["status"]
+            entry["header_names"] = {name.lower() for name, _ in response["headers"]}
+            body_path = path.parent / response["body_file"]
+            raw = body_path.read_bytes() if body_path.is_file() else None
+            if raw is None or sha256(raw) != response["body_sha256"]:
+                entry["errors"].append("response.body is missing or does not match the sha256 in attempt.json")
+            else:
+                headers = {name.lower(): value for name, value in response["headers"]}
+                entry["raw"] = raw
+                entry["analysis"] = analyse_response(response["status"], headers.get("content-type", ""),
+                                                     headers.get("content-encoding", ""), raw)
+        attempts.append(entry)
+    return attempts, problems
+
+
+def load_original(run_dir: Path, entry: dict | None, number: int) -> tuple[dict | None, str | None]:
+    """The recorded side of a record: sha256 of its request body and its assembled message; or why not."""
+    if entry is None:
+        return None, f"record {number} is not in the extract"
+    if not entry["complete"]:
+        return None, f"record {number} has no complete response in the recording"
+    try:
+        message = json.loads(read_extract_file(run_dir, entry, "message", "message_sha256"))
+    except ExtractError as e:
+        return None, f"record {number}: {e}"
+    return {"request_sha256": entry["request_sha256"], "message": message}, None
+
+
+def response_problems(attempt: dict) -> list[str]:
+    """Everything that keeps the response from being an accepted, complete stream (D1)."""
+    if attempt["status"] is None:
+        error = attempt["transport_error"] or {}
+        return [f"no response ({error.get('type', 'unknown error')})"]
+    problems = list(attempt["errors"])
+    if attempt["status"] != 200:
+        error = api_error(attempt.get("raw") or b"")
+        problems.append(f"HTTP {attempt['status']}" + (f", error type {error[0]}" if error else ""))
+    elif attempt["analysis"] is not None:
+        problems += attempt["analysis"]["response_errors"]
+    if attempt["transport_error"]:
+        problems.append(f"the connection ended with {attempt['transport_error'].get('type')}")
+    return problems
+
+
+def mismatch_text(attempt: dict) -> str:
+    return f"{PREFIX_MISMATCH} header {'present' if PREFIX_MISMATCH in attempt['header_names'] else 'absent'}"
+
+
+def input_total(message: dict) -> tuple[int | None, str]:
+    """Total input tokens of a response and its three parts as text; None if a part is missing."""
+    parts = [message["usage"].get(field) for field in INPUT_FIELDS]
+    if not all(isinstance(part, int) and not isinstance(part, bool) for part in parts):
+        return None, "/".join("?" if not isinstance(part, int) else str(part) for part in parts)
+    return sum(parts), "/".join(map(str, parts))
+
+
+def says_nothing(attempt: dict) -> str | None:
+    if attempt["status"] not in SAYS_NOTHING:
+        return None
+    error = api_error(attempt.get("raw") or b"")
+    return (f"HTTP {attempt['status']}" + (f", error type {error[0]}" if error else "")
+            + ": the API did not process the request, the attempt says nothing")
+
+
+def age_text(attempt: dict) -> str:
+    age = attempt["age"]
+    if age is None:
+        return "age of the recording not stored"
+    if age < 0:
+        return f"recording {age} s old"
+    return f"recording {age} s old ({age // 3600} h {age % 3600 // 60:02d} min)"
+
+
+def adapted_text(attempt: dict) -> str:
+    if not attempt["adaptation"]:
+        return ""
+    return f"; adapted: {attempt['adaptation']} ({', '.join(attempt['adaptation_steps']) or 'no step stored'})"
+
+
+def check_d1(original: dict, attempt: dict) -> tuple[str, str]:
+    """Sufficient: the API accepted the replayed request and answered with a complete stream."""
+    if says_nothing(attempt):
+        return "SKIP", says_nothing(attempt)
+    problems = response_problems(attempt)
+    if attempt["body_sha256"] != original["request_sha256"]:
+        problems.insert(0, "the body sent is not the recorded request body")
+    if PREFIX_MISMATCH in attempt["header_names"]:
+        problems.append(f"the response has the header {PREFIX_MISMATCH}: the API found the text before a "
+                        f"thinking block changed")
+    if problems:
+        return "FAIL", "; ".join(problems)
+    events = attempt["analysis"]["events"]
+    return "PASS", (f"HTTP 200, stream of {len(events)} events runs to message_stop, no error event, only known "
+                    f"types, no {PREFIX_MISMATCH} header; body sent is the recorded request "
+                    f"(sha256 {attempt['body_sha256'][:12]})")
+
+
+def check_d2(original: dict, replayed: dict) -> tuple[str, str]:
+    """Sufficient: the API counted as many input tokens for the replay as for the original."""
+    (before, before_parts), (after, after_parts) = input_total(original), input_total(replayed)
+    split = f"input/cache_creation/cache_read: original {before_parts}, replay {after_parts}"
+    if before is None or after is None:
+        return "FAIL", f"a usage field is missing; {split}"
+    if before != after:
+        return "FAIL", f"total input tokens differ: original {before}, replay {after}; {split}"
+    return "PASS", f"total input tokens {after} in both; {split}"
+
+
+def decision(message: dict) -> dict:
+    return {"stop_reason": message["stop_reason"],
+            "block_types": sorted({b.get("type") for b in message["content"]} - {"thinking"}),
+            "tool_calls": [(b.get("name"), b.get("input")) for b in message["content"] if b.get("type") == "tool_use"]}
+
+
+def decision_text(found: dict, recorded: dict | None = None) -> str:
+    names = [name for name, _ in found["tool_calls"]]
+    calls = f"tool {', '.join(map(str, names))}" if names else "no tool call"
+    if recorded is not None and names and names == [name for name, _ in recorded["tool_calls"]] \
+            and found["tool_calls"] != recorded["tool_calls"]:
+        calls += " with other input"
+    return f"stop_reason {found['stop_reason']}, block types {found['block_types']}, {calls}"
+
+
+def check_d3(original: dict, replays: list[tuple[int, dict]]) -> tuple[str, str, list[dict]]:
+    """Sufficient: more than half of the complete replays decide as recorded (stop reason, block
+    types apart from thinking, tool calls). `replays` holds (attempt number, message)."""
+    recorded = decision(original)
+
+    def thinking(message):
+        return any(b.get("type") == "thinking" for b in message["content"])
+
+    details = [{"attempt": number, "same_decision": decision(message) == recorded,
+                "stop_reason": message["stop_reason"], "block_types": decision(message)["block_types"],
+                "tool_names": [name for name, _ in decision(message)["tool_calls"]],
+                "thinking_block": thinking(message), "text_characters": len(message_text(message))}
+               for number, message in replays]
+    if len(replays) < D3_MIN_ATTEMPTS:
+        return "SKIP", f"{len(replays)} complete attempt(s), {D3_MIN_ATTEMPTS} needed", details
+    same = sum(detail["same_decision"] for detail in details)
+    deviating = "; ".join(f"attempt {number} deviates: {decision_text(decision(message), recorded)}"
+                          for number, message in replays if decision(message) != recorded)
+    reason = (f"{same} of {len(replays)} complete attempts reproduce the recorded decision "
+              f"({decision_text(recorded)})" + (f"; {deviating}" if deviating else "")
+              + f"; thinking block: original {'yes' if thinking(original) else 'no'}, replays "
+              + ", ".join(f"{number}: {'yes' if thinking(message) else 'no'}" for number, message in replays))
+    return ("PASS" if 2 * same > len(replays) else "FAIL"), reason, details
+
+
+def words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
+def jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if a | b else 1.0
+
+
+def check_d4(original: dict, replays: list[tuple[int, dict]]) -> tuple[str, str, dict]:
+    """Sufficient, coarse: the original answer is not unlike the replays that have a text answer.
+
+    (a) median similarity original-replay >= half the lowest similarity replay-replay;
+    (b) original length within [half the shortest, twice the longest] replay.
+    """
+    with_text = [(number, message_text(message)) for number, message in replays if message_text(message)]
+    left_out = [number for number, message in replays if not message_text(message)]
+    out = (f"{len(left_out)} complete attempt(s) without text left out"
+           + (f" ({', '.join(map(str, left_out))})" if left_out else ""))
+    details = {"attempts_with_text": [number for number, _ in with_text], "attempts_left_out": left_out}
+    if len(with_text) < D4_MIN_TEXTS:
+        return "SKIP", f"{len(with_text)} attempt(s) with a text answer, {D4_MIN_TEXTS} needed; {out}", details
+    text = message_text(original)
+    texts = [t for _, t in with_text]
+    to_original = [jaccard(words(text), words(t)) for t in texts]
+    between = [jaccard(words(a), words(b)) for a, b in itertools.combinations(texts, 2)]
+    median, lowest = statistics.median(to_original), min(between)
+    lengths = [len(t) for t in texts]
+    similar, tight = median >= lowest / 2, median >= lowest
+    sized = min(lengths) / 2 <= len(text) <= 2 * max(lengths)
+    details |= {"original_characters": len(text), "replay_characters": lengths,
+                "similarity_original_replay": to_original, "similarity_replay_replay": between,
+                "median_original_replay": median, "lowest_replay_replay": lowest,
+                "a": similar, "a_tight": tight, "b": sized}
+
+    def listed(values):
+        return ", ".join(f"{value:.3f}" for value in values)
+
+    reason = (f"{len(with_text)} replays with text, {out}; (a) median word-set similarity original-replay "
+              f"{median:.3f} {'>=' if similar else '<'} {lowest / 2:.3f}, half the lowest replay-replay {lowest:.3f}; "
+              f"tight (a): {'yes' if tight else 'no'} (original-replay {listed(to_original)}; "
+              f"replay-replay {listed(between)}); (b) original length {len(text)} "
+              f"{'inside' if sized else 'outside'} [{min(lengths) / 2:g}, {2 * max(lengths)}] "
+              f"(replays {', '.join(map(str, lengths))} characters)")
+    return ("PASS" if similar and sized else "FAIL"), reason, details
+
+
+def check_k(original: dict, attempt: dict) -> tuple[str, str]:
+    """Control: the API must notice a damaged request — reject it, or count other input tokens."""
+    if attempt["body_sha256"] == original["request_sha256"]:
+        return "FAIL", "the body sent equals the recorded request body: nothing was damaged"
+    if attempt["status"] is None:
+        return "SKIP", f"no response ({(attempt['transport_error'] or {}).get('type', 'unknown error')})"
+    if attempt["errors"]:
+        return "FAIL", "; ".join(attempt["errors"])
+    if says_nothing(attempt):
+        return "SKIP", says_nothing(attempt)
+    if attempt["status"] != 200:
+        error = api_error(attempt["raw"])
+        return "PASS", f"rejected: HTTP {attempt['status']}" + (f", error type {error[0]}" if error else "")
+    message = attempt["analysis"]["message"]
+    if message is not None and message["error"]:
+        return "PASS", f"rejected: error event of type {message['error']!r} in the stream"
+    problems = response_problems(attempt)
+    if problems:
+        return "FAIL", "neither a rejection nor a complete stream: " + "; ".join(problems)
+    (before, before_parts), (after, after_parts) = input_total(original["message"]), input_total(message)
+    if before is None or after is None:
+        return "FAIL", f"a usage field is missing: original {before_parts}, replay {after_parts}"
+    if before == after:
+        return "FAIL", f"accepted with the same total input tokens ({after}) as the undamaged request"
+    return "PASS", f"accepted, total input tokens differ: original {before}, damaged {after}"
+
+
+def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str]) -> list[dict]:
+    """The rows. Strict and adapted attempts of a record are judged apart, under ids with and without "a"."""
+    entries = {entry["record"]: entry for entry in index["inference"]}
+    rows = [{"id": f"replay.{n}", "status": "FAIL", "reason": problem, "record": None, "attempt": None,
+             "adapted": False} for n, problem in enumerate(problems, start=1)]
+
+    def row(check_id, attempt, result):
+        rows.append({"id": f"{check_id}.{attempt['record']}.{attempt['attempt']}", "status": result[0],
+                     "reason": result[1], "record": attempt["record"], "attempt": attempt["attempt"],
+                     "mutation": attempt["mutation"], "adapted": bool(attempt["adaptation"]),
+                     "adaptation": attempt["adaptation"], "recording_age_seconds": attempt["age"]})
+
+    def record_row(check_id, number, adapted, result):
+        rows.append({"id": f"{check_id}.{number}", "status": result[0], "reason": result[1], "record": number,
+                     "attempt": None, "mutation": None, "adapted": adapted, "details": result[2]})
+
+    for number in sorted({attempt["record"] for attempt in attempts}):
+        original, why = load_original(run_dir, entries.get(number), number)
+        for adapted, a in ((False, ""), (True, "a")):
+            mine = [x for x in attempts if x["record"] == number and bool(x["adaptation"]) == adapted]
+            if original is None:
+                for attempt in mine:
+                    row(f"K{a}.{attempt['mutation']}" if attempt["mutation"] else f"D1{a}", attempt, ("FAIL", why))
+                continue
+            complete = []
+            for attempt in (x for x in mine if not x["mutation"]):
+                status, reason = check_d1(original, attempt)
+                row(f"D1{a}", attempt, (status, f"{reason}{adapted_text(attempt)}; {age_text(attempt)}"))
+                if status != "PASS":
+                    row(f"D2{a}", attempt, ("SKIP", "no accepted, complete response (see D1)"))
+                    continue
+                replayed = attempt["analysis"]["message"]
+                complete.append((attempt["attempt"], replayed))
+                row(f"D2{a}", attempt, check_d2(original["message"], replayed))
+            if any(not x["mutation"] for x in mine):
+                record_row(f"D3{a}", number, adapted, check_d3(original["message"], complete))
+                record_row(f"D4{a}", number, adapted, check_d4(original["message"], complete))
+            for attempt in (x for x in mine if x["mutation"]):
+                status, reason = check_k(original, attempt)
+                if attempt["status"] is not None:
+                    reason += f"; {mismatch_text(attempt)}"
+                row(f"K{a}.{attempt['mutation']}", attempt,
+                    (status, f"{reason}{adapted_text(attempt)}; {age_text(attempt)}"))
+    return rows
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("run_dir", type=Path)
+    args = ap.parse_args(argv)
+    run_dir = args.run_dir
+    try:
+        index, index_sha256 = load_index(run_dir)
+    except ExtractError as e:
+        print(f"compare_replay: {e}", file=sys.stderr)
+        return 2
+    attempts, problems = load_attempts(run_dir)
+    if not attempts and not problems:
+        print(f"compare_replay: no stored attempt under {run_dir / 'replay'}", file=sys.stderr)
+        return 2
+    rows = compare(run_dir, index, attempts, problems)
+
+    def summary(adapted):
+        mine = [r for r in rows if r["adapted"] == adapted]
+        return {"rows": len(mine), "failed": sum(r["status"] == "FAIL" for r in mine)}
+
+    strict, adapted = summary(False), summary(True)
+    manifest = load_manifest(run_dir) or {}
+    (run_dir / "compare_replay.json").write_text(json.dumps(
+        {"run_id": manifest.get("run_id"), "index_sha256": index_sha256, "strict": strict, "adapted": adapted,
+         "checks": rows}, indent=2) + "\n")
+    print(f"strict: {strict['rows']} row(s), {strict['failed']} FAIL; "
+          f"adapted: {adapted['rows']} row(s), {adapted['failed']} FAIL")
+    width = max(len(r["id"]) for r in rows)
+    for r in rows:
+        print(f"{r['id']:<{width}} {r['status']:<4} {r['reason']}")
+    return 1 if any(r["status"] == "FAIL" for r in rows) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

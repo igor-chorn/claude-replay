@@ -144,8 +144,134 @@ def test_verify_needs_extract_and_notices_a_stale_one(tmp_path):
     flow.response.raw_content = gzip.compress(good_stream().replace(b"Hel", b"HEL"))
     write_flows(run, [flow])
     rows, out = statuses(run, expect_exit=1)
-    assert rows["T1"] == "FAIL" and "extract no longer matches the dump (response" in out
+    assert rows["T1"] == "FAIL" and "extract index no longer matches the dump (dump_sha256)" in out
+    assert "flow 1: extract no longer matches the dump (message_sha256, response_raw_bytes, response_raw_sha256, " \
+           "response_sse_sha256, file 001.response.sse, file 001.message.json)" in out
     assert rows["T3.1"] == "FAIL"
+
+
+def index_of(run):
+    path = run / "extract" / "index.json"
+    return path, json.loads(path.read_text())
+
+
+def test_index_is_the_interface_for_the_later_stages(tmp_path):
+    """format_version, and per record everything replay and compare_replay need without the dump."""
+    run = good_run(tmp_path)
+    (flow,) = read_flows(run)
+    flow.request.headers["anthropic-beta"] = "beta-one-2026-01-01,beta-two-2026-02-02"
+    write_flows(run, [flow])
+    assert run_tool("extract", run).returncode == 0
+    path, index = index_of(run)
+    assert index["format_version"] == 1
+    assert index["dump_sha256"] == hashlib.sha256((run / "flows.mitm").read_bytes()).hexdigest()
+    (entry,) = index["inference"]
+    assert (entry["method"], entry["path"]) == ("POST", "/v1/messages?beta=true")
+    assert entry["replay_headers"] == [["content-type", "application/json"], ["anthropic-version", "2023-06-01"],
+                                       ["anthropic-beta", "beta-one-2026-01-01,beta-two-2026-02-02"]]
+    assert entry["auth_kind"] == "oauth" and entry["request_model"] == "claude-test" and entry["model"] == "claude-test"
+    assert (entry["record"], entry["chain"], entry["position"], entry["complete"]) == (1, "c1", 1, True)
+    assert entry["request_timestamp"] == flow.request.timestamp_start
+    out = run / "extract"
+    for name, key in (("request", "request_sha256"), ("response_sse", "response_sse_sha256"),
+                      ("message", "message_sha256")):
+        assert hashlib.sha256((out / entry["files"][name]).read_bytes()).hexdigest() == entry[key]
+    assert index["chains"] == [{"id": "c1", "session_id": "SENTINEL-SESSION", "agent_id": None,
+                                "request_class": "main", "flows": [1], "records": [1], "steps": [1]}]
+    # no credential in the interface, only its kind
+    assert SECRET.encode() not in path.read_bytes()
+
+
+@pytest.mark.parametrize("headers, kind", [
+    ({"x-api-key": SECRET}, "api_key"),
+    ({"authorization": SECRET}, "oauth"),
+    ({"x-api-key": SECRET, "authorization": SECRET}, "unknown"),
+    ({}, "unknown"),
+])
+def test_index_names_the_auth_kind_of_each_record(tmp_path, headers, kind):
+    run = good_run(tmp_path)
+    (flow,) = read_flows(run)
+    del flow.request.headers["authorization"]
+    for name, value in headers.items():
+        flow.request.headers[name] = value
+    write_flows(run, [flow])
+    run_tool("extract", run)
+    assert index_of(run)[1]["inference"][0]["auth_kind"] == kind
+
+
+def test_verify_names_the_index_it_judged(tmp_path):
+    run = good_run(tmp_path)
+    run_tool("extract", run)
+    statuses(run, expect_exit=0)
+    path, _ = index_of(run)
+    stored = json.loads((run / "verify.json").read_text())
+    assert stored["index_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert sorted({c["id"].split(".")[0] for c in stored["checks"]}) == ["P1", "P2", "T1", "T2", "T3"]
+
+    path.unlink()
+    statuses(run, expect_exit=1)
+    assert json.loads((run / "verify.json").read_text())["index_sha256"] is None
+
+
+@pytest.mark.parametrize("field, value", [
+    ("path", "/v1/messages"),
+    ("method", "PUT"),
+    ("replay_headers", [["content-type", "application/json"], ["anthropic-version", "2099-01-01"]]),
+    ("auth_kind", "api_key"),
+    ("request_model", "claude-other"),
+    ("record", 2),
+    ("complete", False),
+    ("request_timestamp", 1.0),
+])
+def test_t1_fails_when_an_index_field_is_not_what_the_dump_gives(tmp_path, field, value):
+    run = good_run(tmp_path)
+    run_tool("extract", run)
+    path, index = index_of(run)
+    index["inference"][0][field] = value
+    path.write_text(json.dumps(index))
+    rows, out = statuses(run, expect_exit=1)
+    assert rows["T1"] == "FAIL" and f"flow 1: extract no longer matches the dump ({field})" in out
+    # the result still names the index it judged, so nothing downstream takes it for a passed one
+    assert json.loads((run / "verify.json").read_text())["index_sha256"] == \
+        hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_t1_fails_on_changed_extract_files_and_chains(tmp_path):
+    run = good_run(tmp_path)
+    run_tool("extract", run)
+    message = run / "extract" / "001.message.json"
+    message.write_text(message.read_text().replace("Hello", "Hullo"))
+    rows, out = statuses(run, expect_exit=1)
+    assert rows["T1"] == "FAIL" and "flow 1: extract no longer matches the dump (file 001.message.json)" in out
+
+    run_tool("extract", run)
+    (run / "extract" / "001.request.json").write_bytes(b"{}")
+    _, out = statuses(run, expect_exit=1)
+    assert "flow 1: extract no longer matches the dump (file 001.request.json)" in out
+
+    run_tool("extract", run)
+    path, index = index_of(run)
+    index["chains"][0]["records"] = [1, 2]
+    path.write_text(json.dumps(index))
+    _, out = statuses(run, expect_exit=1)
+    assert "extract index no longer matches the dump (chains)" in out
+
+
+@pytest.mark.parametrize("version, complaint", [
+    (None, "has format_version None, this tool reads 1: run tools/extract again"),
+    (2, "has format_version 2, this tool reads 1"),
+])
+def test_t1_fails_on_an_index_of_another_format(tmp_path, version, complaint):
+    run = good_run(tmp_path)
+    run_tool("extract", run)
+    path, index = index_of(run)
+    if version is None:
+        del index["format_version"]
+    else:
+        index["format_version"] = version
+    path.write_text(json.dumps(index))
+    rows, out = statuses(run, expect_exit=1)
+    assert rows["T1"] == "FAIL" and complaint in out
 
 
 # Offline part of check K: each mutation of a good run must turn at least one check to FAIL,

@@ -4,9 +4,11 @@
     uv run tools/inventory logs/<run-id>
 
 Reads flows.mitm (requests and responses), mitmdump.log, manifest.json and the
-saved CLI output. Prints structure only: no header values outside the
-safelist, no bodies. Exit code 1 if anything is unknown, missing or
-inconsistent (see "Problems" at the end).
+saved CLI output. The first lines state the auth kind seen in the traffic and
+the model: the one asked for and the ones seen in the inference requests and
+responses. Prints structure only: no header values outside the safelist, no
+bodies. Exit code 1 if anything is unknown, missing or inconsistent (see
+"Problems" at the end).
 """
 
 import argparse
@@ -20,8 +22,11 @@ from mitmproxy import http
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rundata import (  # noqa: E402
     KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, MUST_COMPLETE, SAFE_HEADER_VALUES, USAGE_FIELDS, UUID_RE,
-    classify, decompress, load_flows, parse_sse, read_cli, read_proxy_log, sanitize_path, usage_numbers,
+    auth_kind_of, classify, decompress, load_flows, parse_sse, read_cli, read_proxy_log, sanitize_path, usage_numbers,
 )
+
+# auth kind in the traffic -> the --auth value of tools/run_case that gives it
+AUTH_NAMES = {"oauth": "subscription", "api_key": "key"}
 
 
 def summarize_sse(data: bytes, problems: list[str], label: str) -> dict:
@@ -118,6 +123,35 @@ def yesno(value: bool) -> str:
     return "yes" if value else "no"
 
 
+def auth_and_model(manifest: dict | None, inference: list[dict], problems: list[str]) -> list[str]:
+    """The first lines of the output: auth kind from the traffic, model asked for and models seen."""
+    kinds = collections.Counter(e["auth_kind"] for e in inference)
+    if len(kinds) == 1 and next(iter(kinds)) in AUTH_NAMES:
+        seen_auth = AUTH_NAMES[next(iter(kinds))]
+    else:
+        seen_auth = "unknown"
+        problems.append("the inference requests do not show one known auth kind: " + fmt_counter(kinds))
+    if manifest is None:
+        asked_auth, asked_model, role = "no manifest", "no manifest", None
+    else:
+        # "auth": manifests of tasks 007-009; none at all before that
+        asked_auth = manifest.get("auth_requested", manifest.get("auth")) or "not recorded"
+        asked_model, role = manifest.get("model") or "not recorded", manifest.get("model_role")
+        if asked_auth in AUTH_NAMES.values() and asked_auth != seen_auth:
+            problems.append(f"auth asked {asked_auth}, the traffic shows {seen_auth}")
+    in_requests = collections.Counter(e["request"]["model"] for e in inference if e["request"])
+    in_responses = collections.Counter(e["response"]["model"] for e in inference if e["response"])
+    known = manifest is not None and manifest.get("model")
+    other = sorted({str(model) for model in (*in_requests, *in_responses) if model != asked_model})
+    if known and other:
+        problems.append(f"model asked {asked_model}, seen in the inference traffic: {', '.join(other)}")
+    return [
+        f"auth: {seen_auth} (from the traffic: {fmt_counter(kinds)}); asked: {asked_auth}",
+        f"model asked: {asked_model}" + (f" ({role})" if role else ""),
+        f"model seen: requests {fmt_counter(in_requests)}; responses {fmt_counter(in_responses)}",
+    ]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run_dir", type=Path)
@@ -130,27 +164,28 @@ def main(argv=None) -> int:
 
     problems: list[str] = []
     notes: list[str] = []
+    run_lines: list[str] = []
     manifest_path = run_dir / "manifest.json"
-    if manifest_path.is_file():
-        m = json.loads(manifest_path.read_text())
-        print("== Run ==")
-        print(f"run id: {m.get('run_id')}   model flag: {m.get('model')}   "
-              f"profile: {m.get('profile', 'as-is (manifest without profile)')}")
+    m = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
+    if m is not None:
+        run_lines.append("== Run ==")
+        run_lines.append(f"run id: {m.get('run_id')}   model flag: {m.get('model')}   "
+                         f"profile: {m.get('profile', 'as-is (manifest without profile)')}")
         if "adhoc" in m:
-            print(f"category: {m['category']}   scenario: {m['scenario']}   "
-                  f"cases: {' '.join(m['cases']) if m['cases'] else None}   adhoc: {m['adhoc']}   "
-                  f"prompts: {len(m['prompts'])}")
+            run_lines.append(f"category: {m['category']}   scenario: {m['scenario']}   "
+                             f"cases: {' '.join(m['cases']) if m['cases'] else None}   adhoc: {m['adhoc']}   "
+                             f"prompts: {len(m['prompts'])}")
             # "cases_file" + "cases_file_sha256": manifests written before task 005
             files = m["cases_files"] if "cases_files" in m else [{"file": m["cases_file"], "sha256": m["cases_file_sha256"]}]
             for entry in files or []:
-                print(f"cases file: {entry['file']}   sha256: {entry['sha256']}")
+                run_lines.append(f"cases file: {entry['file']}   sha256: {entry['sha256']}")
         else:
             # recordings made before cases/*.toml existed carry a free-text label
-            print(f"label (manifest without cases file): {m.get('case')}")
-        print(f"claude code: {m.get('claude_code_version')}   mitmproxy: {m.get('mitmproxy_version')}")
-        print(f"auth kind: {m.get('auth_kind')}   started: {m.get('started_at')}   ended: {m.get('ended_at')}")
-        print("steps: " + ", ".join(f"{s.get('n')}:exit={s.get('exit_code')}" for s in m.get("steps", [])))
-        print(f"claude env names: {' '.join(m.get('claude_env_names', []))}")
+            run_lines.append(f"label (manifest without cases file): {m.get('case')}")
+        run_lines.append(f"claude code: {m.get('claude_code_version')}   mitmproxy: {m.get('mitmproxy_version')}")
+        run_lines.append(f"auth kind: {m.get('auth_kind')}   started: {m.get('started_at')}   ended: {m.get('ended_at')}")
+        run_lines.append("steps: " + ", ".join(f"{s.get('n')}:exit={s.get('exit_code')}" for s in m.get("steps", [])))
+        run_lines.append(f"claude env names: {' '.join(m.get('claude_env_names', []))}")
         if m.get("error"):
             problems.append(f"manifest records an error: {m['error']}")
     else:
@@ -204,6 +239,7 @@ def main(argv=None) -> int:
             entry = {"idx": idx, "request": summarize_request(req_body, problems, label), "response": None,
                      "status": resp.status_code if resp is not None else None,
                      "request_class": req.headers.get("x-claude-code-request-class", "-"),
+                     "auth_kind": auth_kind_of(req.headers.keys()),
                      "content_encoding": body_encoding or "-"}
             if resp is not None:
                 decoded = None
@@ -234,6 +270,9 @@ def main(argv=None) -> int:
                         "usage_start": usage, "usage": usage,
                     }
             inference.append(entry)
+
+    for line in (*auth_and_model(m, inference, problems), *run_lines):
+        print(line)
 
     print(f"\n== Flows ({len(rows)}) ==")
     print("  # class           method host path status req_bytes resp_content_type resp_encoding resp_bytes seconds")

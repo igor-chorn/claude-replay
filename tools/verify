@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Checks P1, P2, T1, T2 and T3 of docs/PLAN.md on one run directory.
+"""The recording is consistent: checks P1, P2, T1, T2 and T3 of docs/PLAN.md on one run directory.
 
     uv run tools/extract logs/<run-id>
     uv run tools/verify logs/<run-id>
+
+Judges the recording only; nothing here looks at replays (that is tools/compare_replay).
 
 Rows: P1 and T1 for the run, P2.<step> and T3.<step> for every step,
 T2.0 for the first record of every chain (rule R0; R5 and the data_flow part
@@ -10,7 +12,9 @@ of R0 apply only to a chain whose requests carry data_flow), T2.<n> for every pa
 consecutive records of a chain. Each row is PASS,
 FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
 per difference that no allow-list rule covers. The same goes to
-logs/<run-id>/verify.json. Exit code 1 if any row is FAIL.
+logs/<run-id>/verify.json, together with the sha256 of the extract/index.json
+that T1 compared with the dump: tools/replay sends only from an extract that
+this result names and that has no FAIL. Exit code 1 if any row is FAIL.
 Reasons hold counts, names, JSON paths and hashes only, never recorded text.
 """
 
@@ -23,13 +27,16 @@ from pathlib import Path
 from mitmproxy import http
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extracted import ExtractError, load_index, load_manifest  # noqa: E402
 from rundata import (  # noqa: E402
-    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, chain_start_problems, compare_pair, data_flow_count, flow_class,
-    load_manifest,
-    message_text, read_proxy_log, sanitize_path, sha256, usage_numbers,
+    CLEAN_REMOVES, USAGE_FIELDS, analyse_run, build_index, chain_start_problems, compare_pair, data_flow_count,
+    flow_class, message_text, read_proxy_log, sanitize_path, sha256, usage_numbers,
 )
 
 MAX_LINES = 40  # differences printed per pair; verify.json always has all of them
+# extract files that the later stages read, with the index key that holds their sha256
+EXTRACT_FILES = (("request", "request_sha256"), ("response_sse", "response_sse_sha256"),
+                 ("message", "message_sha256"))
 
 
 def check_p1(run_dir: Path, flows: list, manifest: dict | None) -> tuple[str, str]:
@@ -113,40 +120,46 @@ def check_p2(step: int, cli: dict, cli_problems: list[str], records: list[dict])
                     f"{at_start} of {len(cli_ids)} (informational)")
 
 
-def check_t1(run_dir: Path, records: list[dict]) -> tuple[str, str]:
-    """Exact: bodies are in the dump, decode and parse fully, and extract's hashes still describe them."""
+def check_t1(run_dir: Path, run: dict) -> tuple[str, str, str | None]:
+    """Exact: bodies are in the dump, decode and parse fully, and the extract is what the dump gives.
+
+    Also returns the sha256 of the extract/index.json that was judged (None if there is none)."""
+    records = run["records"]
     if not records:
-        return "FAIL", "no inference flow in the dump"
+        return "FAIL", "no inference flow in the dump", None
     failures = [f"flow {record['flow']}: {error}" for record in records for error in record["errors"]]
 
-    index_path = run_dir / "extract" / "index.json"
-    if not index_path.is_file():
-        failures.append("extract/index.json is missing: run tools/extract first")
+    index_sha256 = None
+    try:
+        stored, index_sha256 = load_index(run_dir)
+    except ExtractError as e:
+        failures.append(str(e))
     else:
-        entries = {e["flow"]: e for e in json.loads(index_path.read_text())["inference"]}
+        expected = build_index(run, sha256((run_dir / "flows.mitm").read_bytes()))
+        top = sorted(key for key in {*stored, *expected} - {"inference"} if stored.get(key) != expected.get(key))
+        if top:
+            failures.append(f"extract index no longer matches the dump ({', '.join(top)})")
+        entries = {entry.get("flow"): entry for entry in stored.get("inference", [])}
         if set(entries) != {record["flow"] for record in records}:
             failures.append("extract index lists other inference flows than the dump")
-        for record in records:
-            entry = entries.get(record["flow"])
-            if entry is None:
+        for entry in expected["inference"]:
+            found = entries.get(entry["flow"])
+            if found is None:
                 continue
-            stale = []
-            if entry["request_sha256"] != sha256(record["request_raw"]):
-                stale.append("request")
-            if record["raw"] is not None and entry["response_raw_sha256"] != sha256(record["raw"]):
-                stale.append("response")
-            for key, expected in (("request", entry["request_sha256"]), ("response_sse", entry["response_sse_sha256"])):
-                path = run_dir / "extract" / entry["files"].get(key, "missing")
-                if expected and (not path.is_file() or sha256(path.read_bytes()) != expected):
+            stale = sorted(key for key in {*found, *entry} if found.get(key) != entry.get(key))
+            for name, sha_key in EXTRACT_FILES:
+                path = run_dir / "extract" / entry["files"].get(name, "missing")
+                if entry[sha_key] and (not path.is_file() or sha256(path.read_bytes()) != entry[sha_key]):
                     stale.append(f"file {path.name}")
             if stale:
-                failures.append(f"flow {record['flow']}: extract no longer matches the dump ({', '.join(stale)})")
+                failures.append(f"flow {entry['flow']}: extract no longer matches the dump ({', '.join(stale)})")
     if failures:
-        return "FAIL", "; ".join(failures)
+        return "FAIL", "; ".join(failures), index_sha256
     encodings = collections.Counter(record["encoding"] or "identity" for record in records)
     return "PASS", (f"{len(records)} inference flow(s): request JSON and response stream present, "
                     f"decoded ({', '.join(sorted(encodings))}) and parsed to message_stop, only known types, "
-                    f"every flow belongs to a step, extract hashes match the dump")
+                    f"every flow belongs to a step, extract index and files match the dump "
+                    f"(index sha256 {index_sha256[:12]})"), index_sha256
 
 
 def check_t3(step: int, cli: dict, records: list[dict]) -> tuple[str, str]:
@@ -240,7 +253,8 @@ def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
     return rows
 
 
-def verify(run_dir: Path) -> list[dict]:
+def verify(run_dir: Path) -> tuple[list[dict], str | None]:
+    """The rows, and the sha256 of the extract/index.json they were computed against."""
     run = analyse_run(run_dir)
     records, cli = run["records"], run["cli"]
     steps = sorted({*cli["steps"], *(s["n"] for s in (run["manifest"] or {}).get("steps", [])),
@@ -252,10 +266,11 @@ def verify(run_dir: Path) -> list[dict]:
 
     rows = [row("P1", check_p1(run_dir, run["flows"], run["manifest"]))]
     rows += [row(f"P2.{step}", check_p2(step, cli, run["cli_problems"], in_step[step])) for step in steps]
-    rows.append(row("T1", check_t1(run_dir, records)))
+    *t1, index_sha256 = check_t1(run_dir, run)
+    rows.append(row("T1", t1))
     rows += check_t2(run["chains"], run["chain_errors"])
     rows += [row(f"T3.{step}", check_t3(step, cli, in_step[step])) for step in steps]
-    return rows
+    return rows, index_sha256
 
 
 def main(argv=None) -> int:
@@ -265,10 +280,12 @@ def main(argv=None) -> int:
     if not (args.run_dir / "flows.mitm").is_file():
         print(f"verify: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
         return 2
-    checks = verify(args.run_dir)
+    checks, index_sha256 = verify(args.run_dir)
     manifest = load_manifest(args.run_dir) or {}
+    # index_sha256 ties this result to one extract: tools/replay sends only from that very index.json
     (args.run_dir / "verify.json").write_text(json.dumps(
-        {"run_id": manifest.get("run_id"), "profile": manifest.get("profile"), "checks": checks}, indent=2) + "\n")
+        {"run_id": manifest.get("run_id"), "profile": manifest.get("profile"), "index_sha256": index_sha256,
+         "checks": checks}, indent=2) + "\n")
     for check in checks:
         print(f"{check['id']:<5} {check['status']:<4} {check['reason']}")
         uncovered = [d for d in check.get("details", []) if d["rule"] is None]
