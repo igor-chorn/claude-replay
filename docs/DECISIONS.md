@@ -2,6 +2,33 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-02 (after report 013)
+
+- **A premise of the project is corrected.** Until now the plan assumed that
+  every inference request carries the whole conversation. Inside a tool loop
+  it does not: Claude Code continues a server-side thread and sends only the
+  new messages (F-067). The log is still complete — the conversation can be
+  rebuilt from it and Claude Code's own next full request confirms the
+  rebuild (F-068) — but a `continue` record alone is not a replayable unit.
+- **R6 and R7 are accepted** as proposed (report 013, questions 1 and 2);
+  wording in `docs/PLAN.md`. R7 is the general form of the rule category A
+  was checked by. Reason: T2 keeps its meaning — the log predicts every
+  request — for both kinds of request.
+- **T4 is added**: tool results in requests equal the CLI's `user` events
+  (the implementing agent's suggestion; 14 of 14 in F-072). Reason: tool
+  output is the one part of a request that neither the model nor Claude
+  Code's prompt produces; it deserves a second source.
+- **How a `continue` record is replayed is not decided yet** (question 3).
+  First the facts, in task 014: does Claude Code continue threads under the
+  API key, and what does the API answer to a `continue` request sent again.
+  The planning chat's leaning, to be confirmed by the owner: the rebuilt full
+  request is the real test of "the log is sufficient", because everything in
+  it comes from the log; a `continue` request sent as recorded tests the
+  server's memory.
+- **`truncate-tool-result` waits for that decision** (question 4).
+- **Fixture files are removed from the scratch directory after the last
+  listing** unless asked to keep them. Reason: 17 MB per run in `/tmp`.
+
 ## 2026-12-02 (after report 012; category C opened)
 
 - **Category A is closed.** Both gate items met on Claude Code 2.1.333

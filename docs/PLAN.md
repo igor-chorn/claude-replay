@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-02 (category A closed, category C opened).
+Owner of this file: planning chat. Last updated: 2026-12-02 (after report 013).
 
 ## Goal
 
@@ -21,8 +21,9 @@ from run to run), so most checks below are deterministic.
 | P1 | Complete | Every host and path in the recording is classified; no unknowns; no TLS handshake failures (a client that rejected our CA is traffic we did not see); flows without a response only in class `telemetry` (F-014) | no |
 | P2 | Complete | The set of assistant `message.id`s in the CLI `stream-json` output equals the set of message ids in the logged inference responses, in both directions; the usage in the CLI `result` event equals the final usage summed over those responses, field by field. Per-message usage in the CLI equals `message_start` usage, not final usage (F-010) — informational | no |
 | T1 | Exact | Request bodies and SSE streams are in the mitmproxy dump as raw bytes, as received (the stream may be gzip, F-008); each stream decompresses without error and parses to `message_stop`; decompressed and parsed forms are derived and carry the sha256 of the raw bytes they came from; unknown event/block/delta types are errors. Whether the bytes are the right ones is shown by P2 and T3, which compare against the CLI's own view | no |
-| T2 | Exact | Chain consistency: request N+1 = messages of request N + assistant message assembled from response N + new user/tool_result content, after normalization. Every other difference is printed as a diff | no |
+| T2 | Exact | Chain consistency: every request of a chain is what the log before it predicts. A request that carries the whole conversation (`thread.type` `create`) must start with the conversation rebuilt from the log (R7). A request that continues a thread (`continue`) must be exactly the increment its predecessor calls for (R6). Every difference not covered by a rule is printed as a diff and fails the pair | no |
 | T3 | Exact | Final text assembled from the last SSE response equals `result` in the CLI output | no |
+| T4 | Exact | Every `tool_result` in a request has the same content as the CLI's `user` event for the same `tool_use_id` (sha256), and every such CLI event is found in a request | no |
 | D1 | Sufficient | The API accepts the replayed request: HTTP 200, the stream runs to `message_stop`, no `error` event, and no `anthropic-thinking-prefix-mismatch` response header (the API accepts a request whose text before an echoed thinking block was changed, and marks it with that header, F-053) | yes |
 | D2 | Sufficient | Total input tokens (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) of the replay equal those of the original response | yes |
 | D3 | Sufficient | One row per record. The recorded decision is reproduced by more than half of the complete unmutated replays of that record. A decision is the `stop_reason` and the set of block types apart from `thinking`; for a tool call also the names of the tools called, in order. The tool input is compared and the number of replays with an identical input is reported, but it does not decide the row: a model words the same command in different ways (fixed before any category C data existed). Every deviating attempt is listed. The model's choice is not deterministic (F-050), so a single deviating attempt is reported, not failed | yes |
@@ -49,6 +50,8 @@ responses before it, which also supports completeness.
 | R3 | `system[0].text` (billing-header line of `name=value;` fields): compared field by field. `cc_prompt_id` must equal the request's own `x-claude-code-prompt-id` header; `cc_prev_req` must be absent on the first record of a chain and otherwise equal the `request-id` response header of the previous record; `cc_turn_index` must not decrease; `cch` may differ but must keep its form (5 hex characters). Every other field, and the set of field names apart from `cc_prev_req`, must be equal | F-028 |
 | R4 | `diagnostics.previous_message_id` must be null on the first record of a chain and otherwise equal the message id of the previous record's response | F-028 |
 | R5 | Applies to a chain whose requests carry `data_flow` (subscription login; absent with the API key, F-042): `data_flow.previous_message_ids` must be exactly a list of one entry, the message id of the previous record's response. `data_flow` must be present in every request of a chain or in none; a chain where only some requests have it fails T2. For a chain without it the row says "R5 not applicable" | F-028, F-037, F-042 |
+| R6 | A `continue` request (`thread.type` `continue`): `thread.previous_message_id` is the message id of the previous record's response; `messages` is one `user` message whose `tool_result` blocks carry the `tool_use` ids of that response, in order and in number, followed by `system`-role messages only; `system` is the billing line alone (R3); `tools` is absent; if the chain carries `data_flow`, `data_flow.edges` has one entry per tool result with those ids; every other key equals the step's `create` request | F-067, F-070 |
+| R7 | A `create` request: its `messages` start with the conversation rebuilt from the log — the previous `create` request's messages, then for each `continue` request since then the assistant message assembled from the response before it followed by that request's messages, then the assistant message assembled from the last response (R2 applies) — and then only new content. `system`, `tools` and the other keys are compared with the previous `create` request, not the previous record. With no `continue` request in between this is the rule category A was checked by | F-068 |
 
 ## Terms
 
@@ -140,13 +143,20 @@ The authoritative text is `cases/C.toml`. Owner's decisions for this category:
 
 Stages:
 
-1. **Exploration** (task 013): each case recorded alone, then scenario
-   `C1-C5`, on `dev` under the subscription login, no replay. `verify` is
-   expected to meet things the category A rules do not cover; they come back
-   as findings and proposed rules.
-2. **Rules** for what stage 1 found, and the mutation `truncate-tool-result`
-   (cut the content of the last `tool_result` in the last record to half).
-3. **Category gate**: `dev` full matrix and `confirm` short matrix, with the
+1. **Exploration** (task 013): **done.** Six recordings on `dev` under the
+   subscription. P1, P2, T1, T3 pass; every T2 pair failed, for one reason:
+   inside a step Claude Code does not resend the conversation. After a tool
+   call it sends a short request that continues a thread kept by the server
+   (F-067). The log still holds everything: the next step's full request
+   equals what the short requests add up to (F-068).
+2. **Rules and facts** (task 014): R6, R7 and T4 in `verify`; the same cases
+   recorded with the API key; and a probe of what the API does with a
+   replayed `continue` request.
+3. **How to replay a `continue` record** — open, decided after task 014:
+   as recorded (relies on the server still holding the thread), rebuilt into
+   a full request from the log (a named adaptation), or both. Then the
+   mutation `truncate-tool-result`.
+4. **Category gate**: `dev` full matrix and `confirm` short matrix, with the
    API key.
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
@@ -250,7 +260,9 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 - Without `--record` or `--all` it sends nothing and lists what it would send.
   `--all` sends every record of the main chain in order; `--attempts N`
   repeats that. Each record is an independent request: a replay of record 5
-  carries the recorded answers 1–4, not the replayed ones.
+  carries the recorded answers 1–4, not the replayed ones. This holds for a
+  `create` request. A `continue` request is not self-contained (F-067); how
+  such a record is replayed is open (category C, stage 3).
 - **Strict replay** (recording made with the key): the recorded body,
   byte-for-byte, to the same path and query string, with the recorded
   `anthropic-version`, `anthropic-beta` and `content-type`.
