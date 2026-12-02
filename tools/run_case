@@ -19,6 +19,14 @@ invocation (a step): the first starts a fresh session, the following ones
 resume it. Leaves logs/<run-id>/ with:
     manifest.json  flows.mitm  mitmdump.log
     steps/NN/stdout.jsonl  steps/NN/stderr.txt
+    scratch/00.json  scratch/NN.json   the files of the scratch directory (path, size)
+                                       before the first step and after step NN
+
+A category may name a fixture (fixtures/<name>.toml): its files are created in
+the scratch directory before the first step, each with its size in bytes of
+"x". It may also give extra claude flags (claude_args), appended to every
+step. A step that runs longer than --step-timeout is stopped and the run is
+invalid.
 
 flows.mitm is the single source of truth: every request and response body is
 in it, as received (see CAPTURE_OPTIONS).
@@ -64,6 +72,12 @@ AUTH_CHOICES = """\
   --auth subscription   the login claude already has on this machine
   --auth key            the owner's API key, read from --key-file (costs API credits)"""
 MODEL_ROLES = ("dev", "confirm")
+# claude flags that this tool sets itself, or that would change what it controls (prompt, output
+# format, session, model, profile): a category may not put them into claude_args
+RESERVED_FLAGS = frozenset({
+    "-p", "--print", "--output-format", "--input-format", "--verbose", "--model", "--fallback-model",
+    "-r", "--resume", "-c", "--continue", "--session-id", "--fork-session", "--safe-mode",
+})
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Pass every body through as it arrives instead of buffering it (Claude Code
 # aborts a silent stream), and still keep the streamed bodies in the dump.
@@ -110,6 +124,13 @@ def resolve_model(value: str, models: dict) -> tuple[str, str | None]:
         return value, None
     raise ModelError(f"--model {value}: neither a role of models.toml ({', '.join(MODEL_ROLES)}) nor a full model "
                      f"id; an alias can come to mean another model and is refused")
+
+
+def repo_relative(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO))
+    except ValueError:
+        return str(path)
 
 
 def utc_now() -> str:
@@ -169,6 +190,62 @@ def detect_auth(flows_path: Path) -> tuple[str, list[str]]:
     return kind, sorted(names)
 
 
+def make_fixture(fixture, scratch: Path) -> None:
+    """Create every file of the fixture under scratch, each with exactly its size in bytes of "x"."""
+    block = b"x" * 65536
+    for name, size in fixture.files:
+        path = scratch / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "xb") as f:
+            for _ in range(size // len(block)):
+                f.write(block)
+            f.write(block[:size % len(block)])
+
+
+def scratch_listing(scratch: Path) -> dict:
+    """Regular files under scratch as relative path and size; anything else that is not a directory by kind."""
+    files, other = [], []
+    for path in sorted(scratch.rglob("*")):
+        name = str(path.relative_to(scratch))
+        if path.is_symlink():
+            other.append({"path": name, "kind": "symlink"})
+        elif path.is_file():
+            files.append({"path": name, "size": path.stat().st_size})
+        elif not path.is_dir():
+            other.append({"path": name, "kind": "special"})
+    return {"files": files, "other": other}
+
+
+def store_listing(run_dir: Path, scratch: Path, n: int, after: str) -> None:
+    (run_dir / "scratch" / f"{n:02d}.json").write_text(
+        json.dumps({"after": after} | scratch_listing(scratch), indent=2) + "\n")
+
+
+def run_step(argv: list[str], cwd: Path, env: dict, out, err, timeout: float) -> int | None:
+    """Exit code of the step, or None if it did not end within the limit and was stopped.
+
+    The step gets a process session of its own, so that stopping it also stops what it started."""
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                            start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if proc.poll() is None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    proc.wait(timeout=10)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            proc.wait()
+
+
 def stop_mitmdump(proc: subprocess.Popen) -> int:
     if proc.poll() is None:
         proc.send_signal(signal.SIGINT)
@@ -191,6 +268,7 @@ def main() -> int:
                     help="ad-hoc prompt instead of a name; repeat for several prompts in one session")
     ap.add_argument("--list", action="store_true", help="print categories, cases and scenarios, start nothing")
     ap.add_argument("--cases-dir", type=Path, default=REPO / "cases")
+    ap.add_argument("--fixtures-dir", type=Path, default=REPO / "fixtures")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="clean",
                     help="clean: no user-level configuration in the session (default); as-is: machine as it is")
     ap.add_argument("--auth", choices=sorted(AUTH_KINDS),
@@ -210,11 +288,14 @@ def main() -> int:
     ap.add_argument("--mitmdump-bin", default=shutil.which("mitmdump"))
     ap.add_argument("--pass-env", action="append", default=[], metavar="NAME",
                     help="extra variable to copy into the claude environment (repeatable)")
-    ap.add_argument("--step-timeout", type=float, default=900.0, help="seconds per step")
+    ap.add_argument("--step-timeout", type=float, default=300.0, metavar="SECONDS",
+                    help="a step that runs longer is stopped and the run is invalid (default 300)")
     args = ap.parse_args()
 
     try:
-        catalog = cases_lib.load(args.cases_dir)
+        catalog = cases_lib.load(args.cases_dir, RESERVED_FLAGS)
+        fixtures = {category.id: cases_lib.load_fixture(args.fixtures_dir, category.fixture)
+                    for category in catalog.categories.values() if category.fixture}
         models = load_models(args.models_file)
         if args.list:
             print(cases_lib.listing(catalog))
@@ -240,18 +321,20 @@ def main() -> int:
         cases_files = []
         for case in members:
             source = catalog.categories[case.category]
-            try:
-                name = str(source.file.resolve().relative_to(REPO))
-            except ValueError:
-                name = str(source.file)
+            name = repo_relative(source.file)
             if {"file": name, "sha256": source.sha256} not in cases_files:
                 cases_files.append({"file": name, "sha256": source.sha256})
         what = {"category": category.id, "scenario": scenario, "cases": case_ids, "prompts": prompts,
                 "cases_files": cases_files, "adhoc": False}
+        claude_args, fixture = category.claude_args, fixtures.get(category.id)
     else:
         prompts, case_ids = args.prompt, [None] * len(args.prompt)
         what = {"category": None, "scenario": None, "cases": None, "prompts": prompts,
                 "cases_files": None, "adhoc": True}
+        claude_args, fixture = [], None
+    if args.step_timeout <= 0:
+        print("run_case: --step-timeout takes a positive number of seconds", file=sys.stderr)
+        return 2
 
     if not args.claude_bin or not args.mitmdump_bin:
         print("run_case: claude or mitmdump not found (run via `uv run`)", file=sys.stderr)
@@ -278,8 +361,11 @@ def main() -> int:
     if leaks:
         print(f"run_case: {scratch} would inherit instruction files: {', '.join(leaks)}", file=sys.stderr)
         return 2
-    for d in (scratch, run_dir / "steps"):
+    for d in (scratch, run_dir / "steps", run_dir / "scratch"):
         d.mkdir(parents=True, exist_ok=False)
+    if fixture:
+        make_fixture(fixture, scratch)
+    store_listing(run_dir, scratch, 0, "fixture" if fixture else "start")
     flows_path = run_dir / "flows.mitm"
     ca = args.confdir / "mitmproxy-ca-cert.pem"
 
@@ -316,6 +402,11 @@ def main() -> int:
         "auth_requested": args.auth,
         "model": model,
         "model_role": model_role,
+        "claude_args": claude_args,
+        "fixture": fixture.name if fixture else None,
+        "fixture_file": repo_relative(fixture.file) if fixture else None,
+        "fixture_sha256": fixture.sha256 if fixture else None,
+        "step_timeout_seconds": args.step_timeout,
         "proxy_port": args.port,
         "scratch_dir": str(scratch),
         "mitmdump_argv": mitmdump_argv,
@@ -345,23 +436,23 @@ def main() -> int:
                     raise RuntimeError("no session_id in the output of step 1, cannot resume")
                 flags += ["--resume", session_id]
             argv = [str(TOOLS / "viamitm"), "-p", str(args.port), "-c", str(ca), "--",
-                    claude, "-p", prompt, *flags]
+                    claude, "-p", prompt, *flags, *claude_args]
             step_dir = run_dir / "steps" / f"{n:02d}"
             step_dir.mkdir()
             step = {"n": n, "case": case_id, "prompt": prompt, "argv": argv, "started_at": utc_now()}
             manifest["steps"].append(step)
             with open(step_dir / "stdout.jsonl", "wb") as out, open(step_dir / "stderr.txt", "wb") as err:
-                try:
-                    done = subprocess.run(argv, cwd=scratch, env=step_env, stdin=subprocess.DEVNULL,
-                                          stdout=out, stderr=err, timeout=args.step_timeout)
-                    step["exit_code"] = done.returncode
-                except subprocess.TimeoutExpired:
-                    step["exit_code"] = None
-                    step["timed_out"] = True
+                step["exit_code"] = run_step(argv, scratch, step_env, out, err, args.step_timeout)
+            step["timed_out"] = step["exit_code"] is None
             step["ended_at"] = utc_now()
+            store_listing(run_dir, scratch, n, f"step {n}")
             if n == 1:
                 session_id = find_session_id(step_dir / "stdout.jsonl")
                 manifest["session_id"] = session_id
+            if step["timed_out"]:
+                failed = (f"run is invalid: step {n} did not end within {args.step_timeout:g} s "
+                          f"and was stopped")
+                break
             if step["exit_code"] != 0:
                 failed = f"step {n} exit code {step['exit_code']}"
                 break

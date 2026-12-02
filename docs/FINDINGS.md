@@ -871,3 +871,122 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   "2 needed". No other row changes: fable key 42 rows, 41 PASS and 1 SKIP; haiku
   subscription 22 adapted rows, 13 PASS and 9 SKIP; sonnet 20 rows as before.
 - Affects: D4
+
+## F-067 — Inside a step Claude Code continues a thread: the request after a tool call carries only the new messages
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, model `claude-haiku-5-5`, profile clean, category C
+- Evidence: logs/20261202T133049Z-C1, …133109Z-C2, …133116Z-C3, …133122Z-C4, …133138Z-C5, …133149Z-C1-C5: extract/*.request.json (keys, roles, types and lengths only)
+- Detail: the first inference request of a step has `thread: {type: create}` and the whole
+  conversation (48,781–60,873 bytes). Every further request of the same step has
+  `thread: {type: continue, previous_message_id}` and is 1,661–9,384 bytes: `messages`
+  holds exactly two entries, a `user` message of `tool_result` blocks and a `system`-role
+  message of one text block; `system` is one block, the billing line; `tools` is absent;
+  `model`, `metadata`, `max_tokens`, `thinking`, `context_management`, `output_config` and
+  `stream` equal those of the step's first request. `thread.previous_message_id`,
+  `diagnostics.previous_message_id` and the one entry of `data_flow.previous_message_ids`
+  are the id of the previous response, in 13 of 13 such requests. The assistant message
+  with the `tool_use` is not sent back; the request refers to it by id. A `continue`
+  request has one request header more, `x-claude-code-prev-tool-durations`; the three
+  replayable headers are the same in all requests of a recording (18 beta values).
+  Category A never showed this: one request per step, always `create`.
+- Affects: T2 (a new kind of pair), replay (a `continue` request does not hold the conversation)
+
+## F-068 — The first request of the next step is the whole conversation again, and equals what the thread requests add up to
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, model `claude-haiku-5-5`, scenario C1-C5
+- Evidence: logs/20261202T133149Z-C1-C5/extract/*.request.json, extract/*.message.json (compared as parsed JSON)
+- Detail: take the `messages` of a step's `create` request; for each `continue` request
+  append the assistant message assembled from the response before it, then its two
+  messages; append the assistant message assembled from the last response. The `create`
+  request of the following step starts with exactly that list — 6, 12, 18 and 24 messages
+  at the four step boundaries — once two messages are read by R2 (the two system-role
+  messages that were single text blocks are now strings); then come the new prompt (a
+  string) and a new system-role message with the cache marker. So a tool exchange of an
+  earlier step is kept as it was: the assistant message with `tool_use` equals the one
+  assembled from the stream, the `tool_result` message is unchanged, and the thinking
+  block of step 4 is echoed in step 5. `messages` grows 2, 8, 14, 20, 26. `system`,
+  `tools` and the other keys of a `create` request equal those of the previous `create`
+  request, apart from the billing line, `diagnostics` and `data_flow`. `data_flow.edges`
+  of a `create` request lists every tool result of the session so far (0, 1, 2, 3, 4).
+- Affects: T2 (expected content of a request after a tool loop)
+
+## F-069 — The loop in category C: two requests per step where one tool call suffices, all of class `main`, only `Bash`
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, model `claude-haiku-5-5`, category C
+- Evidence: the six recordings of F-067, extract/index.json, extract/*.message.json
+- Detail: inference requests per step: C1, C2, C3, C5 two each; C4 five; scenario C1-C5
+  two in every step (C4 inside the scenario needed one call). All 23 requests are class
+  `main`, model `claude-haiku-5-5` in request and response; no other inference request,
+  no `count_tokens`. `stop_reason` is `tool_use` for every response but the last of a
+  step, which is `end_turn`. Block types: `tool_use` alone, or `thinking` then `tool_use`;
+  the last response `text`, or `thinking` then `text`. One response in C4 holds two
+  `tool_use` blocks, every other calling response one. Tools called: `Bash` 14 times
+  (C4 five, every other case one; five in the scenario), nothing else; input keys always
+  `command`, `description`. The request offers 14 tools: the 12 of category A plus `Glob`
+  and `Grep`. No new SSE event, block or delta type.
+- Affects: P2, D3
+
+## F-070 — How a tool result travels: a `user` message of `tool_result` blocks with string content, then a system-role message carrying the cache marker
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, model `claude-haiku-5-5`, category C
+- Evidence: the six recordings of F-067, extract/*.request.json
+- Detail: a `tool_result` block has the keys `type`, `tool_use_id`, `content`, `is_error`.
+  `content` is a string in 14 of 14 (5 to 7,727 characters). `is_error` is false 13
+  times and true once (C4, the second of two calls made in one response). The blocks
+  follow the `tool_use` blocks of the previous response in number and order, and their
+  `tool_use_id`s are those ids; two calls in one response come back as two blocks in one
+  message. The system-role message after them has 49 characters (1,776 once, in the
+  single C1 run) and carries the only `cache_control` marker of the request,
+  `{type: ephemeral, ttl: 1h}`; the `tool_result` blocks have none and `system` has none.
+  `data_flow.edges` has one entry per tool result (keys `source`, `action`, `destination`,
+  `trigger`), its `trigger.tool_use_id` the same ids.
+- Affects: T2, K (`truncate-tool-result`)
+
+## F-071 — `verify` on category C: everything passes except the T2 pairs; R3, R4 and R5 hold inside a step
+- Observed: 2026-12-02, tools as of task 012, the six recordings of F-067
+- Evidence: logs/<run>/verify.json; tasks/013-category-c-exploration.tables.md
+- Detail: P1, P2 for every step, T1, T2.0 and T3 for every step pass in all six. Every
+  T2 pair row fails: 1 in C1, C2, C3 and C5, 4 in C4, 9 in the scenario. In each failing
+  pair R3 (billing line, with `cc_prev_req` equal to the previous response's `request-id`),
+  R4 and R5 applied once and held; no rule was violated in the single-case recordings.
+  What no rule covers, for a `create` → `continue` pair: `thread.type` changed and
+  `thread.previous_message_id` added; `tools` removed; `system[1..3]` removed; the
+  messages of the first request "replaced" by the two new ones; one `data_flow.edges`
+  entry per tool result. For a `continue` → `create` pair the reverse, plus every message
+  of the rebuilt conversation counted as added, and R2 reported as violated once because
+  T2 lines up unrelated messages. No known-type list needed a new name.
+- Affects: T2
+
+## F-072 — CLI output of a step with tools: `user` events carry the tool results, byte-equal to the request; `num_turns` is tool calls plus one
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, category C
+- Evidence: the six recordings of F-067, steps/*/stdout.jsonl (types, keys, counts and sha256 only)
+- Detail: event types of a step: `system/init`, `assistant` (one per content block),
+  `user` (one per tool result), `rate_limit_event`, `system/thinking_tokens`,
+  `result/success`; the single C1 run starts with one `system/ui_invalidate`, seen
+  nowhere else. A `user` event has `message.content` = one `tool_result` block with the
+  same four keys; the sha256 of its `content` equals that of the `tool_result` in the
+  next request, in order, 14 of 14. It also has `tool_use_result` (an object with
+  `stdout`, `stderr`, `interrupted`, `isImage`, `noOutputExpected`, once also
+  `returnCodeInterpretation`; a string for the one error) and `tool_result_meta` with a
+  `permission_decision` of `decision: accept`, `source: config`, `reason_type: rule`.
+  P2 passes with several messages per step: ids match both ways and `result.usage`
+  equals the summed final usage. `num_turns` is the number of tool calls plus one (2 for
+  one call and two requests; 6 for five calls and five requests), not the number of
+  requests. `permission_denials` is present and empty in every `result`; no tool call
+  was refused. `--allowedTools` works together with `--safe-mode`: `permissionMode` is
+  `default` and every call was accepted by the rule.
+- Affects: P2
+
+## F-073 — Outcome and cost of the category C runs: only C3 changes the scratch directory; every request reads from cache all that the previous one read and wrote
+- Observed: 2026-12-02, Claude Code 2.1.333, auth kind oauth, model `claude-haiku-5-5`, category C
+- Evidence: the six recordings of F-067, scratch/*.json, extract/*.message.json, steps/*/stdout.jsonl
+- Detail: every step ended by itself, well inside the 300 s limit; all exit codes 0. The
+  fixture's 16 files (17,401,770 bytes) are unchanged in every listing. C3 left
+  `test/hello.txt` with 5 bytes in its own run and 6 bytes in the scenario (from step 3
+  on); no other file was created, changed or removed in any run. Usage, input / cache
+  creation / cache read / output: C1 2/5,704/10,944/241 then 2/1,032/16,648/538; C2
+  2/6,767/11,006/85 then 2/372/17,773/255; C3 2/4,809/12,979/192 then 2/223/17,788/78;
+  C5 2/4,794/12,979/109 then 2/247/17,773/261; C4 2/4,804/12,979/531, 2/2,868/17,783/192,
+  2/513/20,651/307, 2/8,059/21,164/549, 2/619/29,223/337. In all six recordings every
+  request after the first reads exactly what the previous one read plus wrote — `continue`
+  and `create` requests alike. Cost by the CLI's count (subscription, not charged to the
+  key): 0.0020, 0.0019, 0.0014, 0.0053, 0.0015 USD for C1–C5 and 0.0151 USD for the
+  scenario. The single C1 run differs from the others in size: last system block 5,642
+  characters against 6,420, first system-role message 9,751 against 12,373–12,376.
+- Affects: D2, budget

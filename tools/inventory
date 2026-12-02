@@ -199,6 +199,9 @@ def main(argv=None) -> int:
             # recordings made before cases/*.toml existed carry a free-text label
             run_lines.append(f"label (manifest without cases file): {m.get('case')}")
         run_lines.append(f"claude code: {m.get('claude_code_version')}   mitmproxy: {m.get('mitmproxy_version')}")
+        if "claude_args" in m:
+            run_lines.append(f"fixture: {m.get('fixture')}   claude args: {' '.join(m['claude_args']) or '-'}   "
+                             f"step timeout: {m.get('step_timeout_seconds')} s")
         run_lines.append(f"auth kind: {m.get('auth_kind')}   started: {m.get('started_at')}   ended: {m.get('ended_at')}")
         run_lines.append("steps: " + ", ".join(f"{s.get('n')}:exit={s.get('exit_code')}" for s in m.get("steps", [])))
         run_lines.append(f"claude env names: {' '.join(m.get('claude_env_names', []))}")

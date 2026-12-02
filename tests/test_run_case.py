@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tomllib
 
 from mitmproxy import io as mitm_io
@@ -15,12 +16,22 @@ ENV_NAMES = ["HOME", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "PATH",
 # environment and arguments on stderr and talks to the local test server
 # through the proxy it was given, like the real CLI would.
 FAKE_CLAUDE = r'''#!{python}
-import http.client, json, os, sys
+import http.client, json, os, subprocess, sys, time
 from urllib.parse import urlsplit
 if "--version" in sys.argv:
     print("0.0.0 (Fake Claude)")
     sys.exit(0)
-print(json.dumps({{"env": sorted(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd()}}), file=sys.stderr)
+files = sorted([os.path.relpath(os.path.join(d, f)), os.path.getsize(os.path.join(d, f))]
+               for d, _, names in os.walk(".") for f in names)
+print(json.dumps({{"env": sorted(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
+                  "files": files}}), file=sys.stderr, flush=True)
+if "make-file" in sys.argv[2]:
+    os.makedirs("made", exist_ok=True)
+    open("made/by-claude.txt", "w").write("hello")
+if "hang" in sys.argv[2]:
+    child = subprocess.Popen(["sleep", "120"])
+    open("child.pid", "w").write(str(child.pid))
+    time.sleep(120)
 proxy = urlsplit(os.environ["HTTPS_PROXY"])
 conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=30)
 url = sys.argv[sys.argv.index("-p") + 1]
@@ -68,6 +79,8 @@ class Setup:
         self.cases_file = self.cases_dir / "T.toml"
         self.cases_file.write_text(CASES.format(base=base))
         (confdir / "mitmproxy-ca-cert.pem").touch()
+        self.fixtures_dir = tmp_path / "fixtures"
+        self.fixtures_dir.mkdir()
         self.models_file = tmp_path / "models.toml"
         self.models_file.write_text(f'dev = "{DEV}"\nconfirm = "{CONFIRM}"\n')
 
@@ -79,7 +92,7 @@ class Setup:
             [sys.executable, str(TOOLS / "run_case"), "--port", str(free_port()), "--logs-dir", str(self.logs),
              "--scratch-root", str(scratch_root or self.tmp_path / "scratch"), "--confdir", str(self.confdir),
              "--cases-dir", str(self.cases_dir), "--claude-bin", str(self.fake), "--mitmdump-bin", str(MITMDUMP),
-             "--models-file", str(self.models_file), *args],
+             "--models-file", str(self.models_file), "--fixtures-dir", str(self.fixtures_dir), *args],
             capture_output=True, text=True, timeout=120, env=os.environ | {"LEAK_CANARY": "1", "CLAUDECODE": "1"},
         )
 
@@ -130,7 +143,14 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     stdout = (run / "steps" / "01" / "stdout.jsonl").read_text().splitlines()
     assert json.loads(stdout[-1])["result"] == str(len(b"".join(SSE_EVENTS)))
     assert manifest["scratch_entries_left"] == 0 and not (tmp_path / "scratch" / run.name).exists()
-    assert sorted(p.name for p in run.iterdir()) == ["flows.mitm", "manifest.json", "mitmdump.log", "steps"]
+    assert sorted(p.name for p in run.iterdir()) == ["flows.mitm", "manifest.json", "mitmdump.log", "scratch",
+                                                     "steps"]
+    # no fixture: the scratch directory starts empty, and the fake leaves nothing in it
+    assert [json.loads((run / "scratch" / f"{n:02d}.json").read_text()) for n in (0, 1, 2)] == [
+        {"after": "start", "files": [], "other": []}, {"after": "step 1", "files": [], "other": []},
+        {"after": "step 2", "files": [], "other": []}]
+    assert (manifest["claude_args"], manifest["fixture"], manifest["fixture_sha256"]) == ([], None, None)
+    assert manifest["step_timeout_seconds"] == 300
     with open(run / "flows.mitm", "rb") as f:
         flows = list(mitm_io.FlowReader(f).stream())
     assert [flow.request.path for flow in flows] == ["/v1/messages?case=1", "/v1/messages?case=2"]
@@ -364,8 +384,153 @@ def test_models_file_must_hold_two_full_ids(tmp_path, confdir):
 def test_list_prints_the_real_cases_file_and_models():
     done = subprocess.run([sys.executable, str(TOOLS / "run_case"), "--list"], capture_output=True, text=True)
     assert done.returncode == 0
-    for name in ("Category A", "A1", "A2", "A3", "A4", "A5", "A1-A2", "A1-A5"):
+    for name in ("Category A", "A1", "A2", "A3", "A4", "A5", "A1-A2", "A1-A5", "Category C", "C1", "C5", "C1-C5",
+                 "  fixture: C", "  claude args: --allowedTools "):
         assert name in done.stdout
     models = tomllib.loads((REPO / "models.toml").read_text())
     assert f"Models (models.toml)\n  dev      {models['dev']}  (default)\n  confirm  {models['confirm']}\n" \
         in done.stdout
+
+
+# ---- fixture, claude_args, scratch listings, step limit ---------------------------
+
+FIXTURE = '''\
+[[files]]
+path = "media/big.bin"
+size = 150000
+
+[[files]]
+path = "notes/todo.txt"
+size = 420
+
+[[files]]
+path = "empty.txt"
+size = 0
+'''
+FIXTURE_FILES = [{"path": "empty.txt", "size": 0}, {"path": "media/big.bin", "size": 150000},
+                 {"path": "notes/todo.txt", "size": 420}]
+EXTRAS = 'title = "Test category"\nfixture = "small"\nclaude_args = ["--allowedTools", "Bash,Read"]'
+
+
+def with_extras(setup, extras=EXTRAS, fixture=FIXTURE):
+    setup.cases_file.write_text(setup.cases_file.read_text().replace('title = "Test category"', extras))
+    if fixture is not None:
+        (setup.fixtures_dir / "small.toml").write_text(fixture)
+
+
+def listing(run, n):
+    return json.loads((run / "scratch" / f"{n:02d}.json").read_text())
+
+
+def test_fixture_is_made_before_the_first_step_and_listed_after_each(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    with_extras(setup)
+    setup.cases_file.write_text(setup.cases_file.read_text().replace("?case=2", "?make-file=2"))
+    done = setup.run_case("T1-T2")
+    assert done.returncode == 0, done.stdout + done.stderr
+    run, manifest = setup.only_run()
+
+    fixture_file = setup.fixtures_dir / "small.toml"
+    assert manifest["fixture"] == "small" and manifest["fixture_file"] == str(fixture_file)
+    assert manifest["fixture_sha256"] == hashlib.sha256(fixture_file.read_bytes()).hexdigest()
+    assert manifest["claude_args"] == ["--allowedTools", "Bash,Read"]
+
+    first, second = setup.seen_by_claude(run)
+    # the files were there when the first step started, with exactly their sizes
+    assert first["files"] == [[f["path"], f["size"]] for f in FIXTURE_FILES]
+    scratch = tmp_path / "scratch" / run.name
+    assert (scratch / "media" / "big.bin").read_bytes() == b"x" * 150000
+    assert (scratch / "notes" / "todo.txt").read_bytes() == b"x" * 420
+    assert (scratch / "empty.txt").read_bytes() == b""
+
+    assert listing(run, 0) == {"after": "fixture", "files": FIXTURE_FILES, "other": []}
+    assert listing(run, 1) == {"after": "step 1", "files": FIXTURE_FILES, "other": []}
+    made = {"path": "made/by-claude.txt", "size": 5}
+    assert listing(run, 2) == {"after": "step 2", "files": sorted([*FIXTURE_FILES, made], key=lambda f: f["path"]),
+                               "other": []}
+    assert sorted(p.name for p in (run / "scratch").iterdir()) == ["00.json", "01.json", "02.json"]
+    # the fixture stays where the session left it
+    assert manifest["scratch_entries_left"] == 4
+
+
+def test_claude_args_are_appended_to_every_step(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    with_extras(setup)
+    done = setup.run_case("T1-T2", "--profile", "as-is")
+    assert done.returncode == 0, done.stdout + done.stderr
+    run, manifest = setup.only_run()
+    first, second = setup.seen_by_claude(run)
+    assert first["argv"][2:] == ["--output-format", "stream-json", "--verbose", "--model", DEV,
+                                 "--allowedTools", "Bash,Read"]
+    assert second["argv"][2:] == ["--output-format", "stream-json", "--verbose", "--model", DEV,
+                                  "--resume", "sess-fake-1", "--allowedTools", "Bash,Read"]
+    assert [step["argv"][-2:] for step in manifest["steps"]] == [["--allowedTools", "Bash,Read"]] * 2
+
+
+def test_listing_names_symlinks_apart(tmp_path):
+    run_case = load_tool("run_case")
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f.txt").write_text("abc")
+    (tmp_path / "link").symlink_to(tmp_path / "d" / "f.txt")
+    assert run_case.scratch_listing(tmp_path) == {"files": [{"path": "d/f.txt", "size": 3}],
+                                                  "other": [{"path": "link", "kind": "symlink"}]}
+
+
+def gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    # a zombie that nobody has reaped yet is gone for our purpose
+    with open(f"/proc/{pid}/stat") as f:
+        return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+
+
+def test_a_step_over_the_limit_is_stopped_and_the_run_is_invalid(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    setup.cases_file.write_text(setup.cases_file.read_text().replace("?case=1", "?hang=1"))
+    started = time.monotonic()
+    done = setup.run_case("T1-T2", "--step-timeout", "3")
+    assert time.monotonic() - started < 60
+    assert done.returncode == 1
+    assert "run is invalid: step 1 did not end within 3 s and was stopped" in done.stderr
+    run, manifest = setup.only_run()
+    assert manifest["error"] == "run is invalid: step 1 did not end within 3 s and was stopped"
+    assert manifest["step_timeout_seconds"] == 3
+    # the second step never started
+    assert [(s["n"], s["exit_code"], s["timed_out"]) for s in manifest["steps"]] == [(1, None, True)]
+    (seen,) = setup.seen_by_claude(run)
+    child = int((tmp_path / "scratch" / run.name / "child.pid").read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (gone(seen["pid"]) and gone(child)):
+        time.sleep(0.1)
+    # the step and what it had started are both stopped
+    assert gone(seen["pid"]) and gone(child)
+    assert listing(run, 1)["after"] == "step 1"
+    assert manifest["mitmdump_exit_code"] == 0
+
+
+def test_nothing_starts_on_a_bad_fixture_or_reserved_flag(tmp_path, confdir):
+    setup = Setup(tmp_path, confdir)
+    original = setup.cases_file.read_text()
+    for extras, fixture, complaint in [
+        (EXTRAS, None, "small.toml: fixture file cannot be read"),
+        (EXTRAS, FIXTURE.replace('"empty.txt"', '"../empty.txt"'), "small.toml: files[2].path: must be a relative path"),
+        (EXTRAS, FIXTURE + "\n[extra]\nx = 1\n", "small.toml: extra: unknown key"),
+        (EXTRAS.replace('"--allowedTools", "Bash,Read"', '"--model", "claude-x-1-0"'), FIXTURE,
+         "category.claude_args: --model is set by run_case itself"),
+        (EXTRAS.replace('"--allowedTools", "Bash,Read"', '"--resume=abc"'), FIXTURE,
+         "category.claude_args: --resume is set by run_case itself"),
+        (EXTRAS.replace('"--allowedTools", "Bash,Read"', '"--safe-mode"'), FIXTURE,
+         "category.claude_args: --safe-mode is set by run_case itself"),
+    ]:
+        setup.cases_file.write_text(original)
+        (setup.fixtures_dir / "small.toml").unlink(missing_ok=True)
+        with_extras(setup, extras, fixture)
+        for args in (["T1"], ["--list"]):
+            done = setup.run_case(*args)
+            assert done.returncode == 2 and complaint in done.stderr, done.stderr
+    setup.cases_file.write_text(original)
+    done = setup.run_case("T1", "--step-timeout", "0")
+    assert done.returncode == 2 and "--step-timeout takes a positive number of seconds" in done.stderr
+    assert not setup.logs.exists() and not (tmp_path / "scratch").exists()
