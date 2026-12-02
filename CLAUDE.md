@@ -45,12 +45,18 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
    subscription/OAuth token from our own code.
 5. **Raw bytes are the source of truth.** Captured request bodies and response
    streams are stored byte-for-byte. Parsed forms are derived and can be
-   regenerated. Never "fix up" raw data.
+   regenerated. Never "fix up" raw data. `replay` works from the JSON files
+   of an extract that `verify` has passed; it never edits them, and any
+   change it makes to what it sends is a named mutation or adaptation,
+   stored with the attempt.
 6. **Unknown means error.** An SSE event type, content-block type, delta type,
    host or endpoint the code does not know must be reported loudly (non-zero
    exit or an explicit "unknown" bucket in the output). Never skip silently.
-7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, or
-   `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
+7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`,
+   `models.toml`, or `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
+8. **Every recording names its model and its auth.** `run_case` gets the
+   model from `models.toml` (`dev` unless the task says otherwise) and
+   `--auth` has no default. Never rely on Claude Code's default model.
 
 ## Terms
 
@@ -62,7 +68,7 @@ Use these words this way in code, output, reports and the HOWTO.
 
 | Path | Owner |
 |---|---|
-| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `tasks/NNN-*.md` | planning chat |
+| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
 | `tools/`, `tests/`, `pyproject.toml`, `uv.lock`, `docs/FINDINGS.md`, `docs/HOWTO.ru.md`, `tasks/NNN-*.report.md` | you |
 
 Both sides commit to `main`. Run `git pull --rebase` before you start and before

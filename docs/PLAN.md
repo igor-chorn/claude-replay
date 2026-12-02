@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-11-30 (after report 008).
+Owner of this file: planning chat. Last updated: 2026-12-02 (concept update).
 
 ## Goal
 
@@ -93,16 +93,64 @@ Stages:
    - D3: 14 of 15 attempts decide as recorded; one replay of record 5 chose a
      tool call instead of text. D4: lengths in range for all five records;
      the tight similarity threshold missed by 0.02 on two records.
-   - Task 009 recomputes D1, D3 and D4 under the wording above, offline.
+   - Task 009 recomputed D1, D3 and D4 under the wording above: 42 rows, all
+     PASS (F-055).
 
-**Category A is complete.** What it shows: the log is complete (P1, P2),
+**Category A was shown on `claude-fable-5-2`,** the model Claude Code chose by
+default, without `--model`. What it shows: the log is complete (P1, P2),
 exact (T1–T3) and sufficient to make the API accept, count and answer a
 replayed request the way it did the original (D1, D2, K). What it does not
 show: that the model repeats itself. Its answer, and once even its choice
 between text and a tool call, varies between identical requests.
 
+Under the rules below (models, category gate) category A is **not closed
+yet**: it needs a `dev` run and a `confirm` run. Tasks 010 and 011.
+
 Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
+
+## Models
+
+- Every recording names its model explicitly; nothing relies on Claude Code's
+  default. The ids live in `models.toml` at the repository root: `dev`
+  (`claude-haiku-5-5`), the default for every recording, and `confirm`
+  (`claude-sonnet-5-5`).
+- `run_case --model dev|confirm|<full id>`; default `dev`. The full id is
+  passed to every step and written to the manifest together with the role.
+- Known limits of this choice, accepted: the model the owner's account gets by
+  default (`claude-fable-5-2`) is covered by category A only; a model that
+  does not think in these scenarios leaves the thinking-signature path
+  covered by that same recording only. "Unknown means error" is what protects
+  a later switch of model.
+
+## Category gate
+
+A category is closed, and the next one may start, only when both exist:
+
+1. **`dev` run, full matrix**: record, `verify` all PASS, every record
+   replayed three times, `compare_replay` all PASS, K mutations on the last
+   record.
+2. **`confirm` run, short matrix**: record with the API key, `verify` all
+   PASS, every record replayed once, `compare_replay` (D1 and D2 PASS; D3 and
+   D4 report SKIP for want of attempts).
+
+The planning chat reminds the owner of this gate at every move to a new
+category; a task for a new category is not written before the gate is met.
+
+## Pipeline
+
+```
+run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
+(record)     (to JSON)    (log is     (send)      (replay matches)
+                          consistent)
+```
+
+- `verify` judges the recording only: P1, P2, T1, T2, T3. No API.
+- `replay` only sends. `compare_replay` only judges stored replay responses:
+  D1–D4 and K. No API.
+- From `extract` on, the JSON files under `extract/` are the interface. Only
+  `extract` and `verify` read `flows.mitm`. `extract/index.json` carries a
+  `format_version`.
 
 ## Components
 
@@ -110,10 +158,11 @@ subagents) come later and are out of scope until this file says otherwise.
 |---|---|
 | `tools/viamitm` | run one command with proxy env vars set, without touching the shell env |
 | `tools/run_case` | start capture, run a case or a scenario, save CLI output and a manifest |
-| `tools/inventory` | sanitized overview of a recorded run (P1) |
-| `tools/extract` | recording → one record per `/v1/messages` call, grouped into chains |
-| `tools/verify` | P1, P2, T1, T2, T3 and the K mutations |
-| `tools/replay` | D1–D4 |
+| `tools/inventory` | sanitized overview of a recorded run (P1); first lines: auth kind and model |
+| `tools/extract` | recording → JSON: one record per `/v1/messages` call, grouped into chains |
+| `tools/verify` | the recording is consistent: P1, P2, T1, T2, T3 |
+| `tools/replay` | send recorded requests again, from the JSON files only |
+| `tools/compare_replay` | the replays match the recording: D1–D4, K |
 
 ## Recording rules
 
@@ -133,31 +182,49 @@ subagents) come later and are out of scope until this file says otherwise.
 - Credential files are never copied, moved or edited to achieve isolation.
 - Both `HTTPS_PROXY` and `HTTP_PROXY` are set; TLS handshake failures are
   taken from the mitmdump log.
-- Each run has a manifest: tool versions, flags, timestamps, exit codes, and the
-  kind of authentication used (`api_key` or `oauth` — the kind only).
-- Recordings made under a subscription login are for tool debugging only.
-  Evidence for D1–D4 uses recordings made with an API key, replayed with the
-  same key.
+- `run_case --auth subscription|key` is mandatory; there is no default.
+- Each run has a manifest: tool versions, flags, timestamps, exit codes, the
+  model, the auth asked for, and the auth kind actually seen in the traffic
+  (`api_key` or `oauth` — the kind only). A run where the two disagree is
+  invalid.
+- A recording made with the API key and replayed with the key is the strict
+  case: the same request, sent the same way. A recording made under the
+  subscription login can be verified, and replayed only in adapted form (see
+  replay rules).
 
 ## Replay rules
 
-- Only a recording made with the API key is replayed; the tool refuses any
-  other. The key is read from the owner's key file and never written anywhere.
-- Send the raw recorded body, byte-for-byte, to the same path and query string.
-- Send only these recorded headers: `anthropic-version`, `anthropic-beta`,
-  `content-type`. Use our own `user-agent`. No `x-claude-code-*`, `x-app` or
-  other header that would present the tool as Claude Code.
-- If the API rejects such a request, that is a finding: record the status and
-  the error type and message, and stop. Do not try other header sets.
-- No automatic retries. One request per replay.
-- Sending and checking are separate: every response is stored raw, and the D
-  rows can be recomputed from the stored responses without the network.
+- A replay is always sent with the owner's API key, read from the key file
+  and never written anywhere. Our code never sends a subscription token.
+- `replay` reads only `manifest.json` and the files under `extract/`. It
+  sends a record only if `verify` passed on this extract (its result file
+  shows no FAIL and names the same `index.json`) and the sha256 of the body
+  file equals the one in `index.json`.
+- Without `--record` or `--all` it sends nothing and lists what it would send.
+  `--all` sends every record of the main chain in order; `--attempts N`
+  repeats that. Each record is an independent request: a replay of record 5
+  carries the recorded answers 1–4, not the replayed ones.
+- **Strict replay** (recording made with the key): the recorded body,
+  byte-for-byte, to the same path and query string, with the recorded
+  `anthropic-version`, `anthropic-beta` and `content-type`.
+- **Adapted replay** (recording made under the subscription): only with the
+  explicit flag `--adapt oauth-to-key`; without it such a recording is
+  refused. The adaptation is a fixed, ordered list of named changes; each
+  attempt stores which were applied. Step 1, the only one so far: remove the
+  value `oauth-2025-04-20` from `anthropic-beta`; the body is sent unchanged.
+  Further steps are added here by decision, never chosen on the spot.
+  `compare_replay` reports adapted attempts in rows of their own (`D1a`, …);
+  they are not evidence for the strict claim.
+- Our own `user-agent`. No `x-claude-code-*`, `x-app` or other header that
+  would present the tool as Claude Code.
+- If the API rejects a request, that is a finding: record the status and the
+  error type and message, and stop. Do not try other header sets.
+- No automatic retries. One request per replay. A 429 or 529 answer says
+  nothing about D1: the request may be sent once more after a minute, counted
+  against the budget.
+- Every response is stored raw; `compare_replay` can be run again at any time.
 - Replay never executes tools; it only compares what the model asks for.
-- A replay is sent from a recording that passes `verify`. The age of the
-  recording at the time of each replay is stored and reported; whether age
-  matters (cache, thinking signatures) is a finding, not an assumption.
-- A 429 or 529 answer says nothing about D1: the request may be sent once more
-  after a minute, counted against the budget.
+- The age of the recording at the time of each replay is stored and reported.
 - K mutations are applied to the last record of the main chain only.
   `drop-last-exchange` removes the last `assistant` message and the `user`
   message immediately before it, and refuses if those two are not adjacent.

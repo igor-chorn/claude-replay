@@ -2,6 +2,42 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-02 (concept update, owner's decisions)
+
+- **Every recording names its model.** Default `dev` = `claude-haiku-5-5`;
+  a category is closed by a run on `confirm` = `claude-sonnet-5-5`. Ids in
+  `models.toml`. Reason: cost, and a recording must not change when Claude
+  Code's default model does. This replaces "Evidence recordings do not pin
+  `--model`" (after report 006).
+- **Category gate**: `dev` full matrix plus `confirm` short matrix (wording in
+  `docs/PLAN.md`). The planning chat reminds the owner at every move to a new
+  category. Category A, shown so far on `claude-fable-5-2` without `--model`,
+  is reopened until it has both runs.
+- **Accepted limits**: `claude-fable-5-2`, the account's default, is covered
+  by category A only; so is the thinking-signature path if the two chosen
+  models do not think in these scenarios.
+- **`run_case --auth` is mandatory.** Reason: which login a recording used
+  must be a stated choice, not a default.
+- **Three tools, three jobs**: `verify` judges the recording, `replay` only
+  sends, `compare_replay` judges the replays. `replay check` moves into
+  `compare_replay`.
+- **`replay` reads JSON only**, not the dump. The dump stays the source of
+  truth; `replay` trusts an extract that `verify` has passed and re-checks the
+  body's sha256. Reason: one interface between the stages, no mitmproxy and no
+  recorded credential on the replay side, and a log format that another
+  recorder could produce.
+- **Recordings of both auth kinds can be replayed; the sending is always with
+  the API key.** A subscription recording goes out only in adapted form, on an
+  explicit flag, and its results are reported apart. This replaces "the tool
+  refuses any other recording". Whether the API accepts such a request is
+  untested; task 011 finds out. Sending with a subscription token from our
+  code stays excluded.
+- **Adaptation happens in `replay`, at send time, not in `extract`.** Reason:
+  the extract must stay a faithful copy that `verify` can compare with the
+  dump.
+- **`inventory` states auth kind and model first.**
+- **Report 009 is accepted**: 42 rows, all PASS under the reworded checks.
+
 ## 2026-11-30 (after report 008)
 
 - **Category A is complete.** D1 and D2 pass on all 15 replays, K on both
