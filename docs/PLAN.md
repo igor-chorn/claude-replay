@@ -26,7 +26,7 @@ from run to run), so most checks below are deterministic.
 | D1 | Sufficient | The API accepts the replayed request: HTTP 200, the stream runs to `message_stop`, no `error` event, and no `anthropic-thinking-prefix-mismatch` response header (the API accepts a request whose text before an echoed thinking block was changed, and marks it with that header, F-053) | yes |
 | D2 | Sufficient | Total input tokens (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) of the replay equal those of the original response | yes |
 | D3 | Sufficient | One row per record. The recorded decision — `stop_reason`, the set of block types apart from `thinking`, and for a tool call the tool name and input — is reproduced by more than half of the complete unmutated replays of that record. Every deviating attempt is listed in the reason. The model's choice is not deterministic (F-050), so a single deviating attempt is reported, not failed | yes |
-| D4 | Sufficient | One row per record, over the replays that have a text answer (at least two; a replay without text is counted and left out). Coarse by design, since three replays cannot support a sharp test: (a) the median word-set similarity (Jaccard, lower-cased words) between the original and the replays is at least half the lowest similarity between two replays; (b) the original's length lies between half the shortest and twice the longest replay. The reason also states whether the tight form of (a) — median not below the lowest replay pair — holds; that form fails about one record in five by chance alone | yes |
+| D4 | Sufficient | One row per record, over the replays that have a text answer; needs three of them, otherwise SKIP (a replay without text is counted and left out). Coarse by design, since three replays cannot support a sharp test: (a) the median word-set similarity (Jaccard, lower-cased words) between the original and the replays is at least half the lowest similarity between two replays; (b) the original's length lies between half the shortest and twice the longest replay. The reason also states whether the tight form of (a) — median not below the lowest replay pair — holds; that form fails about one record in five by chance alone | yes |
 | K  | Control | Deliberately damaged logs must be noticed. Offline: each mutation makes a P or T check fail. Online: a replay of a damaged request is either rejected by the API or returns a different input-token total; "accepted with the same total" fails K | partly |
 
 T2 compares parsed JSON, not bytes. Every difference between what request
@@ -104,8 +104,10 @@ show: that the model repeats itself. Its answer, and once even its choice
 between text and a tool call, varies between identical requests.
 
 Under the rules below (models, category gate) category A is **not closed
-yet**: it needs a `dev` run and a `confirm` run. Task 010 rebuilt the tools
-(done); task 011 makes the two runs and probes the adapted replay.
+yet**. Task 011 made both runs: `confirm` (sonnet) meets its gate item;
+`dev` (haiku) meets its item except that one K mutation did not apply to the
+shape of a haiku conversation. Task 012 rewords that mutation and sends it
+once; with a PASS there category A is closed.
 
 Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -215,9 +217,10 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 - **Adapted replay** (recording made under the subscription): only with the
   explicit flag `--adapt oauth-to-key`; without it such a recording is
   refused. The adaptation is a fixed, ordered list of named changes; each
-  attempt stores which were applied. Step 1, the only one so far: remove the
-  value `oauth-2025-04-20` from `anthropic-beta`; the body is sent unchanged.
-  Further steps are added here by decision, never chosen on the spot.
+  attempt stores which were applied. It has one step, and that is the whole
+  adaptation: remove the value `oauth-2025-04-20` from `anthropic-beta`; the
+  body is sent unchanged. The API accepts this (F-062: 6 of 6, input totals
+  equal). A further step is added here only by decision.
   `compare_replay` reports adapted attempts in rows of their own (`D1a`, …);
   they are not evidence for the strict claim.
 - Our own `user-agent`. No `x-claude-code-*`, `x-app` or other header that
@@ -231,7 +234,9 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 - Replay never executes tools; it only compares what the model asks for.
 - The age of the recording at the time of each replay is stored and reported.
 - K mutations are applied to the last record of the main chain only.
-  `drop-last-exchange` removes the last `assistant` message and the `user`
-  message immediately before it, and refuses if those two are not adjacent.
+  `drop-last-exchange` removes the last `assistant` message and everything
+  before it back to and including the nearest `user` message (on some models
+  a `system`-role message stands between the two, F-058); the final prompt
+  and whatever follows the removed answer stay.
   `halve-system-message` halves the text of the first `system`-role message in
   `messages`.

@@ -2,6 +2,29 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-02 (after report 011)
+
+- **Category A on `confirm` (sonnet): gate item met.** On `dev` (haiku): met
+  except for the second K mutation, which the tool rightly refused.
+- **`drop-last-exchange` is reworded** (report 011, question 1): it removes
+  the last answer and everything back to the nearest `user` message. The gate
+  keeps both mutations; task 012 sends the reworded one once. Reason: the
+  mutation was written from the shape of a fable conversation; the gate
+  should not be bent around a tool that did not fit.
+- **D4 needs three text replays, otherwise SKIP** (question 2). Reason: with
+  two, the "lowest replay pair" is the only pair, and two identical short
+  answers make the threshold 0.5 — a FAIL that says nothing.
+- **The adaptation `oauth-to-key` is complete with its one step** (question
+  3). A subscription recording replays with the key once the OAuth beta value
+  is dropped; `data_flow`, the 1-hour cache markers and the extended-cache
+  beta value are accepted as they are (F-061, F-062).
+- **Consequence, not yet a rule**: a recording under the subscription costs no
+  credits and can still be replayed. The gate keeps asking for key recordings,
+  because only those give the strict claim.
+- **Claude Code updated itself from 2.1.332 to 2.1.333 between tasks.** The
+  two runs of one gate should come from one version; the manifest records it,
+  and a report says so when the versions differ.
+
 ## 2026-12-02 (after report 010)
 
 - **Model mismatch is a problem only for `main` requests** (report 010,
