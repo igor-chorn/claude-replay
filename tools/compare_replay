@@ -36,7 +36,8 @@ INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input
 # The API accepts a request whose text before an echoed thinking block was changed, and says so here (F-053).
 PREFIX_MISMATCH = "anthropic-thinking-prefix-mismatch"
 D3_MIN_ATTEMPTS = 2
-D4_MIN_TEXTS = 2
+# with two texts the lowest replay pair is the only pair: two identical short answers would decide the row
+D4_MIN_TEXTS = 3
 
 
 def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:

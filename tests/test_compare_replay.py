@@ -36,7 +36,7 @@ def test_passes_on_an_accepted_replay_without_the_dump(setup):
     assert rows[0][2].startswith("HTTP 200, stream of 7 events runs to message_stop, no error event, only known "
                                  "types, no anthropic-thinking-prefix-mismatch header; body sent is the recorded")
     assert rows[2][2] == "1 complete attempt(s), 2 needed"
-    assert rows[3][2] == "1 attempt(s) with a text answer, 2 needed; 0 complete attempt(s) without text left out"
+    assert rows[3][2] == "1 attempt(s) with a text answer, 3 needed; 0 complete attempt(s) without text left out"
     stored = json.loads((setup.run / "compare_replay.json").read_text())
     assert stored["run_id"] == "synthetic" and len(stored["index_sha256"]) == 64
     assert not (setup.run / "replay.json").exists()
@@ -288,31 +288,48 @@ def original_text(setup, text):
     setup.change_original([{"type": "text", "text": text}])
 
 
-def test_d4_needs_two_text_answers(setup):
+def test_d4_needs_three_text_answers(setup):
     setup.store(3)
     setup.store(3, tool_reply(READ))
     done, row = d4_row(setup)
-    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 2 needed; 1 complete attempt(s) without text "
+    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 3 needed; 1 complete attempt(s) without text "
                                "left out (2)"]
+    # two texts: the lowest replay pair would be the only pair
+    setup.store(3)
+    done, row = d4_row(setup)
+    assert done.returncode == 0
+    assert row[1:] == ["SKIP", "2 attempt(s) with a text answer, 3 needed; 1 complete attempt(s) without text "
+                               "left out (2)"]
+    assert setup.details("D4.3") == {"attempts_with_text": [1, 3], "attempts_left_out": [2]}
     setup.store(3)
     done, row = d4_row(setup)
     assert row[1] == "PASS"
-    assert row[2].startswith("2 replays with text, 1 complete attempt(s) without text left out (2); (a) median "
+    assert row[2].startswith("3 replays with text, 1 complete attempt(s) without text left out (2); (a) median "
                              "word-set similarity original-replay 1.000 >= 0.500, half the lowest replay-replay "
-                             "1.000; tight (a): yes (original-replay 1.000, 1.000; replay-replay 1.000); ")
-    assert setup.details("D4.3")["attempts_with_text"] == [1, 3]
+                             "1.000; tight (a): yes (original-replay 1.000, 1.000, 1.000; replay-replay 1.000, "
+                             "1.000, 1.000); ")
+    assert setup.details("D4.3")["attempts_with_text"] == [1, 3, 4]
     assert setup.details("D4.3")["attempts_left_out"] == [2]
+
+
+def test_two_identical_short_answers_no_longer_fail_d4(setup):
+    """The case of F-062: two equal replays put the threshold at 0.5 and failed an original that shared 3 words of 7."""
+    for _ in range(2):
+        setup.store(3, text_reply("alpha beta gamma delta"))
+    original_text(setup, "alpha beta gamma one two three")
+    done, row = d4_row(setup)
+    assert done.returncode == 0 and row[1] == "SKIP" and row[2].startswith("2 attempt(s) with a text answer, 3 needed")
 
 
 def test_d4_does_not_use_an_attempt_that_failed_d1(setup):
     setup.store(3)
     setup.store(3, text_reply("something else entirely") | {"headers": MISMATCH})
     done, row = d4_row(setup)
-    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 2 needed; 0 complete attempt(s) without text "
+    assert row[1:] == ["SKIP", "1 attempt(s) with a text answer, 3 needed; 0 complete attempt(s) without text "
                                "left out"]
 
 
-REPLAY_WORDS = "alpha beta gamma delta"   # both replays say this: lowest replay pair 1.0, half of it 0.5
+REPLAY_WORDS = "alpha beta gamma delta"   # all three replays say this: lowest replay pair 1.0, half of it 0.5
 
 
 @pytest.mark.parametrize("original, median, status, sign", [
@@ -322,8 +339,8 @@ REPLAY_WORDS = "alpha beta gamma delta"   # both replays say this: lowest replay
     ("alpha beta gamma one two three", "0.429", "FAIL", "<"),  # 3 of 7: just below
 ])
 def test_d4_threshold_is_half_the_lowest_replay_pair(setup, original, median, status, sign):
-    setup.store(3, text_reply(REPLAY_WORDS))
-    setup.store(3, text_reply(REPLAY_WORDS))
+    for _ in range(3):
+        setup.store(3, text_reply(REPLAY_WORDS))
     original_text(setup, original)
     done, row = d4_row(setup)
     assert row[1] == status
@@ -424,7 +441,7 @@ def test_plain_and_mutation_attempts_of_one_record(setup):
     done, rows = setup.check()
     assert done.returncode == 0
     assert statuses(rows) == [("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.3", "PASS"), ("D2.3.3", "PASS"),
-                              ("D3.3", "PASS"), ("D4.3", "PASS"), ("K.drop-last-exchange.3.2", "PASS")]
+                              ("D3.3", "PASS"), ("D4.3", "SKIP"), ("K.drop-last-exchange.3.2", "PASS")]
 
 
 # ---- adapted attempts: rows of their own -------------------------------------------------
@@ -434,23 +451,24 @@ ADAPTED_NOTE = "; adapted: oauth-to-key (drop-oauth-beta); recording "
 
 def test_adapted_attempts_get_a_rows(oauth_setup):
     setup = oauth_setup
-    for _ in range(2):
+    for _ in range(3):
         assert setup.store(3, None, *ADAPT) == 0
     setup.store(2, text_reply("Second answer."), *ADAPT)
     setup.store(3, text_reply(usage=OTHER_TOTAL), *ADAPT, "--mutation", "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == "strict: 0 row(s), 0 FAIL; adapted: 11 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[0] == "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL"
     assert statuses(rows) == [
         ("D1a.2.1", "PASS"), ("D2a.2.1", "PASS"), ("D3a.2", "SKIP"), ("D4a.2", "SKIP"),
         ("D1a.3.1", "PASS"), ("D2a.3.1", "PASS"), ("D1a.3.2", "PASS"), ("D2a.3.2", "PASS"),
-        ("D3a.3", "PASS"), ("D4a.3", "PASS"), ("Ka.drop-last-exchange.3.3", "PASS")]
+        ("D1a.3.3", "PASS"), ("D2a.3.3", "PASS"),
+        ("D3a.3", "PASS"), ("D4a.3", "PASS"), ("Ka.drop-last-exchange.3.4", "PASS")]
     assert ADAPTED_NOTE in rows[0][2] and ADAPTED_NOTE in rows[-1][2]
     assert "body sent is the recorded request" in rows[0][2]
     stored = json.loads((setup.run / "compare_replay.json").read_text())
     assert all(check["adapted"] for check in stored["checks"])
     assert stored["checks"][0]["adaptation"] == "oauth-to-key"
-    assert (stored["strict"], stored["adapted"]) == ({"rows": 0, "failed": 0}, {"rows": 11, "failed": 0})
+    assert (stored["strict"], stored["adapted"]) == ({"rows": 0, "failed": 0}, {"rows": 13, "failed": 0})
 
 
 def test_a_failing_adapted_row_is_fail_and_is_counted_apart(oauth_setup):
@@ -483,7 +501,7 @@ def test_strict_and_adapted_attempts_of_one_record_are_kept_apart(setup):
     assert done.stdout.splitlines()[0] == "strict: 6 row(s), 0 FAIL; adapted: 7 row(s), 2 FAIL"
     assert statuses(rows) == [
         ("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.3", "PASS"), ("D2.3.3", "PASS"),
-        ("D3.3", "PASS"), ("D4.3", "PASS"),
+        ("D3.3", "PASS"), ("D4.3", "SKIP"),
         ("D1a.3.2", "PASS"), ("D2a.3.2", "PASS"), ("D1a.3.4", "PASS"), ("D2a.3.4", "PASS"),
         ("D3a.3", "FAIL"), ("D4a.3", "SKIP"), ("Ka.halve-system-message.3.5", "FAIL")]
     by_id = {row[0]: row[2] for row in rows}

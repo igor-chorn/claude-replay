@@ -507,23 +507,67 @@ def test_adaptation_is_an_ordered_list_of_named_steps():
 
 # ---- mutations -----------------------------------------------------------------------
 
-def test_drop_last_exchange_removes_one_answer_and_its_prompt(setup):
+def rest(body: dict) -> dict:
+    return {key: value for key, value in body.items() if key != "messages"}
+
+
+def test_drop_last_exchange_removes_an_adjacent_prompt_and_answer(setup):
+    """A fable-shaped end: the last answer follows its prompt directly. Two messages go, as before."""
     original = json.loads(setup.recorded[2])
     mutated = json.loads(replay.mutate(setup.recorded[2], "drop-last-exchange"))
     roles = [m["role"] for m in original["messages"]]
     assert roles == ["user", "system", "assistant", "user", "assistant", "user"]
     assert mutated["messages"] == original["messages"][:3] + original["messages"][5:]
     assert mutated["messages"][-1] == original["messages"][-1]
-    assert {k: v for k, v in mutated.items() if k != "messages"} == \
-        {k: v for k, v in original.items() if k != "messages"}
+    assert rest(mutated) == rest(original)
 
 
-def test_drop_last_exchange_refuses_when_the_two_messages_are_not_adjacent(setup):
-    """In record 2 a system-role message sits between the first prompt and its answer."""
+def test_drop_last_exchange_removes_what_stands_between_prompt_and_answer(setup):
+    """A haiku-shaped conversation: a system-role message after every prompt (F-058). Three messages go."""
+    original = json.loads(setup.recorded[2])
+    turn = [{"role": "user", "content": "prompt {n}"}, {"role": "system", "content": [{"type": "text", "text": "note"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "answer {n}"}]}]
+    messages = []
+    for n in (1, 2, 3):
+        messages += json.loads(json.dumps(turn).replace("{n}", str(n)))
+    original["messages"] = messages + [{"role": "user", "content": "prompt 4"}, {"role": "system", "content": "note"}]
+    assert [m["role"][0] for m in original["messages"]] == list("usausausaus")
+    raw = replay.mutate(json.dumps(original).encode(), "drop-last-exchange")
+    mutated = json.loads(raw)
+    # the third prompt, its system-role message and its answer are gone; the final prompt and what follows stay
+    assert mutated["messages"] == original["messages"][:6] + original["messages"][9:]
+    assert [m["role"][0] for m in mutated["messages"]] == list("usausaus")
+    assert rest(mutated) == rest(original)
+
+
+def test_drop_last_exchange_on_the_first_exchange_and_on_a_trailing_answer(setup):
+    # record 2: user, system, assistant, user — the nearest user message is the very first one
     original = json.loads(setup.recorded[1])
     assert [m["role"] for m in original["messages"]] == ["user", "system", "assistant", "user"]
-    with pytest.raises(replay.MutationError, match="immediately before the last assistant message is not a user"):
-        replay.mutate(setup.recorded[1], "drop-last-exchange")
+    mutated = json.loads(replay.mutate(setup.recorded[1], "drop-last-exchange"))
+    assert mutated["messages"] == original["messages"][3:] and rest(mutated) == rest(original)
+    # nothing after the answer: it is removed all the same
+    original["messages"] = original["messages"][:3]
+    mutated = json.loads(replay.mutate(json.dumps(original).encode(), "drop-last-exchange"))
+    assert mutated["messages"] == [] and rest(mutated) == rest(original)
+
+
+def test_drop_last_exchange_refuses_only_without_an_answer_or_a_prompt_before_it(setup):
+    body = json.loads(setup.recorded[2])
+
+    def mutate(messages):
+        return replay.mutate(json.dumps(body | {"messages": messages}).encode(), "drop-last-exchange")
+
+    answer = {"role": "assistant", "content": "a"}
+    with pytest.raises(replay.MutationError, match="the request has no assistant message$"):
+        mutate([{"role": "user", "content": "p"}, {"role": "system", "content": "s"}])
+    with pytest.raises(replay.MutationError, match="no user message before the last assistant message"):
+        mutate([{"role": "system", "content": "s"}, answer, {"role": "user", "content": "p"}])
+    with pytest.raises(replay.MutationError, match="the request has no messages list"):
+        replay.mutate(json.dumps({k: v for k, v in body.items() if k != "messages"}).encode(), "drop-last-exchange")
+    # the last answer decides, not an earlier one
+    earlier = [{"role": "user", "content": "p"}, answer, {"role": "system", "content": "s"}, answer]
+    assert json.loads(mutate(earlier))["messages"] == []
 
 
 def test_halve_system_message_takes_the_first_of_several(setup):
@@ -553,7 +597,7 @@ def test_halve_system_message_cuts_only_that_text(setup, as_block):
 
 def test_mutations_that_do_not_apply_raise(setup):
     body = json.loads(setup.recorded[2])
-    with pytest.raises(replay.MutationError, match="no assistant message followed by a final prompt"):
+    with pytest.raises(replay.MutationError, match="the request has no assistant message"):
         replay.mutate(setup.recorded[0], "drop-last-exchange")
     no_system = json.dumps(body | {"messages": [m for m in body["messages"] if m["role"] != "system"]}).encode()
     with pytest.raises(replay.MutationError, match="no system-role message"):

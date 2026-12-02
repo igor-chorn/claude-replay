@@ -77,17 +77,20 @@ class MutationError(Exception):
 
 
 def drop_last_exchange(body: dict) -> None:
-    """Remove the last assistant message and the user message immediately before it; the final prompt stays."""
+    """Remove the last assistant message and everything before it back to and including the nearest
+    user message (on some models a system-role message stands between the two, F-058). The final
+    prompt and whatever else follows the removed answer stay."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         raise MutationError("the request has no messages list")
     answers = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
-    if not answers or answers[-1] == len(messages) - 1:
-        raise MutationError("the request has no assistant message followed by a final prompt")
+    if not answers:
+        raise MutationError("the request has no assistant message")
     last = answers[-1]
-    if last == 0 or messages[last - 1].get("role") != "user":
-        raise MutationError("the message immediately before the last assistant message is not a user message")
-    del messages[last - 1:last + 1]
+    prompts = [i for i in range(last) if messages[i].get("role") == "user"]
+    if not prompts:
+        raise MutationError("the request has no user message before the last assistant message")
+    del messages[prompts[-1]:last + 1]
 
 
 def halve_system_message(body: dict) -> None:

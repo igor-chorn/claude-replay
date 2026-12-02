@@ -844,3 +844,30 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   like the original. Tokens over the 5 requests: input 18, cache creation 0, cache read
   86,167, output 3,227. Answer time 0.8 to 15.9 s.
 - Affects: D1, D2
+
+## F-065 — The reworded `drop-last-exchange` on haiku: three messages removed, accepted with another input total, no prefix-mismatch header; the recording was 34 minutes old
+- Observed: 2026-12-02, auth kind api_key, model `claude-haiku-5-5`
+- Evidence: logs/20261202T120214Z-A1-A5/replay/005/05/attempt.json, request.body (roles and counts only), compare_replay.json
+- Detail: the mutation took `messages[9..11]` out of record 5 — user, system, assistant —
+  leaving 11 of 14 messages (roles u s a u s a u s a u s); every other key is unchanged,
+  the body is 59,564 bytes against 60,487, and the one echoed thinking block (in the
+  answer of step 2) is still there. Answer: HTTP 200, complete stream, `end_turn`, a
+  thinking block and text. Input / cache creation / cache read 2 / 7,992 / 11,962, total
+  19,956 against the original's 20,149: K passes. No `anthropic-thinking-prefix-mismatch`
+  header, as with this mutation on fable (F-053); the response has the usual 30 header
+  names. The request left 2,084 s (34 min) after the recording: the 5-minute cache of the
+  recording had expired, only the 11,962 tokens that request 1 of every key recording
+  reads (F-060) came from cache. A recording of that age replays; the oldest replay so
+  far was 29 minutes (F-048).
+- Affects: K
+
+## F-066 — With D4 needing three text replays, two stored rows change their result
+- Observed: 2026-12-02 (recomputed offline from stored responses)
+- Evidence: compare_replay.json of logs/20261130T145733Z-A1-A5, logs/20261202T120037Z-A1-A5, logs/20261202T120214Z-A1-A5, logs/20261202T120357Z-A1-A5
+- Detail: `D4a.1` of the haiku subscription recording goes from FAIL to SKIP (2 text
+  replays, F-062). `D4.5` of the fable key recording goes from PASS to SKIP: of its three
+  replays one was a tool call without text (F-050), so only 2 have text; F-055 counted it
+  as PASS over those two. Nine rows that were SKIP stay SKIP with "3 needed" in place of
+  "2 needed". No other row changes: fable key 42 rows, 41 PASS and 1 SKIP; haiku
+  subscription 22 adapted rows, 13 PASS and 9 SKIP; sonnet 20 rows as before.
+- Affects: D4
