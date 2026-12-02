@@ -2,6 +2,22 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-02 (after report 010)
+
+- **Model mismatch is a problem only for `main` requests** (report 010,
+  question 1); a response may carry the asked id with a date suffix. Other
+  request classes are listed with their model. Reason: Claude Code may send
+  auxiliary requests to another model by design.
+- **`compare_replay` refuses an extract that `verify` has not passed**
+  (question 2), like `replay`. Reason: the original side of every comparison
+  comes from that extract.
+- **The `dev` run of the category gate is recorded with the API key**, so that
+  its 15 replays are strict. The adapted replay of a subscription recording is
+  probed separately and is not part of the gate.
+- **The implementing agent's readings stand**: `--attempts N` goes pass after
+  pass; a batch stops on a missing or broken response too; the extra refusals
+  of `replay`; `Ka` rows.
+
 ## 2026-12-02 (concept update, owner's decisions)
 
 - **Every recording names its model.** Default `dev` = `claude-haiku-5-5`;

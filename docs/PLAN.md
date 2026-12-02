@@ -104,7 +104,8 @@ show: that the model repeats itself. Its answer, and once even its choice
 between text and a tool call, varies between identical requests.
 
 Under the rules below (models, category gate) category A is **not closed
-yet**: it needs a `dev` run and a `confirm` run. Tasks 010 and 011.
+yet**: it needs a `dev` run and a `confirm` run. Task 010 rebuilt the tools
+(done); task 011 makes the two runs and probes the adapted replay.
 
 Categories B–I (search, OS tools, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -117,6 +118,10 @@ subagents) come later and are out of scope until this file says otherwise.
   (`claude-sonnet-5-5`).
 - `run_case --model dev|confirm|<full id>`; default `dev`. The full id is
   passed to every step and written to the manifest together with the role.
+- A recording is consistent with its model when every inference request of
+  class `main` names exactly the model asked for, and every response to such
+  a request names that id or that id followed by a date suffix. Requests of
+  other classes may use another model; they are listed, not flagged.
 - Known limits of this choice, accepted: the model the owner's account gets by
   default (`claude-fable-5-2`) is covered by category A only; a model that
   does not think in these scenarios leaves the thinking-signature path
@@ -127,9 +132,9 @@ subagents) come later and are out of scope until this file says otherwise.
 
 A category is closed, and the next one may start, only when both exist:
 
-1. **`dev` run, full matrix**: record, `verify` all PASS, every record
-   replayed three times, `compare_replay` all PASS, K mutations on the last
-   record.
+1. **`dev` run, full matrix**: record with the API key, `verify` all PASS,
+   every record replayed three times (strict), `compare_replay` all PASS, K
+   mutations on the last record.
 2. **`confirm` run, short matrix**: record with the API key, `verify` all
    PASS, every record replayed once, `compare_replay` (D1 and D2 PASS; D3 and
    D4 report SKIP for want of attempts).
@@ -147,7 +152,7 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 
 - `verify` judges the recording only: P1, P2, T1, T2, T3. No API.
 - `replay` only sends. `compare_replay` only judges stored replay responses:
-  D1–D4 and K. No API.
+  D1–D4 and K. No API. Both refuse an extract that `verify` has not passed.
 - From `extract` on, the JSON files under `extract/` are the interface. Only
   `extract` and `verify` read `flows.mitm`. `extract/index.json` carries a
   `format_version`.
