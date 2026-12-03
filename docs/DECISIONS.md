@@ -29,6 +29,13 @@ Owner of this file: planning chat. Newest first. One entry = date, decision, rea
   exists.
 - The proposal to clear the three bookkeeping ids and test that on five
   requests is withdrawn: the session replay makes it unnecessary.
+- **`docs/OPEN_QUESTIONS.ru.md`** is started (owner): plan-level questions
+  without a final answer, or with an answer whose price is worth coming back
+  to. In Russian, written by the planning chat. First entry: the replay
+  strategy, autonomous against literal — the autonomous one hardly refers to
+  the original, the literal one does but lets tokens be compared. Autonomous
+  is the decision; whether a literal replay is kept beside it as an extra
+  check of the log is left open.
 
 ## 2026-12-03 (owner's rule on ids)
 
