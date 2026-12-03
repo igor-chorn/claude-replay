@@ -25,9 +25,14 @@ Owner of this file: planning chat. Newest first. One entry = date, decision, rea
   message id, previous request id). The byte-exact replays of category A
   sent them as recorded and stand as they are; from the session replay on
   they are the replay's own.
+- **`run_case --logdir DIR`** for the owner's manual runs (owner). A
+  directory inside the repository that git does not ignore is refused.
+  Manual runs are not evidence for a category gate.
 - **`docs/SURPRISE.ru.md`** is started: what turned out different from what
   we thought and changed the plan. In Russian, for the owner, written by the
-  planning chat. First entry: the thread continuation.
+  planning chat. Entries so far: the thread continuation; `data_flow` absent
+  with the key; a tool call instead of text on an identical request; the API
+  accepting an altered history and only marking the answer.
 
 ## 2026-12-02 (after report 013)
 
