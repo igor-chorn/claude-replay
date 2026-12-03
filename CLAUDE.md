@@ -60,9 +60,13 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
 8. **Every recording names its model and its auth.** `run_case` gets the
    model from `models.toml` (`dev` unless the task says otherwise) and
    `--auth` has no default. Never rely on Claude Code's default model.
-9. **A replay refers only to ids of its own session.** It takes content from
-   the recording, never an id that names something the server made in the
-   recorded session. A `continue` request is never sent as recorded.
+9. **The replay session is autonomous.** It sends nothing that the model or
+   the server produced in the recorded session: no recorded answers as
+   history, no recorded thinking blocks, no recorded ids. From the recording
+   it takes what the client supplied (system prompt, tools, settings,
+   prompts, system-role messages) and, as the one exception, the content of
+   tool results. A `continue` request is never sent as recorded. Until the
+   session replay exists, `replay` sends only the first record of a chain.
 
 ## Terms
 

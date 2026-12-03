@@ -4,10 +4,10 @@ Read `docs/DECISIONS.md` (section "2026-12-02 (after report 013)") and, in
 `docs/PLAN.md`, rows T2 and T4 of the checks table, rules R6 and R7, and the
 stages of category C, and in "Replay rules" the paragraph on ids. Report 013
 is accepted; questions 1 and 2 are answered there. Question 3 is answered by
-the owner's rule of 2026-12-03 (section "2026-12-03" of the decisions): a
-replay never refers to a message of the recorded session. So a `continue`
-record is **not** sent as recorded, in this task or later; replaying a tool
-loop is task 015.
+the owner's principle of 2026-12-03 (section "autonomous replay session" of
+the decisions, and `CLAUDE.md` rule 9): a replay sends nothing the model or
+the server produced in the recorded session, tool results excepted. Replaying
+anything but the first record of a chain is therefore task 015, not this one.
 
 This task spends a little of the owner's API credits. The budget is a hard
 limit.
@@ -25,11 +25,16 @@ limit.
 3. **`extract`**: the index says for each record whether it is `create` or
    `continue`, and for a `continue` record which records make up its
    conversation.
-4. **`replay` listing** shows the kind of each record. A `continue` record
-   cannot be sent: the tool refuses and says that such a request names a
-   message of the recorded session and needs the session replay, which does
-   not exist yet. There is no flag to override this. `--all` skips
-   `continue` records and says how many it skipped.
+4. **`replay` sends only the first record of a chain.** The listing shows
+   for each record its kind (`create`, `continue`) and whether it can be
+   sent. Any other record is refused, with the reason: a later `create`
+   record carries recorded answers and ids as history, a `continue` record
+   names a message of the recorded session; both need the session replay,
+   which does not exist yet. There is no flag to override this. `--all`
+   sends what can be sent and says how many records it left out.
+   `--mutation` and `--adapt` keep working on a first record.
+   The stored replays of earlier tasks stay on disk and `compare_replay`
+   still reads them.
 5. **`run_case`** removes the files the fixture created from the scratch
    directory after the last listing; `--keep-scratch` keeps them. Files the
    session itself created stay.
@@ -91,12 +96,24 @@ Nothing else is sent. No `continue` record, on any recording.
   `data_flow`, headers, sizes.
 - **Key vs subscription in category C**: number of requests per step, tools
   offered, usage per request.
-- **Ids in the requests**: for a `create` and a `continue` request, every
-  field whose value is an id made by the server in this session (message
-  ids, request ids, `tool_use` ids), by JSON path, and which earlier response
-  or header each one comes from. Which of them sit in `messages` and point at
-  a block of the same body, and which point outside the body. Task 015 needs
-  this list.
+- **Where each part of a request comes from** — task 015 is built on this
+  list. For a first `create` request, a later `create` request and a
+  `continue` request, by JSON path:
+  - what the client supplies and repeats unchanged (system blocks, tools,
+    settings);
+  - what the client supplies anew with each step (the prompt, system-role
+    messages, cache markers);
+  - what the model produced earlier and the client sends back (assistant
+    messages: text, thinking with signature, `tool_use`);
+  - tool results;
+  - ids made by the server (message ids, request ids, `tool_use` ids): each
+    field, and which earlier response or header its value comes from;
+  - ids and counters made by the client (session id, prompt id, turn index,
+    the hash in the billing line): each field, how long a value lives (one
+    request, one step, the session), and where else the same value appears
+    (request headers, `metadata`);
+  - which of the ids in `messages` point at a block of the same body.
+  Names, paths and lifetimes only, no values.
 - **The `create` replay**: D1, D2, and whether the model called the same tool
   (name) with the same input (yes/no) as in the recording.
 - **T4**: equal in how many of how many, per recording.

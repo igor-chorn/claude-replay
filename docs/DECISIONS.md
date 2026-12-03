@@ -2,6 +2,34 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-03 (autonomous replay session; owner's global principle)
+
+- **The replay session is as autonomous as it can be** (owner, global
+  principle). It does not send anything the model or the server produced in
+  the recorded session: no recorded answers as history, no recorded thinking
+  blocks, no recorded ids. Its history is its own answers. This widens the
+  rule on ids below from ids to all model-made content.
+- **One exception, named by the owner: tool results.** They come from the
+  recording, because the replay does not execute tools.
+- **The owner found the problem in category A**: its replays carried the
+  recorded answers as history and three ids of the recorded session
+  (`cc_prev_req`, `diagnostics.previous_message_id`, and under the
+  subscription `data_flow.previous_message_ids`). The API accepted them; the
+  method is nevertheless dropped.
+- **Client-made ids of a session are made anew** (session id, prompt id).
+  Reason: the same principle; they name the recorded session.
+- **Until the session replay exists, `replay` sends only the first record of
+  a chain.** Reason: it is the only record without recorded history or ids.
+- **Cost, stated and accepted**: token-for-token equality of the input (D2)
+  remains only for the first request of a session; after it the conversation
+  is the replay's own. The record-by-record results of category A stand as
+  they were recorded and are not repeated in that form.
+- **Session replay is built on category A first, then category C** (task
+  015). D2–D4, K and the category gate are reworded for it before its data
+  exists.
+- The proposal to clear the three bookkeeping ids and test that on five
+  requests is withdrawn: the session replay makes it unnecessary.
+
 ## 2026-12-03 (owner's rule on ids)
 
 - **A replay refers only to ids of its own session** (owner). From the
