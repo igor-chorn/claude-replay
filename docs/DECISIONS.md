@@ -2,6 +2,32 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-03 (after report 014; session replay specified)
+
+- **The edges rule is part of R7** (report 014, question 1).
+- **No K mutation can be sent for a scenario until the session replay
+  exists** (question 2): intended.
+- **`cch` is sent as recorded** (question 3). It is a per-request value the
+  client computes; we cannot compute it. Damaged requests of category A went
+  out with a stale `cch` and were accepted (F-053). Listed as an open
+  question.
+- **The session id inside `metadata.user_id` is made anew; the device and
+  account ids stay** (question 4). Reason: they name the installation and
+  the account, not the recorded session.
+- **Checks for a session replay are S1–S4 and SK, and the category gate is
+  reworded** (`docs/PLAN.md`), fixed before any session-replay data exists.
+  Token equality is asked of the first request only. S3 and S4, which
+  measure whether the model takes the same path again, are reported and do
+  not decide the gate; the gate asks instead that at least one of three
+  sessions runs through without diverging.
+- **Script-following rule** for the session replay: same tools by name and
+  number → recorded results; text where tools were recorded → the step ends
+  early; tools without a fitting recorded result → the session stops.
+- **Category A is replayed again as a session** before its closure counts
+  under the new method; the existing key recordings are used, no new ones.
+- **The implementing agent's readings in report 014 stand** (rule counts per
+  part, T4 row placement, `format_version` 2).
+
 ## 2026-12-03 (autonomous replay session; owner's global principle)
 
 - **The replay session is as autonomous as it can be** (owner, global

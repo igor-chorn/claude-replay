@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-03 (autonomous replay session).
+Owner of this file: planning chat. Last updated: 2026-12-03 (after report 014; session replay specified).
 
 ## Goal
 
@@ -29,6 +29,11 @@ from run to run), so most checks below are deterministic.
 | D3 | Sufficient | One row per record. The recorded decision is reproduced by more than half of the complete unmutated replays of that record. A decision is the `stop_reason` and the set of block types apart from `thinking`; for a tool call also the names of the tools called, in order. The tool input is compared and the number of replays with an identical input is reported, but it does not decide the row: a model words the same command in different ways (fixed before any category C data existed). Every deviating attempt is listed. The model's choice is not deterministic (F-050), so a single deviating attempt is reported, not failed | yes |
 | D4 | Sufficient | One row per record, over the replays that have a text answer; needs three of them, otherwise SKIP (a replay without text is counted and left out). Coarse by design, since three replays cannot support a sharp test: (a) the median word-set similarity (Jaccard, lower-cased words) between the original and the replays is at least half the lowest similarity between two replays; (b) the original's length lies between half the shortest and twice the longest replay. The reason also states whether the tight form of (a) — median not below the lowest replay pair — holds; that form fails about one record in five by chance alone | yes |
 | K  | Control | Deliberately damaged logs must be noticed. Offline: each mutation makes a P or T check fail. Online: a replay of a damaged request is either rejected by the API or returns a different input-token total; "accepted with the same total" fails K | partly |
+| S1 | Sufficient (session) | Every request of a session replay is accepted: HTTP 200, the stream runs to `message_stop`, no `error` event, no `anthropic-thinking-prefix-mismatch` header | yes |
+| S2 | Sufficient (session) | The first request of the session has the same total of input tokens as the recorded first request. It is the only request with no history of the replay's own. For every later request the replay's total, the recorded total and their difference are reported, not judged | yes |
+| S3 | Sufficient (session) | One row per step, over the sessions that reached the step. A step **follows the script** when each of its responses makes the recorded kind of decision: the same tools by name and number where the recording called tools, a text answer where the recording ended. Other outcomes: **ended early** (text where the recording called tools), **diverged** (tools for which the recording has no result; the session stops), **not reached**. PASS when more than half of those sessions follow the script. The number of tool calls with an input identical to the recorded one is reported | yes |
+| S4 | Sufficient (session) | One row per step: the final text answer of the step in the replays against the recorded one, measured as in D4; needs three sessions with a text answer for that step | yes |
+| SK | Control (session) | A session whose first request is sent damaged (`halve-system-message` on that request) is rejected or shows another input total for it than the recorded one | yes |
 
 T2 compares parsed JSON, not bytes. Every difference between what request
 N+1 should contain and what it does contain is either covered by a named rule
@@ -51,7 +56,7 @@ responses before it, which also supports completeness.
 | R4 | `diagnostics.previous_message_id` must be null on the first record of a chain and otherwise equal the message id of the previous record's response | F-028 |
 | R5 | Applies to a chain whose requests carry `data_flow` (subscription login; absent with the API key, F-042): `data_flow.previous_message_ids` must be exactly a list of one entry, the message id of the previous record's response. `data_flow` must be present in every request of a chain or in none; a chain where only some requests have it fails T2. For a chain without it the row says "R5 not applicable" | F-028, F-037, F-042 |
 | R6 | A `continue` request (`thread.type` `continue`): `thread.previous_message_id` is the message id of the previous record's response; `messages` is one `user` message whose `tool_result` blocks carry the `tool_use` ids of that response, in order and in number, followed by `system`-role messages only; `system` is the billing line alone (R3); `tools` is absent; if the chain carries `data_flow`, `data_flow.edges` has one entry per tool result with those ids; every other key equals the step's `create` request | F-067, F-070 |
-| R7 | A `create` request: its `messages` start with the conversation rebuilt from the log — the previous `create` request's messages, then for each `continue` request since then the assistant message assembled from the response before it followed by that request's messages, then the assistant message assembled from the last response (R2 applies) — and then only new content. `system`, `tools` and the other keys are compared with the previous `create` request, not the previous record. With no `continue` request in between this is the rule category A was checked by | F-068 |
+| R7 | A `create` request: its `messages` start with the conversation rebuilt from the log — the previous `create` request's messages, then for each `continue` request since then the assistant message assembled from the response before it followed by that request's messages, then the assistant message assembled from the last response (R2 applies) — and then only new content. `system`, `tools` and the other keys are compared with the previous `create` request, not the previous record. If the chain carries `data_flow`, `data_flow.edges` is the previous `create` request's list followed by the edges of the `continue` requests since then. With no `continue` request in between this is the rule category A was checked by | F-068, F-077 |
 
 ## Terms
 
@@ -152,12 +157,14 @@ Stages:
 2. **Rules and facts** (task 014): R6, R7 and T4 in `verify`; the same cases
    recorded with the API key; one replay of a tool-calling first record; the
    list of server-made ids in the requests.
+2a. Task 014: **done.** R6, R7, T4 in `verify`; every category C recording
+   passes, key and subscription. Claude Code continues threads with the key
+   too (F-074). A first record that calls a tool replays with an equal input
+   total and the same tool, worded differently (F-079).
 3. **Session replay** (task 015): a run is replayed as an autonomous session
-   (see "Replay rules"). Built and tried first on category A, which has no
-   tools, then on category C. The D checks, K and the wording of the category
-   gate are adjusted to it in the same step.
-4. **Category gate**: `dev` full matrix and `confirm` short matrix, with the
-   API key.
+   (see "Replay rules"); checks S1–S4 and SK. Built and tried on `dev`: first
+   category A, which has no tools, then category C.
+4. **Category gate** for A again and for C: the `confirm` runs (task 016).
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -182,18 +189,21 @@ subagents) come later and are out of scope until this file says otherwise.
 
 ## Category gate
 
-*The two items below describe the record-by-record replay. With the session
-replay (task 015) "every record replayed three times" becomes "the run
-replayed three times as a session"; the wording is fixed then.*
+A category is closed, and the next one may start, only when both exist.
+Fixed on 2026-12-03, before any session-replay data existed.
 
-A category is closed, and the next one may start, only when both exist:
+1. **`dev` run**: a recording with the API key; `verify` all PASS; the run
+   replayed three times as a session; S1 and S2 PASS in all three; at least
+   one of the three sessions runs through every step without diverging; SK
+   PASS. S3 and S4 are reported.
+2. **`confirm` run**: a recording with the API key; `verify` all PASS; the
+   run replayed once as a session; S1 and S2 PASS.
 
-1. **`dev` run, full matrix**: record with the API key, `verify` all PASS,
-   every record replayed three times (strict), `compare_replay` all PASS, K
-   mutations on the last record.
-2. **`confirm` run, short matrix**: record with the API key, `verify` all
-   PASS, every record replayed once, `compare_replay` (D1 and D2 PASS; D3 and
-   D4 report SKIP for want of attempts).
+Why S3 and S4 do not decide the gate: they measure whether the model takes
+the same path twice. The gate is about the log and the replay built from it.
+
+Category A was closed on 2026-12-02 by the record-by-record replay, which is
+no longer used. It is replayed again as a session in task 015; C follows.
 
 The planning chat reminds the owner of this gate at every move to a new
 category; a task for a new category is not written before the gate is met.
@@ -284,24 +294,42 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
     from the replay's previous response, a `tool_use_id` from the replay's
     own tool call; per-session ids that the client makes (session id, prompt
     id) are made anew. Where the replay has no predecessor the field is
-    empty, as at the start of a chain. The exact list of fields is fixed
-    with task 015, from what task 014 records.
-- **How a session replay runs** (outline; wording with task 015). The steps
-  of a run are sent in order, and the requests inside a step in order.
-  - The first request of the session is the recorded first request: it has no
-    history. It is the one request that is comparable token for token.
+    empty, as at the start of a chain. The fields are listed below.
+- **Where each part of a replayed request comes from** (from F-078).
+
+  | Part | Source in a session replay |
+  |---|---|
+  | `model`, `max_tokens`, `stream`, `thinking`, `context_management`, `output_config`, `system[1..]`, `tools` | the recorded request at the same place in the script |
+  | the step's prompt, the `system`-role messages, the cache marker | the recorded request |
+  | `assistant` messages in the history (text, thinking with signature, `tool_use`) | the replay's own responses |
+  | `tool_result`: `content`, `is_error` | the recorded request (the one exception) |
+  | `tool_result.tool_use_id`, `tool_use.id` | the replay's own `tool_use` blocks, matched in order |
+  | `thread.previous_message_id`, `diagnostics.previous_message_id`, `data_flow.previous_message_ids` | the message id of the replay's previous response; empty in the first request |
+  | `cc_prev_req` in the billing line | the `request-id` header of the replay's previous response; absent in the first request |
+  | session id (`metadata.user_id` → `session_id`, `data_flow.session.id`, `data_flow.edges[].destination.id`) | made anew, one per session replay |
+  | prompt id (`cc_prompt_id` in the billing line) | made anew, one per step |
+  | `data_flow.edges[].trigger.tool_use_id` | the replay's own `tool_use` ids |
+  | `metadata.user_id` → `device_id`, `account_uuid`; `cc_version`, `cc_entrypoint`, `cc_turn_origin`, `cc_prompt_index`, `cc_turn_index` | the recorded request |
+  | `cch` in the billing line | the recorded request: a per-request value the client computes and we cannot (see `docs/OPEN_QUESTIONS.ru.md`) |
+  | request headers | as for every replay: `anthropic-version`, `anthropic-beta`, `content-type` recorded, our own `user-agent`, the key; nothing else |
+
+- **How a session replay runs.** The steps of a run are sent in order, and
+  the requests inside a step in order.
+  - The first request of the session is the recorded first request with the
+    session id and the prompt id made anew. It has no history.
   - A later full (`create`) request is built from the replay's own
     conversation so far, put together the way rule R7 describes for Claude
-    Code, followed by the recorded new content of that step.
+    Code (R2 included), followed by the recorded new content of that step.
   - A `continue` request carries the recorded tool results, tied to the
     replay's own previous response.
-  - The replay follows the recording as a script. Where the recorded model
-    called tools and the replay's model calls the same tools (same number,
-    same names), the recorded results are given in order; a differing input
-    alone does not matter. Where the replay's model answers with text
-    instead, the step simply ends there. Where it calls tools for which the
-    recording has no result, the session cannot go on: it stops and is
-    marked as diverged.
+  - The replay follows the recording as a script, response by response.
+    Recorded tools and the replay calls the same tools (same number, same
+    names in order): the recorded results are given in order; a differing
+    input does not matter. Recorded tools and the replay answers with text:
+    the step ends early and the session goes on with the next step. The
+    replay calls tools where the recording has no fitting result (other
+    names, another number, or a call where the recording ended with text):
+    the session stops and is marked as diverged.
 - **What this costs.** After the first request the replay's conversation is
   not the recorded one, so input totals can no longer be expected to be
   equal; they are reported. The exact, record-by-record comparison that
