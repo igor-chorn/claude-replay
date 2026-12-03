@@ -12,7 +12,8 @@ import pytest
 
 from conftest import TOOLS, load_tool
 from synthetic import (
-    BODY_SENTINEL, NAMED, THINKING, USAGE_START, chain_run, events_for, read_flows, sse, user, write_flows,
+    BODY_SENTINEL, NAMED, THINKING, USAGE_START, chain_run, events_for, read_flows, results, sse, tool_use, user,
+    write_flows,
 )
 
 replay = load_tool("replay")
@@ -32,6 +33,12 @@ RECORDS = [
      "blocks": [{"type": "text", "text": "Hello there."}]},
     {"step": 2, "new": [user("prompt 2")], "blocks": [THINKING, {"type": "text", "text": "Second answer."}]},
     {"step": 3, "new": [user("prompt 3")], "blocks": [{"type": "text", "text": ORIGINAL_TEXT}]},
+]
+# a tool loop as Claude Code sends it: a create request, a continue request, a create request (F-067)
+THREAD_RECORDS = [
+    {"step": 1, "new": [user("prompt 1"), {"role": "system", "content": SYSTEM_TEXT}], "blocks": [tool_use(1)]},
+    {"step": 1, "new": [results(1)], "blocks": [{"type": "text", "text": "Hello there."}]},
+    {"step": 2, "new": [user("prompt 2")], "blocks": [{"type": "text", "text": ORIGINAL_TEXT}]},
 ]
 # the recorded responses count 3 + 10 + 20 input tokens (synthetic.USAGE_START)
 SAME_TOTAL_OTHER_SPLIT = {"input_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 30}
@@ -96,10 +103,10 @@ def busy_reply(status=429, kind="rate_limit_error"):
 class Setup:
     """A run that was extracted and verified and then lost its dump: all that replay may rely on."""
 
-    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key"):
+    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False):
         self.server = server
         self.base = f"http://127.0.0.1:{server.server_port}"
-        self.run = chain_run(tmp_path, records, manifest_extra=NAMED | {"auth_kind": auth_kind})
+        self.run = chain_run(tmp_path, records, manifest_extra=NAMED | {"auth_kind": auth_kind}, threads=threads)
         self.flows = read_flows(self.run)
         for flow in self.flows:
             if auth_kind == "api_key":
@@ -148,9 +155,12 @@ class Setup:
                               capture_output=True, text=True, timeout=60)
 
     def store(self, record, reply=None, *extra, base=None):
-        """tools/replay in-process (faster), for tests that only need the stored attempt."""
+        """An attempt on disk for any record, as tools/replay stored them before it sent first records
+        only; such attempts stay on disk and tools/compare_replay still reads them. In-process."""
         self.server.reply, self.server.replies = reply or text_reply(), []
-        return replay.main(self.arguments(record, extra, base))
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(replay, "later_record_problem", lambda entry: None)
+            return replay.main(self.arguments(record, extra, base))
 
     def check(self):
         """tools/compare_replay as a subprocess: (CompletedProcess, rows as [id, status, reason])."""
@@ -206,6 +216,12 @@ def setup(tmp_path, api):
 @pytest.fixture
 def oauth_setup(tmp_path, api):
     return Setup(tmp_path, api, auth_kind="oauth")
+
+
+@pytest.fixture
+def single(tmp_path, api):
+    """A run of one record: the first of its chain and the last, so a mutation applies to it."""
+    return Setup(tmp_path, api, records=RECORDS[:1])
 
 
 def statuses(rows) -> list[tuple[str, str]]:

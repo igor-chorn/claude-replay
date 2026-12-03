@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The recording is consistent: checks P1, P2, T1, T2 and T3 of docs/PLAN.md on one run directory.
+"""The recording is consistent: checks P1, P2, T1, T2, T3 and T4 of docs/PLAN.md on one run directory.
 
     uv run tools/extract logs/<run-id>
     uv run tools/verify logs/<run-id>
@@ -8,8 +8,11 @@ Judges the recording only; nothing here looks at replays (that is tools/compare_
 
 Rows: P1 and T1 for the run, P2.<step> and T3.<step> for every step,
 T2.0 for the first record of every chain (rule R0; R5 and the data_flow part
-of R0 apply only to a chain whose requests carry data_flow), T2.<n> for every pair of
-consecutive records of a chain. Each row is PASS,
+of R0 apply only to a chain whose requests carry data_flow), T2.<n> for every
+further record of a chain against the log before it: a create request, which
+carries the whole conversation, by rule R7, a continue request, which
+continues a thread, by rule R6. T4.<step> for every step that has tool
+results: they are what the CLI reported. Each row is PASS,
 FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
 per difference that no allow-list rule covers. The same goes to
 logs/<run-id>/verify.json, together with the sha256 of the extract/index.json
@@ -30,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extracted import ExtractError, load_index, load_manifest  # noqa: E402
 from rundata import (  # noqa: E402
     CLEAN_REMOVES, USAGE_FIELDS, analyse_run, build_index, chain_start_problems, compare_pair, data_flow_count,
-    flow_class, message_text, read_proxy_log, sanitize_path, sha256, usage_numbers,
+    flow_class, message_text, read_proxy_log, sanitize_path, sha256, tool_results, usage_numbers,
 )
 
 MAX_LINES = 40  # differences printed per pair; verify.json always has all of them
@@ -202,9 +205,14 @@ def difference_line(d: dict) -> str:
             f"[{d['rule'] or 'no rule'}]")
 
 
+def blocks_text(messages: list[dict]) -> str:
+    return ", ".join(f"{m['role']}[{', '.join(f'{k} x{v}' for k, v in sorted(m['blocks'].items()))}]"
+                     for m in messages) or "nothing"
+
+
 def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
-    """Exact: a chain starts as rule R0 says (T2.0), and per pair request N+1 is request N plus the
-    assembled response N plus new content (T2.<n>)."""
+    """Exact: a chain starts as rule R0 says (T2.0), and every further request is what the log before
+    it predicts (T2.<n>): a create request by R7, a continue request by R6."""
     rows = []
     if chain_errors:
         rows.append({"id": "T2", "status": "FAIL", "reason": "; ".join(chain_errors)})
@@ -220,7 +228,7 @@ def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
             ids = ("previous_message_ids empty" if data_flow_count(chain["records"])
                    else "no data_flow in the chain (R5 not applicable)")
             rows.append({"id": "T2.0", "status": "PASS", "reason": (
-                f"{head}: no cc_prev_req in the billing line, previous_message_id null, {ids}; "
+                f"{head}: a create request, no cc_prev_req in the billing line, previous_message_id null, {ids}; "
                 f"rules applied: R0 x1")})
     pairs = [(chain, a, b) for chain in chains for a, b in zip(chain["records"], chain["records"][1:])]
     for number, (chain, previous, following) in enumerate(pairs, start=1):
@@ -230,26 +238,99 @@ def check_t2(chains: list[dict], chain_errors: list[str]) -> list[dict]:
         if pair["problem"]:
             rows.append({"id": f"T2.{number}", "status": "FAIL", "reason": f"{head}: {pair['problem']}"})
             continue
+        head += f", {pair['kinds'][0]} -> {pair['kinds'][1]}, {pair['checked_by']}"
         uncovered = [d for d in pair["differences"] if d["rule"] is None]
-        tail = ", ".join(f"{m['role']}[{', '.join(f'{k} x{v}' for k, v in sorted(m['blocks'].items()))}]"
-                         for m in pair["tail"]) or "nothing"
         applied = "rules applied: " + (", ".join(f"{rule} x{n}" for rule, n in sorted(pair["rules"].items()))
                                        or "none")
         if not pair["r5_applies"]:
             applied += "; R5 not applicable (no data_flow in the chain)"
-        if uncovered:
-            stop = pair["prefix_stops_at"]
-            prefix = (f"expected prefix of {pair['prefix_messages']} messages stops matching at messages[{stop}]"
-                      if stop is not None else f"expected prefix of {pair['prefix_messages']} messages matches")
-            broken = sorted({d["violates"] for d in uncovered if d.get("violates")})
-            reason = (f"{head}: {len(uncovered)} difference(s) not covered by a rule"
-                      + (f" ({', '.join(broken)} violated)" if broken else "")
-                      + f"; {prefix}; new tail: {tail}; {applied}")
+        broken = sorted({d["violates"] for d in uncovered if d.get("violates")})
+        count = (f"{len(uncovered)} difference(s) not covered by a rule"
+                 + (f" ({', '.join(broken)} violated)" if broken else ""))
+        if pair["kinds"][1] == "continue":
+            content = f"{blocks_text(pair['tail'])}; {applied}"
+            if uncovered:
+                reason = f"{head}: {count}; the request carries: {content}"
+            else:
+                reason = (f"{head}: the request continues the thread at the previous response and answers its "
+                          f"tool_use blocks in order; system is the billing line alone, no tools; the other keys "
+                          f"equal those of the create request of flow {pair['reference_flow']} or are as the "
+                          f"rules predict; the request carries: {content}")
         else:
-            reason = (f"{head}: expected prefix of {pair['prefix_messages']} messages matches; system, tools and "
-                      f"other keys equal or as the rules predict; new tail: {tail}; {applied}")
+            size = f"expected prefix of {pair['prefix_messages']} messages"
+            flows = pair["rebuilt_from"]
+            if len(flows) > 1:
+                size += (f" (rebuilt from the create request of flow {flows[0]} and {len(flows) - 1} continue "
+                         f"request(s) since)")
+            tail = blocks_text(pair["tail"])
+            if uncovered:
+                stop = pair["prefix_stops_at"]
+                prefix = f"{size} stops matching at messages[{stop}]" if stop is not None else f"{size} matches"
+                reason = f"{head}: {count}; {prefix}; new tail: {tail}; {applied}"
+            else:
+                reason = (f"{head}: {size} matches; system, tools and other keys equal or as the rules predict; "
+                          f"new tail: {tail}; {applied}")
         rows.append({"id": f"T2.{number}", "status": "FAIL" if uncovered else "PASS", "reason": reason,
-                     "details": pair["differences"], "tail": pair["tail"], "rules": dict(pair["rules"])})
+                     "details": pair["differences"], "tail": pair["tail"], "rules": dict(pair["rules"]),
+                     "kinds": pair["kinds"], "checked_by": pair["checked_by"]})
+    return rows
+
+
+def check_t4(steps: list[int], cli: dict, in_step: dict) -> list[dict]:
+    """Exact, per step with tool results: every tool_result a request carries has the content of the
+    CLI's user event for the same tool_use id, and every such CLI event is in a request.
+
+    A tool result belongs to the step whose requests carry it first; its row also covers the later
+    requests that carry it again as history."""
+    reported, sent, first_step = {}, collections.defaultdict(list), {}
+    unnamed = collections.Counter()
+    for step in steps:
+        for result in cli["steps"].get(step, {}).get("tool_results", []):
+            reported.setdefault(result["tool_use_id"], []).append((step, result["content_sha256"]))
+        for record in in_step[step]:
+            for result in tool_results((record["request"] or {}).get("messages")):
+                if not isinstance(result["tool_use_id"], str):
+                    unnamed[step] += 1
+                    continue
+                first_step.setdefault(result["tool_use_id"], step)
+                sent[result["tool_use_id"]].append(result["content_sha256"])
+    rows = []
+    for step in steps:
+        mine = [i for i, at in first_step.items() if at == step]
+        events = [i for i, found in reported.items() if any(at == step for at, _ in found)]
+        if not mine and not events and not unnamed[step]:
+            continue
+        failures = []
+        if unnamed[step]:
+            failures.append(f"{unnamed[step]} tool_result block(s) in requests without a tool_use_id")
+        no_event = sum(i not in reported for i in mine)
+        if no_event:
+            failures.append(f"{no_event} tool result(s) in requests have no user event in the CLI output")
+        elsewhere = sum(i in reported and all(at != step for at, _ in reported[i]) for i in mine)
+        if elsewhere:
+            failures.append(f"{elsewhere} tool result(s) have their CLI user event in another step")
+        no_request = sum(i not in sent for i in events)
+        if no_request:
+            failures.append(f"{no_request} tool-result user event(s) of the CLI output are in no request")
+        misplaced = sum(i in first_step and first_step[i] != step for i in events)
+        if misplaced:
+            failures.append(f"{misplaced} tool-result user event(s) of the CLI output are for a tool result that "
+                            f"a request of another step sent first")
+        twice = sum(len(reported[i]) > 1 for i in events)
+        if twice:
+            failures.append(f"{twice} tool_use id(s) have more than one user event in the CLI output")
+        unequal = sum(i in reported and any(sha != reported[i][0][1] for sha in sent[i]) for i in mine)
+        if unequal:
+            failures.append(f"{unequal} tool result(s) differ in content from the CLI user event of the same "
+                            f"tool_use_id")
+        if failures:
+            rows.append({"id": f"T4.{step}", "status": "FAIL", "reason": "; ".join(failures)})
+        else:
+            occurrences = sum(len(sent[i]) for i in mine)
+            rows.append({"id": f"T4.{step}", "status": "PASS", "reason": (
+                f"{len(mine)} tool result(s) first sent in this step, {occurrences} time(s) in all requests of "
+                f"the run: content equals the CLI user event of the same tool_use_id (sha256) in {len(mine)} of "
+                f"{len(mine)}; all {len(events)} tool-result user event(s) of the CLI output are in a request")})
     return rows
 
 
@@ -270,6 +351,7 @@ def verify(run_dir: Path) -> tuple[list[dict], str | None]:
     rows.append(row("T1", t1))
     rows += check_t2(run["chains"], run["chain_errors"])
     rows += [row(f"T3.{step}", check_t3(step, cli, in_step[step])) for step in steps]
+    rows += check_t4(steps, cli, in_step)
     return rows, index_sha256
 
 

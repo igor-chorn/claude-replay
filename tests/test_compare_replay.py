@@ -50,9 +50,9 @@ def test_without_attempts_it_judges_nothing(setup):
 
 def test_needs_an_extract_of_the_known_format(setup):
     setup.store(3)
-    setup.edit_json("extract/index.json", lambda index: index.update(format_version=2))
+    setup.edit_json("extract/index.json", lambda index: index.update(format_version=3))
     done = run_tool(setup)
-    assert done.returncode == 2 and "has format_version 2, this tool reads 1" in done.stderr
+    assert done.returncode == 2 and "has format_version 3, this tool reads 2" in done.stderr
     (setup.run / "extract" / "index.json").unlink()
     done = run_tool(setup)
     assert done.returncode == 2 and "index.json not found: run tools/extract first" in done.stderr

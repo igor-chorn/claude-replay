@@ -6,8 +6,10 @@ import sys
 import time
 import tomllib
 
+import pytest
 from mitmproxy import io as mitm_io
 
+import cases
 from conftest import CAPTURE_OPTIONS, MITMDUMP, REPO, SSE_EVENTS, TOOLS, free_port, load_tool
 
 ENV_NAMES = ["HOME", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "PATH", "PWD", "SHLVL"]
@@ -422,11 +424,12 @@ def listing(run, n):
     return json.loads((run / "scratch" / f"{n:02d}.json").read_text())
 
 
-def test_fixture_is_made_before_the_first_step_and_listed_after_each(tmp_path, confdir, sse_server):
+@pytest.mark.parametrize("keep", [False, True])
+def test_fixture_is_made_before_the_first_step_and_listed_after_each(tmp_path, confdir, sse_server, keep):
     setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
     with_extras(setup)
     setup.cases_file.write_text(setup.cases_file.read_text().replace("?case=2", "?make-file=2"))
-    done = setup.run_case("T1-T2")
+    done = setup.run_case("T1-T2", *(["--keep-scratch"] if keep else []))
     assert done.returncode == 0, done.stdout + done.stderr
     run, manifest = setup.only_run()
 
@@ -439,9 +442,17 @@ def test_fixture_is_made_before_the_first_step_and_listed_after_each(tmp_path, c
     # the files were there when the first step started, with exactly their sizes
     assert first["files"] == [[f["path"], f["size"]] for f in FIXTURE_FILES]
     scratch = tmp_path / "scratch" / run.name
-    assert (scratch / "media" / "big.bin").read_bytes() == b"x" * 150000
-    assert (scratch / "notes" / "todo.txt").read_bytes() == b"x" * 420
-    assert (scratch / "empty.txt").read_bytes() == b""
+    left = sorted(str(path.relative_to(scratch)) for path in scratch.rglob("*"))
+    if keep:
+        # the fixture stays where the session left it
+        assert (scratch / "media" / "big.bin").read_bytes() == b"x" * 150000
+        assert (scratch / "notes" / "todo.txt").read_bytes() == b"x" * 420
+        assert (scratch / "empty.txt").read_bytes() == b""
+        assert (manifest["fixture_files_removed"], manifest["scratch_entries_left"]) == (None, 4)
+    else:
+        # removed after the last listing, with the directories it made; what the session made stays
+        assert left == ["made", "made/by-claude.txt"]
+        assert (manifest["fixture_files_removed"], manifest["scratch_entries_left"]) == (3, 1)
 
     assert listing(run, 0) == {"after": "fixture", "files": FIXTURE_FILES, "other": []}
     assert listing(run, 1) == {"after": "step 1", "files": FIXTURE_FILES, "other": []}
@@ -449,8 +460,22 @@ def test_fixture_is_made_before_the_first_step_and_listed_after_each(tmp_path, c
     assert listing(run, 2) == {"after": "step 2", "files": sorted([*FIXTURE_FILES, made], key=lambda f: f["path"]),
                                "other": []}
     assert sorted(p.name for p in (run / "scratch").iterdir()) == ["00.json", "01.json", "02.json"]
-    # the fixture stays where the session left it
-    assert manifest["scratch_entries_left"] == 4
+
+
+def test_removing_the_fixture_leaves_what_the_session_made(tmp_path):
+    run_case = load_tool("run_case")
+    (tmp_path / "small.toml").write_text(FIXTURE)
+    fixture = cases.load_fixture(tmp_path, "small")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    run_case.make_fixture(fixture, scratch)
+    (scratch / "media" / "made-here.txt").write_text("by the session")
+    (scratch / "notes" / "todo.txt").unlink()            # the session removed one fixture file itself
+    (scratch / "empty.txt").unlink()
+    (scratch / "empty.txt").symlink_to(scratch / "media" / "made-here.txt")   # ... and replaced another
+    assert run_case.remove_fixture(fixture, scratch) == 1
+    assert sorted(str(path.relative_to(scratch)) for path in scratch.rglob("*")) == [
+        "empty.txt", "media", "media/made-here.txt"]
 
 
 def test_claude_args_are_appended_to_every_step(tmp_path, confdir, sse_server):

@@ -169,6 +169,20 @@ def user(text: str) -> dict:
     return {"role": "user", "content": [{"type": "text", "text": text}]}
 
 
+def tool_use(n, name="Read") -> dict:
+    return {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": {"file_path": f"/tmp/file-{n}"}}
+
+
+def results(*numbers, text="file text") -> dict:
+    """A user message that answers the tool_use blocks toolu_<n>, in the order given."""
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{n}",
+                                         "content": f"{text} {n}", "is_error": False} for n in numbers]}
+
+
+def note(text="a note that travels with the request") -> dict:
+    return {"role": "system", "content": [{"type": "text", "text": text}]}
+
+
 THINKING = {"type": "thinking", "thinking": "Let me think.", "signature": "c2lnbmF0dXJl"}
 TWO_STEPS = [
     {"step": 1, "new": [user("first prompt")], "blocks": [THINKING, {"type": "text", "text": "First answer."}]},
@@ -193,7 +207,18 @@ def billing_fields(text: str) -> dict:
     return dict(part.strip().split("=", 1) for part in text.partition(":")[2].split(";") if part.strip())
 
 
-def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
+def edge(tool_use_id: str) -> dict:
+    return {"source": {"type": "tool", "id": f"source-of-{tool_use_id}", "tool_name": "Read"}, "action": "read",
+            "destination": {"type": "message", "id": "destination"},
+            "trigger": {"type": "tool_use", "tool_use_id": tool_use_id}}
+
+
+def result_ids(new: list) -> list:
+    return [block["tool_use_id"] for message in new if isinstance(message["content"], list)
+            for block in message["content"] if block.get("type") == "tool_result"]
+
+
+def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None, threads=False):
     """A run whose inference requests continue each other exactly as T2 expects.
 
     Request k+1 = messages of request k + the assistant message of response k +
@@ -201,11 +226,17 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
     billing line in system[0], diagnostics.previous_message_id and
     data_flow.previous_message_ids. With markers=True every request carries a
     cache_control marker on the last block of its last message.
+
+    With threads=True the requests are shaped as Claude Code shapes them in a
+    tool loop (F-067, rules R6 and R7): a record whose new content starts with
+    tool results is a continue request, which carries that new content alone;
+    every other record is a create request with the whole conversation.
     """
     run = tmp_path / "run"
-    messages, flows, cli, earlier_ids = [], [], {}, []
+    messages, flows, cli, earlier_ids, edges = [], [], {}, [], []
     for k, record in enumerate(records):
         messages = messages + copy.deepcopy(record["new"])
+        edges = edges + [edge(i) for i in result_ids(record["new"])]
         prompt_id = f"prompt-of-step-{record['step']}"
         billing = {"cc_version": "9.9.9.abc", "cc_entrypoint": "sdk-cli", "cch": f"{0xabc00 + k:05x}"}
         if k:
@@ -221,6 +252,14 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
             "data_flow": {"previous_message_ids": earlier_ids[-1:], "complete": True},
             "diagnostics": {"previous_message_id": earlier_ids[-1] if earlier_ids else None},
         }
+        if threads:
+            request["thread"] = {"type": "create"}
+            request["data_flow"]["edges"] = copy.deepcopy(edges)
+            if result_ids(record["new"][:1]):
+                del request["tools"]
+                request |= {"thread": {"type": "continue", "previous_message_id": earlier_ids[-1]},
+                            "messages": copy.deepcopy(record["new"]), "system": request["system"][:1]}
+                request["data_flow"]["edges"] = [edge(i) for i in result_ids(record["new"])]
         if markers:
             request["messages"][-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
         message_id = f"msg_test{k + 1}"
@@ -235,6 +274,10 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None):
         messages = messages + [{"role": "assistant", "content": copy.deepcopy(record["blocks"])}]
 
         step = cli.setdefault(record["step"], {"assistant": [], "text": "", "output_tokens": 0, "records": 0})
+        # the CLI reports every tool result as a user event of its own
+        step["assistant"] += [{"type": "user", "message": {"role": "user", "content": [block]}}
+                              for message in record["new"] if isinstance(message["content"], list)
+                              for block in message["content"] if block.get("type") == "tool_result"]
         step["assistant"] += [{"type": "assistant", "message": {"id": message_id, "content": [block],
                                                                "usage": USAGE_START}} for block in record["blocks"]]
         step["text"] = "".join(b["text"] for b in record["blocks"] if b["type"] == "text")

@@ -990,3 +990,136 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   scenario. The single C1 run differs from the others in size: last system block 5,642
   characters against 6,420, first system-role message 9,751 against 12,373–12,376.
 - Affects: D2, budget
+
+## F-074 — With the API key Claude Code continues threads too; the `continue` request has the same shape, minus `data_flow`
+- Observed: 2026-12-03, Claude Code 2.1.333, auth kind api_key, model `claude-haiku-5-5`, category C
+- Evidence: logs/20261203T110857Z-C4, logs/20261203T110919Z-C1-C5: extract/index.json, extract/*.request.json, extract/*.request.meta.json (keys, names, sizes only)
+- Detail: 8 of the 14 inference requests are `continue` requests (3 of 4 in C4, 5 of 10 in
+  the scenario), each right after a response with `tool_use`. Against the subscription
+  (F-067) the shape is the same: `thread: {type: continue, previous_message_id}`,
+  `messages` of exactly two entries (a `user` message of `tool_result` blocks, a
+  system-role message of one text block with the request's only cache marker), `system`
+  of one block (the billing line), no `tools`, the extra request header
+  `x-claude-code-prev-tool-durations`, every other key equal to the step's `create`
+  request. Differences, all of them the known key/subscription ones (F-042, F-044): no
+  `data_flow` (11 top-level keys against 12; a `create` request 12 against 13); 16
+  `anthropic-beta` values against 18 (`oauth-2025-04-20` and
+  `extended-cache-ttl-2025-04-11` absent; `message-threads-2026-08-12` present in both);
+  the cache marker is `{type: ephemeral}` without `ttl`; `x-api-key` in place of
+  `authorization`. Sizes: `continue` 1,128–2,820 bytes, `create` 55,063–65,835.
+- Affects: T2 (R6 holds without the edges part), replay
+
+## F-075 — Category C with the key against the subscription: same loop, one tool more on offer, the cache carried from request to request
+- Observed: 2026-12-03, Claude Code 2.1.333, auth kind api_key and oauth, model `claude-haiku-5-5`
+- Evidence: the two recordings of F-074 against logs/20261202T133122Z-C4 and logs/20261202T133149Z-C1-C5; extract/*.message.json, steps/*/stdout.jsonl, scratch/*.json
+- Detail: requests per step in the scenario: two in every step, with both auth kinds. C4
+  alone: 4 requests and 3 tool calls with the key, 5 requests and 5 calls under the
+  subscription (the model's choice; no response held two calls this time). Only `Bash`
+  was called, input keys `command`, `description`. Tools offered: 15 with the key, the
+  subscription's 14 plus `Workflow`; identical in every `create` request of a recording.
+  Usage, input / cache creation / cache read / output, key scenario: 2/5,471/13,524/241,
+  2/485/18,995/339, 2/378/19,480/121, 2/307/19,858/396, 2/450/20,165/201,
+  2/232/20,615/88, 2/137/20,847/260, 2/325/20,984/114, 2/153/21,309/171,
+  2/333/21,462/302; key C4: 2/6,417/13,524/334, 2/1,088/19,941/205, 2/531/21,029/377,
+  2/966/21,560/400. As under the subscription (F-073) every request after the first
+  reads exactly what the previous one read plus wrote, `continue` and `create` alike; the
+  first request reads 13,524 with the key and 12,979 under the subscription. Cost by the
+  CLI's count: 0.0025 USD for C4, 0.0137 USD for the scenario. Every step ended by
+  itself with exit code 0. Step 3 of the scenario created `test/hello.txt` (6 bytes); the
+  fixture's 16 files are unchanged in every listing, and `run_case` removed them after
+  the last listing (16 removed; C4 left nothing, the scenario one entry).
+- Affects: D2, D3, budget
+
+## F-076 — `verify` on the category C recordings with R6, R7 and T4: every row passes, key and subscription
+- Observed: 2026-12-03, Claude Code 2.1.333, auth kind api_key and oauth, model `claude-haiku-5-5`
+- Evidence: verify.json of the two recordings of F-074 and of the six of F-067
+- Detail: key C4 9 rows, key scenario 27 rows, all PASS; the six subscription recordings
+  7, 7, 7, 10, 7 and 27 rows, all PASS (they had 17 FAIL without R6 and R7, F-071). Rule
+  counts per pair with the key: a `continue` request R3 x1, R4 x1, R6 x4 (`thread`,
+  `messages`, `system`, `tools`); a `create` request after a loop R2 x2, R3 x1, R4 x1;
+  R5 not applicable. Under the subscription: `continue` R3 x1, R4 x1, R5 x1, R6 x5 (the
+  fifth is `data_flow.edges`); `create` after a loop R2 x2, R3 x1, R4 x1, R5 x1, R7 x1
+  (`data_flow.edges`). The `create` request of the next step starts with the rebuilt
+  conversation of 6, 12, 18 and 24 messages in both scenario recordings. T4, tool results
+  equal to the CLI's `user` event of the same `tool_use_id` by sha256 of the content:
+  key C4 3 of 3, key scenario 5 of 5, subscription C1 1 of 1, C2 1 of 1, C3 1 of 1,
+  C4 5 of 5, C5 1 of 1, scenario 5 of 5; no CLI event without a request, no request
+  result without a CLI event. The eleven category A recordings pass as before, with the
+  same rule counts in each of their 26 pairs.
+- Affects: T2, T4
+
+## F-077 — `data_flow.edges` of a `create` request is the previous `create` request's list plus the edges of the `continue` requests since
+- Observed: 2026-12-02 (recordings), found 2026-12-03, Claude Code 2.1.333, auth kind oauth
+- Evidence: logs/20261202T133149Z-C1-C5/extract/*.request.json (compared as parsed JSON)
+- Detail: a `continue` request has one edge per tool result, in the order of the results
+  (two edges for the two results of one request in C4). The `create` request of the
+  next step has 1, 2, 3, 4 edges: exactly the edges of the previous `create` request
+  followed by those of the `continue` requests since, at all four step boundaries. An
+  edge has `source` (`type: anthropic_tool`, `id`, `tool_name`), `action: called_by`,
+  `destination` (`type: claude_code_session`, `id`), `trigger` (`type: tool_use`,
+  `tool_use_id`). `destination.id` is the session id; `source.id` is one value in every
+  edge of the run and appears nowhere else in the log. The other `data_flow` keys
+  (`session`, `derived_from`, `complete`) are equal in all ten requests. Rule R7 as
+  worded does not mention this list; `verify` checks it under R7.
+- Affects: T2 (R7)
+
+## F-078 — Where each part of a request comes from: first `create`, later `create`, `continue`
+- Observed: 2026-12-03, Claude Code 2.1.333, auth kind api_key (and oauth where said), model `claude-haiku-5-5`
+- Evidence: logs/20261203T110919Z-C1-C5 and logs/20261202T133149Z-C1-C5: extract/*.request.json, extract/*.request.meta.json, extract/*.message.json, response headers in the dump (paths, names and counts only)
+- Detail: K = the three kinds: F first `create`, L later `create`, C `continue`.
+  (a) Client, unchanged for the whole session: `model`, `max_tokens`, `stream`,
+  `thinking`, `context_management`, `output_config`, `metadata.user_id` (a JSON string
+  of `device_id`, `account_uuid`, `session_id`) in F, L, C; `system[1..3]` and `tools` in
+  F, L (absent in C); the request headers apart from `content-length` and the four
+  named in (f).
+  (b) Client, new with each step: the prompt — `messages[0]` in F (a `user` message of
+  two text blocks, three under the subscription), the last `user` message in L (a
+  string); the system-role message after it (one text block; in F it also has the key
+  `output_config` and is long, later ones are 49 characters); the one cache marker of a
+  request, always on the last system-role message. In C the client adds the system-role
+  message after the tool results, with the marker. In L the earlier prompts and
+  system-role messages come back unchanged, the system-role ones as strings (R2).
+  (c) Model-made, sent back by the client: in L only — every `assistant` message of the
+  session, as assembled from the responses: `text`, `thinking` with `signature`,
+  `tool_use` with `id`, `name`, `input`, `caller`. F and C carry none.
+  (d) Tool results: `tool_result` blocks (`tool_use_id`, `content`, `is_error`) in a
+  `user` message — new in C, repeated as history in L, none in F.
+  (e) Server-made ids. `diagnostics.previous_message_id` (L, C; null in F) and
+  `thread.previous_message_id` (C), and under the subscription
+  `data_flow.previous_message_ids[0]` (L, C): the message id of the previous response.
+  `cc_prev_req` in the billing line `system[0].text` (L, C; absent in F): the
+  `request-id` header of the previous response. `tool_result.tool_use_id` (C, L),
+  `tool_use.id` (L), and under the subscription `data_flow.edges[].trigger.tool_use_id`
+  (C, L): the id of a `tool_use` block of a response — the previous response in C, any
+  earlier one in L. `thinking.signature` (L): from the response that held the block.
+  (f) Client-made ids and counters. Session id: one value for the session — header
+  `x-claude-code-session-id`, `metadata.user_id` → `session_id`, and under the
+  subscription `data_flow.session.id` and `data_flow.edges[].destination.id`. Prompt
+  id: one value per step — header `x-claude-code-prompt-id` and `cc_prompt_id` in the
+  billing line. `cc_turn_index`: one value per step, the same in the `create` and the
+  `continue` requests of a step. `cch`: new in every request, found nowhere else.
+  `x-client-request-id` header: new in every request, found nowhere else.
+  `x-claude-code-prev-tool-durations` header: C only, new each time. `cc_version`,
+  `cc_entrypoint`, `cc_turn_origin`, `cc_prompt_index`, `anthropic-dispatch-id`: one
+  value in all ten requests. `x-claude-code-sandy-plover`: two values over ten requests.
+  (g) Ids in `messages` that point at a block of the same body: in L every
+  `tool_result.tool_use_id` names a `tool_use.id` in an earlier `assistant` message of
+  the same body (4 of 4 in the last `create` request). In C none does: the `tool_use`
+  block is in the previous response only, which the request names by
+  `thread.previous_message_id`. F has no such id.
+- Affects: replay (task 015: which fields a session replay must fill from its own responses)
+
+## F-079 — Strict replay of a tool-calling first record: accepted, same input total, same tool, another command
+- Observed: 2026-12-03, replay with the API key, recording `claude-haiku-5-5` (dev), auth kind api_key
+- Evidence: logs/20261203T110919Z-C1-C5/replay/001/01, compare_replay.json
+- Detail: one request, record 1 (the `create` request of step 1, 55,063 bytes), sent 58 s
+  after the original. Status 200, a complete stream of 40 events, no
+  `anthropic-thinking-prefix-mismatch` header: D1.1.1 PASS. Input / cache creation /
+  cache read: original 2/5,471/13,524, replay 2/0/18,995; total 18,997 in both: D2.1.1
+  PASS. Output tokens 241 in both. D3.1 and D4.1 SKIP (one attempt; no text answer).
+  The replay decided as the recording did: `stop_reason: tool_use`, one `tool_use` block,
+  tool `Bash` — same tool name: yes; same input: no. The input keys are the same
+  (`command`, `description`), `description` is equal, `command` differs (259 characters
+  recorded, 253 replayed). Response header names equal those of the original response
+  apart from `content-encoding` (the replay asks for no compression).
+- Affects: D1, D2, D3

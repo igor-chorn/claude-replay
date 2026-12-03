@@ -9,7 +9,7 @@ from pathlib import Path
 
 from streams import sha256
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 # The only recorded headers a replay carries (docs/PLAN.md, "Replay rules").
 REPLAYED_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
 
@@ -36,8 +36,9 @@ def load_index(run_dir: Path) -> tuple[dict, str]:
         raise ExtractError(f"{path} is not valid JSON: run tools/extract again") from None
     version = index.get("format_version") if isinstance(index, dict) else None
     if version != FORMAT_VERSION:
+        older = version is None or (type(version) is int and version < FORMAT_VERSION)
         raise ExtractError(f"{path} has format_version {version!r}, this tool reads {FORMAT_VERSION}"
-                           + (": run tools/extract again" if version is None else ""))
+                           + (": run tools/extract again" if older else ""))
     return index, sha256(raw)
 
 

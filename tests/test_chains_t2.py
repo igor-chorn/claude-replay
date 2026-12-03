@@ -45,7 +45,8 @@ def test_two_steps_built_exactly_pass(tmp_path):
     run = chain_run(tmp_path)
     rows, out, extracted = check(run, expect_exit=0)
     assert rows == ALL_PASS_TWO
-    assert "T2.1  PASS flows 1->2 (chain c1, steps 1->2): expected prefix of 2 messages matches" in out
+    assert ("T2.1  PASS flows 1->2 (chain c1, steps 1->2), create -> create, R7: expected prefix of 2 messages "
+            "matches") in out
     assert "new tail: user[text x1]; rules applied: R3 x1, R4 x1, R5 x1" in out
     assert "flow 1: step=1 chain=c1 position=1" in extracted.stdout
     assert "flow 2: step=2 chain=c1 position=2" in extracted.stdout
@@ -53,7 +54,8 @@ def test_two_steps_built_exactly_pass(tmp_path):
     index = json.loads((run / "extract" / "index.json").read_text())
     assert [(e["flow"], e["record"], e["step"], e["chain"], e["position"]) for e in index["inference"]] == [
         (1, 1, 1, "c1", 1), (2, 2, 2, "c1", 2)]
-    assert "position=2 record=2 class=main" in extracted.stdout
+    assert "position=2 record=2 kind=create class=main" in extracted.stdout
+    assert [(e["kind"], e["conversation"]) for e in index["inference"]] == [("create", [1]), ("create", [2])]
     assert index["chains"] == [{"id": "c1", "session_id": "SENTINEL-SESSION", "agent_id": None,
                                 "request_class": "main", "flows": [1, 2], "records": [1, 2], "steps": [1, 2]}]
     assert index["chain_errors"] == []
@@ -73,9 +75,11 @@ def test_moved_cache_control_marker_has_no_rule(tmp_path):
 def test_three_records_two_in_one_step(tmp_path):
     run = chain_run(tmp_path, THREE_RECORDS)
     rows, out, _ = check(run, expect_exit=0)
-    assert rows == ALL_PASS_TWO | {"T2.2": "PASS"}
-    assert "T2.1  PASS flows 1->2 (chain c1, steps 1->1)" in out and "new tail: user[tool_result x1]" in out
-    assert "T2.2  PASS flows 2->3 (chain c1, steps 1->2)" in out
+    assert rows == ALL_PASS_TWO | {"T2.2": "PASS", "T4.1": "PASS"}
+    assert "T2.1  PASS flows 1->2 (chain c1, steps 1->1), create -> create, R7" in out
+    assert "new tail: user[tool_result x1]" in out
+    assert "T2.2  PASS flows 2->3 (chain c1, steps 1->2), create -> create, R7" in out
+    assert "T4.1  PASS 1 tool result(s) first sent in this step, 2 time(s) in all requests of the run" in out
     assert "P2.1  PASS 2 message id(s) match both ways" in out
     assert "T3.1  PASS flow 2:" in out and "T3.2  PASS flow 3:" in out
 
@@ -83,7 +87,7 @@ def test_three_records_two_in_one_step(tmp_path):
 def test_single_record_run_checks_the_chain_start(tmp_path):
     rows, out, _ = check(chain_run(tmp_path, TWO_STEPS[:1]), expect_exit=0)
     assert rows == {"P1": "PASS", "P2.1": "PASS", "T1": "PASS", "T2.0": "PASS", "T3.1": "PASS"}
-    assert "T2.0  PASS chain c1 starts at flow 1 (step 1): no cc_prev_req in the billing line" in out
+    assert "T2.0  PASS chain c1 starts at flow 1 (step 1): a create request, no cc_prev_req in the billing line" in out
     assert "rules applied: R0 x1" in out and "SKIP" not in out
 
 

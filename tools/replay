@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Send recorded inference requests to the Claude API again. Only sends; tools/compare_replay judges.
+"""Send a recorded inference request to the Claude API again. Only sends; tools/compare_replay judges.
 
     uv run tools/replay logs/<run-id>                         list what could be sent; sends nothing
     uv run tools/replay logs/<run-id> --record K              one request: costs money
-    uv run tools/replay logs/<run-id> --all                   every record of the main chain, in order
+    uv run tools/replay logs/<run-id> --all                   what can be sent of the main chain
     uv run tools/replay logs/<run-id> --all --attempts 3      that, three times over
     uv run tools/replay logs/<run-id> --record K --mutation NAME   a deliberately damaged copy (check K)
     uv run tools/replay logs/<run-id> --all --adapt oauth-to-key   a recording made under the subscription
+
+Only the first record of a chain is sent. A replay sends nothing that the
+model or the server produced in the recorded session: a later create request
+carries recorded answers and ids as history, a continue request names a
+message of the recorded session. Both need the session replay, which does not
+exist yet; until then such a record is refused, and no option changes that.
 
 Works from the JSON side of the run only: manifest.json, extract/index.json,
 the request body files and verify.json. It never opens the dump. Nothing is
@@ -204,6 +210,23 @@ def record_problem(run: dict, entry: dict) -> str | None:
     return None
 
 
+NEEDS_SESSION_REPLAY = "that needs the session replay, which does not exist yet"
+
+
+def later_record_problem(entry: dict) -> str | None:
+    """Why a record that is not the first of its chain is not sent, or None for a first record."""
+    number = entry["record"]
+    if entry["kind"] == "continue":
+        return (f"record {number} is a continue request: it names a message of the recorded session; "
+                f"{NEEDS_SESSION_REPLAY}")
+    if entry["kind"] != "create":
+        return f"record {number}: the extract does not say whether it is a create or a continue request"
+    if entry["position"] != 1:
+        return (f"record {number} is a later create request of its chain: it carries recorded answers and ids "
+                f"as history; {NEEDS_SESSION_REPLAY}")
+    return None
+
+
 def adapt_problem(entry: dict, adaptation: str | None) -> str | None:
     needed = replay_mode(entry)
     if needed and adaptation != needed:
@@ -215,11 +238,17 @@ def adapt_problem(entry: dict, adaptation: str | None) -> str | None:
     return None
 
 
-def main_chain_records(run: dict) -> list[int]:
+def main_chain_records(run: dict) -> tuple[list[int], str]:
+    """What --all selects: the records of the main chain that can be sent, and a note on the rest."""
     chains = main_chains(run["index"])
     if len(chains) != 1:
         raise Refusal(f"--all needs exactly one main chain, the run has {len(chains)}")
-    return list(chains[0]["records"])
+    entries = [run["records"][number] for number in chains[0]["records"]]
+    left = [entry for entry in entries if later_record_problem(entry)]
+    kinds = ", ".join(f"{sum(entry['kind'] == kind for entry in left)} {kind or 'of unknown kind'}"
+                      for kind in dict.fromkeys(entry["kind"] for entry in left))
+    note = f"{len(left)} record(s) of the main chain left out ({kinds}): they need the session replay" if left else ""
+    return [entry["record"] for entry in entries if entry not in left], note
 
 
 def stored_attempts(run_dir: Path, number: int) -> dict:
@@ -243,22 +272,25 @@ def listing(run: dict) -> int:
           f"extract format {run['index']['format_version']}")
     problem = run_problem(run)
     print("verify: " + (problem or f"passed on this extract (index sha256 {run['index_sha256'][:12]})"))
-    print("record chain position class body_bytes model auth_kind complete attempts sendable")
+    print("record chain position kind class body_bytes model auth_kind complete attempts sendable")
     sendable = bool(entries) and problem is None
     for entry in entries:
         counts = stored_attempts(run["dir"], entry["record"])
         attempts = ", ".join(f"{kind} {n}" for kind, n in counts.items() if n) or "0"
-        why = record_problem(run, entry)
+        later = later_record_problem(entry)
+        why = later or record_problem(run, entry)
         mode = replay_mode(entry)
         how = f"no: {why}" if why else "strict" if not mode else f"adapted (--adapt {mode})"
-        sendable = sendable and why is None
-        print(f"{entry['record']:>6} {entry['chain']} {entry['position']} {entry['chain_key']['request_class']} "
-              f"{entry['request_bytes']} {entry['request_model']} {entry['auth_kind']} "
-              f"{'yes' if entry['complete'] else 'no'} [{attempts}] {how}")
+        # a record that waits for the session replay is as it should be; any other obstacle is not
+        sendable = sendable and (later is not None or why is None)
+        print(f"{entry['record']:>6} {entry['chain']} {entry['position']} {entry['kind']} "
+              f"{entry['chain_key']['request_class']} {entry['request_bytes']} {entry['request_model']} "
+              f"{entry['auth_kind']} {'yes' if entry['complete'] else 'no'} [{attempts}] {how}")
     try:
-        records = main_chain_records(run)
+        records, left_out = main_chain_records(run)
         print(f"--all would make {len(records)} request(s) per attempt: record(s) "
-              f"{', '.join(map(str, records))} of the main chain")
+              f"{', '.join(map(str, records)) or 'none'} of the main chain" + (f"; {left_out}" if left_out else ""))
+        sendable = sendable and bool(records)
     except Refusal as e:
         print(f"--all: {e}")
         sendable = False
@@ -266,18 +298,25 @@ def listing(run: dict) -> int:
     return 0 if sendable else 2
 
 
-def plan(run: dict, args) -> list[int]:
-    """The record numbers to send, in order; Refusal if anything about the request is not allowed."""
+def plan(run: dict, args) -> tuple[list[int], str]:
+    """The record numbers to send, in order, and a note on what --all left out; Refusal if anything
+    about the request is not allowed."""
     problem = run_problem(run)
     if problem:
         raise Refusal(problem)
+    left_out = ""
     if args.all:
         if args.mutation:
             raise Refusal("--mutation goes with --record, not with --all")
-        records = main_chain_records(run)
+        records, left_out = main_chain_records(run)
+        if not records:
+            raise Refusal(f"--all finds nothing to send: {left_out}")
     else:
         if args.record not in run["records"]:
             raise Refusal(f"no record {args.record}; the run has {len(run['records'])} inference record(s)")
+        problem = later_record_problem(run["records"][args.record])
+        if problem:
+            raise Refusal(problem)
         records = [args.record]
     if args.mutation:
         # K mutations are for the last record of the main chain only (docs/PLAN.md, "Replay rules")
@@ -293,7 +332,7 @@ def plan(run: dict, args) -> list[int]:
     if needed > args.max_requests:
         raise Refusal(f"{needed} request(s) needed ({len(records)} record(s) x {args.attempts} attempt(s)), "
                       f"--max-requests allows {args.max_requests}")
-    return records * args.attempts
+    return records * args.attempts, left_out
 
 
 # ---- send -----------------------------------------------------------------
@@ -397,7 +436,7 @@ def send_one(run: dict, entry: dict, body: bytes, recorded_sha256: str, args, ke
     return ("busy" if status in SAYS_NOTHING and not result["error"] else "stop"), f"{label}: status {status}, {detail}{cut}"
 
 
-def send(run: dict, records: list[int], args) -> int:
+def send(run: dict, records: list[int], left_out: str, args) -> int:
     bodies = {}
     for number in dict.fromkeys(records):
         entry = run["records"][number]
@@ -418,7 +457,8 @@ def send(run: dict, records: list[int], args) -> int:
     how = f"adapted ({args.adapt})" if args.adapt else "strict"
     print(f"sending {len(records)} request(s) with the API key, {how}"
           + (f", mutation {args.mutation}" if args.mutation else "")
-          + f": record(s) {', '.join(map(str, distinct))} x {args.attempts} attempt(s)", flush=True)
+          + f": record(s) {', '.join(map(str, distinct))} x {args.attempts} attempt(s)"
+          + (f"; {left_out}" if left_out else ""), flush=True)
     sent, all_ok = 0, True
     for number in records:
         outcome, line = send_one(run, run["records"][number], *bodies[number], args, key)
@@ -435,8 +475,10 @@ def send(run: dict, records: list[int], args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run_dir", type=Path)
-    ap.add_argument("--record", type=int, metavar="K", help="send this record, as tools/extract numbers it")
-    ap.add_argument("--all", action="store_true", help="send every record of the main chain, in order")
+    ap.add_argument("--record", type=int, metavar="K",
+                    help="send this record, as tools/extract numbers it; only the first record of a chain is sent")
+    ap.add_argument("--all", action="store_true",
+                    help="send what can be sent of the main chain: its first record; says how many it left out")
     ap.add_argument("--attempts", type=int, default=1, metavar="N",
                     help="repeat the selection N times: all its records, then all of them again (default 1)")
     ap.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS, metavar="M",
@@ -457,7 +499,7 @@ def main(argv=None) -> int:
         run = load_run(args.run_dir)
         if args.record is None and not args.all:
             return listing(run)
-        return send(run, plan(run, args), args)
+        return send(run, *plan(run, args), args)
     except Refusal as e:
         print(f"replay: refused: {e}", file=sys.stderr)
         return 2

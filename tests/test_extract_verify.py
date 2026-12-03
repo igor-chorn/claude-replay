@@ -163,7 +163,7 @@ def test_index_is_the_interface_for_the_later_stages(tmp_path):
     write_flows(run, [flow])
     assert run_tool("extract", run).returncode == 0
     path, index = index_of(run)
-    assert index["format_version"] == 1
+    assert index["format_version"] == 2
     assert index["dump_sha256"] == hashlib.sha256((run / "flows.mitm").read_bytes()).hexdigest()
     (entry,) = index["inference"]
     assert (entry["method"], entry["path"]) == ("POST", "/v1/messages?beta=true")
@@ -258,8 +258,9 @@ def test_t1_fails_on_changed_extract_files_and_chains(tmp_path):
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (None, "has format_version None, this tool reads 1: run tools/extract again"),
-    (2, "has format_version 2, this tool reads 1"),
+    (None, "has format_version None, this tool reads 2: run tools/extract again"),
+    (1, "has format_version 1, this tool reads 2: run tools/extract again"),
+    (3, "has format_version 3, this tool reads 2\n"),
 ])
 def test_t1_fails_on_an_index_of_another_format(tmp_path, version, complaint):
     run = good_run(tmp_path)

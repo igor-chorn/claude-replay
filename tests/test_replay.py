@@ -11,12 +11,16 @@ import pytest
 
 from conftest import TOOLS, free_port
 from replay_setup import (  # noqa: F401
-    BAD_REQUEST, BETA, ERROR_BODY, KEY, OAUTH_BETA, RECORDED_CREDENTIAL, RECORDS, SYSTEM_TEXT, Setup, api,
-    busy_reply, oauth_setup, replay, setup, text_reply,
+    BAD_REQUEST, BETA, ERROR_BODY, KEY, OAUTH_BETA, RECORDED_CREDENTIAL, RECORDS, SYSTEM_TEXT, THREAD_RECORDS, Setup,
+    api, busy_reply, oauth_setup, replay, setup, single, text_reply,
 )
 
 SENDING = "sending 1 request(s) with the API key, strict: record(s) {} x 1 attempt(s)\n"
 SENT = "sent 1 of 1 request(s)\n"
+NEEDS = "that needs the session replay, which does not exist yet"
+LATER = "record {} is a later create request of its chain: it carries recorded answers and ids as history; " + NEEDS
+CONTINUE = "record {} is a continue request: it names a message of the recorded session; " + NEEDS
+LEFT_OUT = "; 2 record(s) of the main chain left out (2 create): they need the session replay"
 
 
 def one(record, line) -> str:
@@ -27,9 +31,9 @@ def one(record, line) -> str:
 
 def test_replay_works_without_the_dump(setup):
     assert not (setup.run / "flows.mitm").exists()
-    done = setup.send(3)
+    done = setup.send(1)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert len(setup.server.requests) == 1 and setup.server.requests[0]["body"] == setup.recorded[2]
+    assert len(setup.server.requests) == 1 and setup.server.requests[0]["body"] == setup.recorded[0]
 
 
 IMPORTS = """
@@ -44,7 +48,7 @@ print("EXIT", code, "MITMPROXY", loaded)
 """
 
 
-@pytest.mark.parametrize("tool, record, code", [("replay", None, 0), ("replay", 2, 0), ("compare_replay", None, 0)])
+@pytest.mark.parametrize("tool, record, code", [("replay", None, 0), ("replay", 1, 0), ("compare_replay", None, 0)])
 def test_no_mitmproxy_is_imported(setup, tool, record, code):
     if tool == "compare_replay":
         assert setup.store(2) == 0
@@ -75,13 +79,16 @@ def test_without_record_or_all_it_lists_and_sends_nothing(setup):
     assert setup.server.requests == []
     lines = done.stdout.splitlines()
     assert lines[0] == ("run synthetic: 3 inference record(s); recording auth kind api_key; model asked not "
-                        "recorded; extract format 1")
+                        "recorded; extract format 2")
     assert lines[1].startswith("verify: passed on this extract (index sha256 ")
     sizes = [len(body) for body in setup.recorded]
-    assert lines[3:6] == [f"     1 c1 1 main {sizes[0]} claude-test api_key yes [0] strict",
-                          f"     2 c1 2 main {sizes[1]} claude-test api_key yes [0] strict",
-                          f"     3 c1 3 main {sizes[2]} claude-test api_key yes [strict 1, mutation 1] strict"]
-    assert lines[6:] == ["--all would make 3 request(s) per attempt: record(s) 1, 2, 3 of the main chain",
+    assert lines[2] == "record chain position kind class body_bytes model auth_kind complete attempts sendable"
+    # the stored attempts of records that are no longer sent stay listed
+    assert lines[3:6] == [
+        f"     1 c1 1 create main {sizes[0]} claude-test api_key yes [0] strict",
+        f"     2 c1 2 create main {sizes[1]} claude-test api_key yes [0] no: {LATER.format(2)}",
+        f"     3 c1 3 create main {sizes[2]} claude-test api_key yes [strict 1, mutation 1] no: {LATER.format(3)}"]
+    assert lines[6:] == ["--all would make 1 request(s) per attempt: record(s) 1 of the main chain" + LEFT_OUT,
                          "nothing sent"]
     for text in (SYSTEM_TEXT, "prompt 3", RECORDED_CREDENTIAL):
         assert text not in done.stdout
@@ -92,7 +99,8 @@ def test_listing_of_a_subscription_recording_names_the_adaptation(oauth_setup):
     assert done.returncode == 0, done.stdout + done.stderr
     lines = done.stdout.splitlines()
     assert "recording auth kind oauth" in lines[0]
-    assert all(line.endswith("oauth yes [0] adapted (--adapt oauth-to-key)") for line in lines[3:6])
+    assert lines[3].endswith("oauth yes [0] adapted (--adapt oauth-to-key)")
+    assert all(line.endswith(f"oauth yes [0] no: {LATER.format(n)}") for n, line in zip((2, 3), lines[4:6]))
     assert oauth_setup.server.requests == []
 
 
@@ -146,22 +154,20 @@ def test_refuses_a_verify_result_that_names_no_index(setup):
 
 def test_refuses_a_body_file_that_is_not_the_one_in_the_index(setup):
     index = json.loads((setup.run / "extract" / "index.json").read_text())
-    body = setup.run / "extract" / index["inference"][1]["files"]["request"]
-    body.write_bytes(body.read_bytes().replace(b"prompt 2", b"prompt X"))
-    complaint = f"record 2: extract/{body.name} does not match the sha256 in index.json"
-    refused(setup, setup.send(2), complaint)
-    # one bad body stops the whole batch before the first request
-    refused(setup, setup.send("all"), complaint)
+    body = setup.run / "extract" / index["inference"][0]["files"]["request"]
+    body.write_bytes(body.read_bytes().replace(b"prompt 1", b"prompt X"))
+    complaint = f"record 1: extract/{body.name} does not match the sha256 in index.json"
+    for record in (1, "all"):
+        refused(setup, setup.send(record), complaint)
     body.unlink()
-    refused(setup, setup.send(2), f"record 2: extract/{body.name} is missing")
-    # the other records are untouched and still go
-    assert setup.send(1).returncode == 0
+    refused(setup, setup.send(1), f"record 1: extract/{body.name} is missing")
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (2, "has format_version 2, this tool reads 1"),
-    ("1", "has format_version '1', this tool reads 1"),
-    (None, "has format_version None, this tool reads 1: run tools/extract again"),
+    (3, "has format_version 3, this tool reads 2\n"),
+    ("2", "has format_version '2', this tool reads 2\n"),
+    (1, "has format_version 1, this tool reads 2: run tools/extract again"),
+    (None, "has format_version None, this tool reads 2: run tools/extract again"),
 ])
 def test_refuses_an_index_of_another_format(setup, version, complaint):
     def change(index):
@@ -217,18 +223,64 @@ def test_refuses_a_bad_key_file(setup):
 
 def test_refuses_an_unknown_record_and_an_inapplicable_mutation(setup):
     refused(setup, setup.send(4), "no record 4; the run has 3 inference record(s)")
-    for record in (1, 2):
-        refused(setup, setup.send(record, None, "--mutation", "drop-last-exchange"),
-                f"--mutation applies to the last record of the main chain only (record 3), not to record {record}")
+    refused(setup, setup.send(1, None, "--mutation", "halve-system-message"),
+            "--mutation applies to the last record of the main chain only (record 3), not to record 1")
     refused(setup, setup.send("all", None, "--mutation", "drop-last-exchange"),
             "--mutation goes with --record, not with --all")
 
 
 def test_refuses_a_mutation_that_does_not_apply(tmp_path, api):
-    plain = [record | {"new": [m for m in record["new"] if m["role"] != "system"]} for record in RECORDS]
+    plain = [record | {"new": [m for m in record["new"] if m["role"] != "system"]} for record in RECORDS[:1]]
     setup = Setup(tmp_path, api, records=plain)
-    refused(setup, setup.send(3, None, "--mutation", "halve-system-message"),
-            "--mutation halve-system-message does not apply to record 3: the request has no system-role message")
+    refused(setup, setup.send(1, None, "--mutation", "halve-system-message"),
+            "--mutation halve-system-message does not apply to record 1: the request has no system-role message")
+    refused(setup, setup.send(1, None, "--mutation", "drop-last-exchange"),
+            "--mutation drop-last-exchange does not apply to record 1: the request has no assistant message")
+
+
+# ---- only the first record of a chain is sent ---------------------------------------------
+
+@pytest.mark.parametrize("extra", [(), ("--attempts", "2"), ("--mutation", "halve-system-message"),
+                                   ("--max-requests", "1")])
+def test_refuses_a_later_create_record_whatever_the_options(setup, extra):
+    for record in (2, 3):
+        refused(setup, setup.send(record, None, *extra), LATER.format(record))
+
+
+def test_refuses_a_later_record_of_a_subscription_recording_too(oauth_setup):
+    refused(oauth_setup, oauth_setup.send(2, None, "--adapt", "oauth-to-key"), LATER.format(2))
+
+
+def test_refuses_a_continue_record_and_lists_the_kinds(tmp_path, api):
+    setup = Setup(tmp_path, api, records=THREAD_RECORDS, threads=True)
+    refused(setup, setup.send(2), CONTINUE.format(2))
+    refused(setup, setup.send(3), LATER.format(3))
+    done = setup.send(None)
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = done.stdout.splitlines()
+    assert [line.split()[3] for line in lines[3:6]] == ["create", "continue", "create"]
+    assert lines[3].endswith("api_key yes [0] strict")
+    assert lines[4].endswith(f"api_key yes [0] no: {CONTINUE.format(2)}")
+    assert lines[5].endswith(f"api_key yes [0] no: {LATER.format(3)}")
+    left_out = "; 2 record(s) of the main chain left out (1 continue, 1 create): they need the session replay"
+    assert lines[6] == "--all would make 1 request(s) per attempt: record(s) 1 of the main chain" + left_out
+    done = setup.send("all")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.splitlines()[0] == ("sending 1 request(s) with the API key, strict: record(s) 1 x 1 "
+                                           "attempt(s)" + left_out)
+    (request,) = setup.server.requests
+    assert request["body"] == setup.recorded[0] and sorted(p.name for p in (setup.run / "replay").iterdir()) == ["001"]
+
+
+def test_a_record_whose_kind_the_extract_does_not_say_is_refused(setup):
+    def forget(index):
+        index["inference"][0]["kind"] = None
+
+    setup.edit_json("extract/index.json", forget)
+    setup.edit_json("verify.json", lambda result: result.update(
+        index_sha256=hashlib.sha256((setup.run / "extract" / "index.json").read_bytes()).hexdigest()))
+    refused(setup, setup.send(1), "record 1: the extract does not say whether it is a create or a continue request")
+    refused(setup, setup.send("all"), "--all finds nothing to send: 3 record(s) of the main chain left out")
 
 
 def test_record_and_all_exclude_each_other(setup):
@@ -240,13 +292,13 @@ def test_record_and_all_exclude_each_other(setup):
 # ---- one request: what reaches the API --------------------------------------------------
 
 def test_posts_the_recorded_body_with_three_recorded_headers(setup):
-    done = setup.send(3)
+    done = setup.send(1)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout == one(3, "record 3 attempt 1: status 200\n")
+    assert done.stdout == one(1, "record 1 attempt 1: status 200\n")
 
     (request,) = setup.server.requests
     assert request["path"] == "/v1/messages?beta=true"
-    assert request["body"] == setup.recorded[2]
+    assert request["body"] == setup.recorded[0]
     headers = {name.lower(): value for name, value in request["headers"]}
     assert len(headers) == len(request["headers"])
     assert set(headers) == {"content-type", "anthropic-version", "anthropic-beta", "user-agent", "x-api-key",
@@ -257,15 +309,15 @@ def test_posts_the_recorded_body_with_three_recorded_headers(setup):
     # the key of the key file, never the credential seen in the recording
     assert headers["x-api-key"] == KEY
 
-    folder, meta = setup.attempt(3, 1)
+    folder, meta = setup.attempt(1, 1)
     assert sorted(p.name for p in folder.iterdir()) == ["attempt.json", "response.body"]
     assert (folder / "response.body").read_bytes() == setup.server.reply["body"]
-    assert (meta["record"], meta["attempt"], meta["flow"], meta["step"], meta["mutation"]) == (3, 1, 3, 3, None)
+    assert (meta["record"], meta["attempt"], meta["flow"], meta["step"], meta["mutation"]) == (1, 1, 1, 1, None)
     assert (meta["adaptation"], meta["adaptation_changes"], meta["recording_auth_kind"]) == (None, None, "api_key")
     assert meta["index_sha256"] == hashlib.sha256((setup.run / "extract" / "index.json").read_bytes()).hexdigest()
     assert meta["request"]["url"] == setup.base + "/v1/messages?beta=true"
     assert meta["request"]["body_sha256"] == meta["request"]["recorded_body_sha256"] \
-        == hashlib.sha256(setup.recorded[2]).hexdigest()
+        == hashlib.sha256(setup.recorded[0]).hexdigest()
     assert meta["request"]["headers"] == [["content-type", "application/json"], ["anthropic-version", "2023-06-01"],
                                           ["anthropic-beta", BETA], ["user-agent", replay.user_agent()],
                                           ["x-api-key", "<redacted>"]]
@@ -274,7 +326,7 @@ def test_posts_the_recorded_body_with_three_recorded_headers(setup):
     assert meta["response"]["body_sha256"] == hashlib.sha256(setup.server.reply["body"]).hexdigest()
     assert meta["sent_at"] <= meta["received_at"]
     # how old the recording was: now minus the start of the original request
-    started = setup.flows[2].request.timestamp_start
+    started = setup.flows[0].request.timestamp_start
     assert abs(meta["recording_age_seconds"] - (time.time() - started)) < 30
 
 
@@ -286,27 +338,27 @@ def test_makes_one_request_per_call_and_numbers_attempts(setup):
     assert setup.attempt(1, 2)[1]["response"]["status"] == 200
 
 
-def no_listener(setup, record=2, *extra):
+def no_listener(setup, record=1, *extra):
     return setup.send(record, None, *extra, base=f"http://127.0.0.1:{free_port()}")
 
 
 @pytest.mark.parametrize("call, line, code", [
-    (lambda s: s.send(2), "record 2 attempt 1: status 200\n", 0),
-    (lambda s: s.send(2, BAD_REQUEST),
-     "record 2 attempt 1: status 400, error invalid_request_error: messages.1: unexpected role\n", 1),
-    (lambda s: s.send(2, {"status": 502, "content_type": "text/html", "body": b"<html>bad gateway</html>"}),
-     "record 2 attempt 1: status 502, body of 24 bytes is not an API error\n", 1),
-    (no_listener, "record 2 attempt 1: no response, ConnectionRefusedError: ", 1),
+    (lambda s: s.send(1), "record 1 attempt 1: status 200\n", 0),
+    (lambda s: s.send(1, BAD_REQUEST),
+     "record 1 attempt 1: status 400, error invalid_request_error: messages.1: unexpected role\n", 1),
+    (lambda s: s.send(1, {"status": 502, "content_type": "text/html", "body": b"<html>bad gateway</html>"}),
+     "record 1 attempt 1: status 502, body of 24 bytes is not an API error\n", 1),
+    (no_listener, "record 1 attempt 1: no response, ConnectionRefusedError: ", 1),
 ])
 def test_key_is_never_stored_or_printed(setup, call, line, code):
     done = call(setup)
-    assert done.returncode == code and done.stdout.startswith(SENDING.format(2) + line), done.stdout + done.stderr
+    assert done.returncode == code and done.stdout.startswith(SENDING.format(1) + line), done.stdout + done.stderr
     assert done.stdout.endswith(SENT)
     assert KEY not in done.stdout and KEY not in done.stderr
     for path in setup.run.rglob("*"):
         if path.is_file():
             assert KEY.encode() not in path.read_bytes(), path
-    folder, meta = setup.attempt(2, 1)
+    folder, meta = setup.attempt(1, 1)
     assert ["x-api-key", "<redacted>"] in meta["request"]["headers"]
     if "no response" in line:
         assert meta["response"] is None and meta["error"]["type"] == "ConnectionRefusedError"
@@ -317,9 +369,9 @@ def test_key_is_never_stored_or_printed(setup, call, line, code):
 
 def test_keeps_what_arrived_before_the_connection_broke(setup):
     reply = text_reply() | {"cut": True}
-    done = setup.send(3, reply)
-    assert done.returncode == 1 and "record 3 attempt 1: status 200, then IncompleteRead" in done.stdout
-    folder, meta = setup.attempt(3, 1)
+    done = setup.send(1, reply)
+    assert done.returncode == 1 and "record 1 attempt 1: status 200, then IncompleteRead" in done.stdout
+    folder, meta = setup.attempt(1, 1)
     assert (folder / "response.body").read_bytes() == reply["body"][:len(reply["body"]) // 2]
     assert meta["error"]["type"] == "IncompleteRead" and meta["response"]["status"] == 200
 
@@ -330,15 +382,20 @@ def sent_bodies(setup):
     return [setup.recorded.index(request["body"]) + 1 for request in setup.server.requests]
 
 
-def test_all_sends_every_record_of_the_main_chain_in_order(setup):
+def test_all_sends_the_first_record_and_says_how_many_it_left_out(setup):
     done = setup.send("all")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert sent_bodies(setup) == [1, 2, 3]
-    assert done.stdout == ("sending 3 request(s) with the API key, strict: record(s) 1, 2, 3 x 1 attempt(s)\n"
-                           "record 1 attempt 1: status 200\nrecord 2 attempt 1: status 200\n"
-                           "record 3 attempt 1: status 200\nsent 3 of 3 request(s)\n")
-    assert sorted(str(p.relative_to(setup.run / "replay")) for p in (setup.run / "replay").glob("*/*")) == \
-        ["001/01", "002/01", "003/01"]
+    assert sent_bodies(setup) == [1]
+    assert done.stdout == ("sending 1 request(s) with the API key, strict: record(s) 1 x 1 attempt(s)" + LEFT_OUT
+                           + "\nrecord 1 attempt 1: status 200\nsent 1 of 1 request(s)\n")
+    assert sorted(str(p.relative_to(setup.run / "replay")) for p in (setup.run / "replay").glob("*/*")) == ["001/01"]
+
+
+def test_all_of_a_run_of_one_record_leaves_nothing_out(single):
+    done = single.send("all")
+    assert done.returncode == 0 and done.stdout == one(1, "record 1 attempt 1: status 200\n")
+    assert single.send(None).stdout.splitlines()[-2:] == [
+        "--all would make 1 request(s) per attempt: record(s) 1 of the main chain", "nothing sent"]
 
 
 def test_all_leaves_out_records_of_other_chains(setup):
@@ -353,70 +410,69 @@ def test_all_leaves_out_records_of_other_chains(setup):
     setup.edit_json("verify.json", lambda result: [check.update(status="PASS") for check in result["checks"]])
 
     done = setup.send(None)
-    assert "--all would make 3 request(s) per attempt: record(s) 1, 2, 4 of the main chain" in done.stdout
-    assert done.stdout.splitlines()[5].startswith("     3 c2 1 aux ")
+    assert "--all would make 1 request(s) per attempt: record(s) 1 of the main chain" + LEFT_OUT in done.stdout
+    # the first record of the other chain can be sent, by its number
+    assert done.stdout.splitlines()[5].startswith("     3 c2 1 create aux ")
+    assert done.stdout.splitlines()[5].endswith(" strict") and done.stdout.splitlines()[6].endswith(LATER.format(4))
     done = setup.send("all")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert sent_bodies(setup) == [1, 2, 3]   # the three bodies of the main chain; the aside was not sent
-    assert sorted(p.name for p in (setup.run / "replay").iterdir()) == ["001", "002", "004"]
+    assert sent_bodies(setup) == [1]   # of the main chain; the aside was not sent
+    assert setup.send(3).returncode == 0 and setup.server.requests[-1]["body"] == aside.request.raw_content
+    assert sorted(p.name for p in (setup.run / "replay").iterdir()) == ["001", "003"]
 
 
 def test_attempts_repeats_the_selection(setup):
     done = setup.send("all", None, "--attempts", "2")
     assert done.returncode == 0, done.stdout + done.stderr
-    # the whole selection, then the whole selection again
-    assert sent_bodies(setup) == [1, 2, 3, 1, 2, 3]
-    assert done.stdout.splitlines()[0] == ("sending 6 request(s) with the API key, strict: record(s) 1, 2, 3 x 2 "
-                                           "attempt(s)")
-    assert done.stdout.splitlines()[-1] == "sent 6 of 6 request(s)"
-    for record in (1, 2, 3):
-        assert [setup.attempt(record, n)[1]["attempt"] for n in (1, 2)] == [1, 2]
+    assert sent_bodies(setup) == [1, 1]
+    assert done.stdout.splitlines()[0] == ("sending 2 request(s) with the API key, strict: record(s) 1 x 2 "
+                                           "attempt(s)" + LEFT_OUT)
+    assert done.stdout.splitlines()[-1] == "sent 2 of 2 request(s)"
+    assert [setup.attempt(1, n)[1]["attempt"] for n in (1, 2)] == [1, 2]
 
     setup.server.requests.clear()
-    done = setup.send(2, None, "--attempts", "3")
-    assert done.returncode == 0 and sent_bodies(setup) == [2, 2, 2]
-    assert setup.attempt(2, 5)[1]["attempt"] == 5
+    done = setup.send(1, None, "--attempts", "3")
+    assert done.returncode == 0 and sent_bodies(setup) == [1, 1, 1]
+    assert setup.attempt(1, 5)[1]["attempt"] == 5
 
 
 def test_max_requests_refuses_a_larger_selection(setup):
-    # the default is 20: seven passes over three records need 21
-    refused(setup, setup.send("all", None, "--attempts", "7"),
-            "21 request(s) needed (3 record(s) x 7 attempt(s)), --max-requests allows 20")
-    refused(setup, setup.send("all", None, "--attempts", "2", "--max-requests", "5"),
-            "6 request(s) needed (3 record(s) x 2 attempt(s)), --max-requests allows 5")
+    # the default is 20
+    refused(setup, setup.send("all", None, "--attempts", "21"),
+            "21 request(s) needed (1 record(s) x 21 attempt(s)), --max-requests allows 20")
     refused(setup, setup.send(1, None, "--attempts", "2", "--max-requests", "1"),
             "2 request(s) needed (1 record(s) x 2 attempt(s)), --max-requests allows 1")
-    done = setup.send("all", None, "--attempts", "2", "--max-requests", "6")
-    assert done.returncode == 0 and len(setup.server.requests) == 6
+    done = setup.send("all", None, "--attempts", "2", "--max-requests", "2")
+    assert done.returncode == 0 and len(setup.server.requests) == 2
 
 
 def test_a_batch_stops_at_the_first_rejection(setup):
-    done = setup.send("all", None, "--attempts", "2", replies=[text_reply(), BAD_REQUEST])
+    done = setup.send("all", None, "--attempts", "4", replies=[text_reply(), BAD_REQUEST])
     assert done.returncode == 1
-    assert sent_bodies(setup) == [1, 2]   # nothing after the 400
+    assert sent_bodies(setup) == [1, 1]   # nothing after the 400
     assert done.stdout.splitlines()[1:] == [
         "record 1 attempt 1: status 200",
-        "record 2 attempt 1: status 400, error invalid_request_error: messages.1: unexpected role",
-        "sent 2 of 6 request(s); stopped, 4 not sent"]
-    assert not (setup.run / "replay" / "003").exists()
-    assert setup.attempt(2, 1)[1]["response"]["status"] == 400
+        "record 1 attempt 2: status 400, error invalid_request_error: messages.1: unexpected role",
+        "sent 2 of 4 request(s); stopped, 2 not sent"]
+    assert not (setup.run / "replay" / "001" / "03").exists()
+    assert setup.attempt(1, 2)[1]["response"]["status"] == 400
 
 
 @pytest.mark.parametrize("status, kind", [(429, "rate_limit_error"), (529, "overloaded_error")])
 def test_a_batch_goes_on_after_rate_limit_or_overload(setup, status, kind):
-    done = setup.send("all", replies=[busy_reply(status, kind)])
+    done = setup.send("all", None, "--attempts", "3", replies=[busy_reply(status, kind)])
     assert done.returncode == 1   # not every request was answered with 200
-    assert sent_bodies(setup) == [1, 2, 3]   # sent once each: the busy one is not repeated by the tool
+    assert sent_bodies(setup) == [1, 1, 1]   # the busy one is not repeated by the tool: three were asked for
     assert done.stdout.splitlines()[-1] == "sent 3 of 3 request(s)"
-    assert [setup.attempt(n, 1)[1]["response"]["status"] for n in (1, 2, 3)] == [status, 200, 200]
+    assert [setup.attempt(1, n)[1]["response"]["status"] for n in (1, 2, 3)] == [status, 200, 200]
 
 
 def test_a_batch_stops_when_nothing_answers_or_the_stream_breaks(setup):
-    done = no_listener(setup, "all")
+    done = no_listener(setup, "all", "--attempts", "3")
     assert done.returncode == 1 and done.stdout.splitlines()[-1] == "sent 1 of 3 request(s); stopped, 2 not sent"
-    assert not (setup.run / "replay" / "002").exists()
+    assert not (setup.run / "replay" / "001" / "02").exists()
 
-    done = setup.send("all", replies=[text_reply() | {"cut": True}])
+    done = setup.send("all", None, "--attempts", "3", replies=[text_reply() | {"cut": True}])
     assert done.returncode == 1 and sent_bodies(setup) == [1]
     assert done.stdout.splitlines()[-1] == "sent 1 of 3 request(s); stopped, 2 not sent"
 
@@ -435,17 +491,17 @@ def test_a_subscription_recording_is_refused_without_adapt(oauth_setup):
 
 
 def test_adapt_is_refused_for_a_key_recording(setup):
-    for record in (2, "all"):
+    for record in (1, "all"):
         refused(setup, setup.send(record, None, "--adapt", "oauth-to-key"),
                 "--adapt oauth-to-key is for a recording made under the subscription login")
 
 
 def test_adapted_replay_drops_the_oauth_beta_and_nothing_else(oauth_setup):
     setup = oauth_setup
-    done = setup.send(3, None, "--adapt", "oauth-to-key")
+    done = setup.send(1, None, "--adapt", "oauth-to-key")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout == ("sending 1 request(s) with the API key, adapted (oauth-to-key): record(s) 3 x 1 "
-                           "attempt(s)\nrecord 3 attempt 1 (adapted oauth-to-key): status 200\n" + SENT)
+    assert done.stdout == ("sending 1 request(s) with the API key, adapted (oauth-to-key): record(s) 1 x 1 "
+                           "attempt(s)\nrecord 1 attempt 1 (adapted oauth-to-key): status 200\n" + SENT)
 
     (request,) = setup.server.requests
     headers = {name.lower(): value for name, value in request["headers"]}
@@ -456,12 +512,12 @@ def test_adapted_replay_drops_the_oauth_beta_and_nothing_else(oauth_setup):
     assert headers["anthropic-beta"].split(",") == [value for value in recorded if value != "oauth-2025-04-20"]
     assert headers["anthropic-beta"] == BETA and "oauth-2025-04-20" in recorded
     # the body is the recorded one, byte for byte
-    assert hashlib.sha256(request["body"]).hexdigest() == hashlib.sha256(setup.recorded[2]).hexdigest()
+    assert hashlib.sha256(request["body"]).hexdigest() == hashlib.sha256(setup.recorded[0]).hexdigest()
     # our key, not the subscription token of the recording
     assert headers["x-api-key"] == KEY and RECORDED_CREDENTIAL not in str(request["headers"])
     assert request["path"] == "/v1/messages?beta=true"
 
-    folder, meta = setup.attempt(3, 1)
+    folder, meta = setup.attempt(1, 1)
     assert meta["adaptation"] == "oauth-to-key" and meta["adaptation_changes"] == [ADAPTED_STEP]
     assert meta["recording_auth_kind"] == "oauth" and meta["mutation"] is None
     assert ["anthropic-beta", BETA] in meta["request"]["headers"]
@@ -472,17 +528,17 @@ def test_adapted_replay_drops_the_oauth_beta_and_nothing_else(oauth_setup):
             assert KEY.encode() not in path.read_bytes(), path
 
 
-def test_adapted_batch_and_adapted_mutation(oauth_setup):
-    setup = oauth_setup
+def test_adapted_batch_and_adapted_mutation(tmp_path, api):
+    setup = Setup(tmp_path, api, records=RECORDS[:1], auth_kind="oauth")
     done = setup.send("all", None, "--adapt", "oauth-to-key", "--attempts", "2")
-    assert done.returncode == 0 and sent_bodies(setup) == [1, 2, 3, 1, 2, 3]
+    assert done.returncode == 0 and sent_bodies(setup) == [1, 1]
     assert all(dict(request["headers"])["anthropic-beta"] == BETA for request in setup.server.requests)
-    done = setup.send(3, None, "--adapt", "oauth-to-key", "--mutation", "halve-system-message")
+    done = setup.send(1, None, "--adapt", "oauth-to-key", "--mutation", "halve-system-message")
     assert done.returncode == 0
-    assert "record 3 attempt 3 (mutation halve-system-message, adapted oauth-to-key): status 200" in done.stdout
-    _, meta = setup.attempt(3, 3)
+    assert "record 1 attempt 3 (mutation halve-system-message, adapted oauth-to-key): status 200" in done.stdout
+    _, meta = setup.attempt(1, 3)
     assert (meta["mutation"], meta["adaptation"]) == ("halve-system-message", "oauth-to-key")
-    assert setup.server.requests[-1]["body"] == replay.mutate(setup.recorded[2], "halve-system-message")
+    assert setup.server.requests[-1]["body"] == replay.mutate(setup.recorded[0], "halve-system-message")
 
 
 def test_adaptation_is_an_ordered_list_of_named_steps():
@@ -614,16 +670,18 @@ def test_mutation_keeps_non_ascii_text_and_stays_valid_json(setup):
     assert json.loads(mutated)["messages"][0] == body["messages"][0]
 
 
-def test_a_mutation_attempt_sends_and_stores_the_damaged_body(setup):
-    done = setup.send(3, None, "--mutation", "halve-system-message")
-    assert done.returncode == 0
+def test_a_mutation_attempt_sends_and_stores_the_damaged_body(single):
+    """On a run of one record: the first record of the chain, which is all that is sent, and its last."""
+    setup = single
+    done = setup.send(1, None, "--mutation", "halve-system-message")
+    assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout == ("sending 1 request(s) with the API key, strict, mutation halve-system-message: "
-                           "record(s) 3 x 1 attempt(s)\n"
-                           "record 3 attempt 1 (mutation halve-system-message): status 200\n" + SENT)
+                           "record(s) 1 x 1 attempt(s)\n"
+                           "record 1 attempt 1 (mutation halve-system-message): status 200\n" + SENT)
     (request,) = setup.server.requests
-    assert request["body"] == replay.mutate(setup.recorded[2], "halve-system-message") != setup.recorded[2]
-    folder, meta = setup.attempt(3, 1)
+    assert request["body"] == replay.mutate(setup.recorded[0], "halve-system-message") != setup.recorded[0]
+    folder, meta = setup.attempt(1, 1)
     assert meta["mutation"] == "halve-system-message"
     assert (folder / "request.body").read_bytes() == request["body"]
     assert meta["request"]["body_sha256"] == hashlib.sha256(request["body"]).hexdigest()
-    assert meta["request"]["recorded_body_sha256"] == hashlib.sha256(setup.recorded[2]).hexdigest()
+    assert meta["request"]["recorded_body_sha256"] == hashlib.sha256(setup.recorded[0]).hexdigest()

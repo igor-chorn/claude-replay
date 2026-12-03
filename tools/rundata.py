@@ -6,6 +6,7 @@ lives in streams.py and extracted.py and is re-exported from here.
 """
 
 import collections
+import copy
 import datetime
 import json
 import re
@@ -120,6 +121,23 @@ def usage_numbers(usage) -> dict:
         return {}
     return {k: usage[k] for k in USAGE_FIELDS if isinstance(usage.get(k), int)}
 
+def content_sha256(value) -> str:
+    """sha256 of a parsed JSON value, the same for every spelling of the same value."""
+    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())
+
+
+def tool_results(messages) -> list[dict]:
+    """The tool_result blocks of a list of messages: the tool_use id each answers and the sha256 of its content."""
+    found = []
+    for message in messages or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                found.append({"tool_use_id": block.get("tool_use_id"),
+                              "content_sha256": content_sha256(block.get("content"))})
+    return found
+
+
 def read_proxy_log(path: Path) -> tuple[collections.Counter, collections.Counter]:
     """TLS handshake failures per host, and every other line that is not routine."""
     tls, other = collections.Counter(), collections.Counter()
@@ -143,9 +161,10 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
     "messages" and "results" cover the whole run; "steps" holds the same per step number.
     """
     cli = {"types": collections.Counter(), "messages": {}, "results": [], "steps": {}}
+    empty = {"messages": {}, "results": [], "session_ids": set(), "tool_results": []}
     for path in sorted(run_dir.glob("steps/*/stdout.jsonl")):
         step = path.parent.name
-        per_step = cli["steps"].setdefault(int(step), {"messages": {}, "results": [], "session_ids": set()})
+        per_step = cli["steps"].setdefault(int(step), copy.deepcopy(empty))
         for n, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
             if not line.strip():
                 continue
@@ -162,6 +181,8 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
                 msg = ev.get("message", {})
                 for target in (cli, per_step):
                     target["messages"].setdefault(msg.get("id"), []).append(usage_numbers(msg.get("usage")))
+            elif kind == "user":
+                per_step["tool_results"] += tool_results([ev.get("message")])
             elif kind == "result":
                 per_step["results"].append(None)
                 cli["results"].append({
@@ -271,7 +292,7 @@ def assign_steps(records: list[dict], manifest: dict | None, cli: dict) -> None:
 
 
 def build_chains(records: list[dict]) -> tuple[list[dict], list[str]]:
-    """Group records into chains, order them, set record["chain"] and record["position"].
+    """Put records into chains, order them, set record["chain"] and record["position"].
 
     A chain is one conversation as the model sees it. Its key is the session id
     header, the agent id header and the request class: all three stay the same
@@ -295,6 +316,39 @@ def build_chains(records: list[dict]) -> tuple[list[dict], list[str]]:
         for missing in sorted(set(range(min(steps, default=0), max(steps, default=-1) + 1)) - set(steps)):
             errors.append(f"chain {chain['id']} has a gap: no record in step {missing}")
     return list(chains.values()), errors
+
+
+THREAD_KINDS = ("create", "continue")
+
+
+def request_kind(request) -> str | None:
+    """create: the request carries the whole conversation; continue: it continues a thread kept by the
+    server and carries only the new messages (F-067). A request without the key thread carries the
+    whole conversation too. None: thread says something else."""
+    if not isinstance(request, dict):
+        return None
+    if "thread" not in request:
+        return "create"
+    kind = request["thread"].get("type") if isinstance(request["thread"], dict) else None
+    return kind if kind in THREAD_KINDS else None
+
+
+def set_kinds(records: list[dict], chains: list[dict]) -> None:
+    """record["kind"], and record["conversation"]: the numbers of the records whose requests together
+    hold the conversation this request is about — a create request alone, a continue request with the
+    create request it follows and the continue requests in between. None where the log does not say."""
+    for record in records:
+        record["kind"], record["conversation"] = request_kind(record["request"]), None
+    for chain in chains:
+        thread = []
+        for record in chain["records"]:
+            if record["kind"] == "create":
+                thread = [record["number"]]
+            elif record["kind"] == "continue" and thread:
+                thread.append(record["number"])
+            else:
+                thread = []
+            record["conversation"] = list(thread) or None
 
 
 def analyse_run(run_dir: Path) -> dict:
@@ -321,6 +375,7 @@ def analyse_run(run_dir: Path) -> dict:
         record["number"] = number
     assign_steps(records, manifest, cli)
     chains, chain_errors = build_chains(records)
+    set_kinds(records, chains)
     return {"manifest": manifest, "flows": flows, "cli": cli, "cli_problems": cli_problems, "records": records,
             "chains": chains, "chain_errors": chain_errors}
 
@@ -379,6 +434,8 @@ def index_entry(record: dict) -> dict:
         "auth_kind": auth_kind_of(request.headers.keys()),
         "request_timestamp": request.timestamp_start,
         "request_model": record["request"].get("model") if isinstance(record["request"], dict) else None,
+        "kind": record["kind"],
+        "conversation": record["conversation"],
         "request_bytes": len(record["request_raw"]),
         "request_sha256": sha256(record["request_raw"]),
         "status": record["status"],
@@ -408,7 +465,7 @@ def build_index(run: dict, dump_sha256: str) -> dict:
     return json.loads(json.dumps(index))
 
 
-# ---- T2: request N+1 against request N and response N ---------------------
+# ---- T2: every request of a chain against what the log before it predicts ----
 
 MISSING = object()
 # New content after the expected prefix may be user input (prompts, tool
@@ -423,7 +480,7 @@ def _describe(value) -> dict | None:
     return {"json_type": {dict: "object", list: "array", str: "string", bool: "boolean", type(None): "null"}
             .get(type(value), "number"),
             "length": len(value) if isinstance(value, (str, list, dict)) else None,
-            "sha256": sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())}
+            "sha256": content_sha256(value)}
 
 
 def diff_json(before, after, path: str, block_type=None) -> list[dict]:
@@ -456,17 +513,19 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
     return [entry]
 
 
-# Rules R0 and R2-R5 of the allow-list in docs/PLAN.md. R2 is an equivalence.
+# Rules R0 and R2-R7 of the allow-list in docs/PLAN.md. R2 is an equivalence.
 # R0 and R3-R5 are checks: the value may change, but only to the value the log
 # predicts. R0 covers the first record of a chain, R3-R5 every following one.
 # R5, and the data_flow condition of R0, apply to a chain whose requests carry
 # data_flow (subscription login); a chain recorded with the API key has none (F-042).
+# R6 and R7 say what a whole request must be: R7 a create request, R6 a continue request.
 BILLING_HEADER = "x-anthropic-billing-header"
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
 R2_BLOCK_KEYS = {"type", "text", "cache_control"}
 R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
 RULE_PATHS = {"R3": "system[0].text", "R4": "diagnostics.previous_message_id",
               "R5": "data_flow.previous_message_ids"}
+EDGES_PATH = "data_flow.edges"
 
 
 def parse_billing(text) -> dict | None:
@@ -511,7 +570,7 @@ def data_flow_count(records: list[dict]) -> int:
 
 def chain_start_problems(records: list[dict]) -> list[str]:
     """R0 for the chain `records`: what its first record says about a predecessor. Empty list = nothing,
-    as it must. Also the chain-wide condition: data_flow in every request or in none."""
+    as it must. Also the chain-wide conditions: data_flow, and thread, in every request or in none."""
     request = records[0]["request"]
     if request is None:
         return ["the request body is not valid JSON"]
@@ -520,6 +579,12 @@ def chain_start_problems(records: list[dict]) -> list[str]:
     if carrying not in (0, len(records)):
         problems.append(f"data_flow is in {carrying} of the {len(records)} requests of the chain, "
                         f"not in all or in none")
+    threads = sum(isinstance(r["request"], dict) and "thread" in r["request"] for r in records)
+    if threads not in (0, len(records)):
+        problems.append(f"thread is in {threads} of the {len(records)} requests of the chain, not in all or in none")
+    if records[0]["kind"] != "create":
+        problems.append("the first request is not a create request: thread.type is "
+                        + ("continue" if records[0]["kind"] == "continue" else "neither create nor continue"))
     billing = parse_billing(_system0_text(request))
     if billing is None:
         problems.append("system[0].text is not a billing-header line")
@@ -623,66 +688,195 @@ def _r5_problems(previous: dict, following: dict) -> list[str]:
     return []
 
 
-def compare_pair(records: list[dict], position: int) -> dict:
-    """T2 for records[position - 1] and records[position], consecutive records of one chain.
+def _edges(request: dict):
+    data_flow = request.get("data_flow")
+    return data_flow.get("edges", MISSING) if isinstance(data_flow, dict) else MISSING
 
-    Expected: messages(N+1) = messages(N) + assistant message assembled from
-    response N + new content; system, tools and every other top-level key
-    unchanged. Each difference is tagged with the allow-list rule that covers
-    it ("rule"), or names the rule it breaks ("violates"), or neither.
+
+def _tool_use_ids(message: dict) -> list:
+    return [block.get("id") for block in message["content"] if block.get("type") == "tool_use"]
+
+
+def _describe_messages(messages) -> list[dict]:
+    """Role and block types of messages, for the row of a pair: never their content."""
+    out = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = collections.Counter(str(x.get("type")) if isinstance(x, dict) else "?" for x in content) \
+            if isinstance(content, list) else {"(string content)": 1}
+        out.append({"role": message.get("role") if isinstance(message, dict) else None, "blocks": dict(blocks)})
+    return out
+
+
+def _r6_problems(previous: dict, following: dict, with_edges: bool) -> dict[str, list[str]]:
+    """R6, the parts of a continue request it words, by top-level path: what is wrong with each."""
+    request = following["request"]
+    expected_ids = _tool_use_ids(previous["message"])
+    problems = {"thread": [], "messages": [], "system": [], "tools": []}
+
+    thread = request.get("thread")
+    if thread.get("previous_message_id", MISSING) is MISSING:
+        problems["thread"].append("previous_message_id is missing")
+    elif thread["previous_message_id"] != previous["message"]["id"]:
+        problems["thread"].append("previous_message_id is not the message id of the previous response")
+    extra = sorted(set(thread) - {"type", "previous_message_id"})
+    if extra:
+        problems["thread"].append(f"it has a key besides type and previous_message_id: {', '.join(extra)}")
+
+    messages = request.get("messages")
+    first = messages[0] if isinstance(messages, list) and messages else None
+    blocks = first.get("content") if isinstance(first, dict) else None
+    sent_ids = None
+    if not isinstance(first, dict) or first.get("role") != "user" or not isinstance(blocks, list) or not blocks \
+            or any(not isinstance(b, dict) or b.get("type") != "tool_result" for b in blocks):
+        problems["messages"].append("the first message is not a user message of tool_result blocks only")
+    else:
+        sent_ids = [block.get("tool_use_id") for block in blocks]
+        unknown = [n for n, sent in enumerate(sent_ids) if sent not in expected_ids]
+        if unknown:
+            problems["messages"].append(f"{len(unknown)} tool_result block(s) name a tool_use id that the previous "
+                                        f"response does not have")
+        if len(sent_ids) != len(expected_ids):
+            problems["messages"].append(f"{len(sent_ids)} tool_result block(s) for the {len(expected_ids)} tool_use "
+                                        f"block(s) of the previous response")
+        elif not unknown and sent_ids != expected_ids:
+            problems["messages"].append("the tool_result blocks are not in the order of the tool_use blocks, or one "
+                                        "of them comes twice")
+        for index, message in enumerate(messages[1:], start=1):
+            role = message.get("role") if isinstance(message, dict) else None
+            if role != "system":
+                problems["messages"].append(f"messages[{index}] is a {role} message: only system-role messages "
+                                            f"may follow the tool results")
+
+    system = request.get("system")
+    if not isinstance(system, list) or len(system) != 1:
+        size = f"{len(system)} blocks" if isinstance(system, list) else "no list of blocks"
+        problems["system"].append(f"it has {size}, not the billing line alone")
+    if "tools" in request:
+        problems["tools"].append("it is present")
+    if with_edges:
+        edges = _edges(request)
+        named = [edge.get("trigger", {}).get("tool_use_id") if isinstance(edge, dict)
+                 and isinstance(edge.get("trigger"), dict) else None for edge in edges] \
+            if isinstance(edges, list) else None
+        problems[EDGES_PATH] = [] if sent_ids is not None and named == sent_ids else [
+            "it does not have one entry per tool result, with the tool_use ids of the results in order"]
+    return problems
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "[") or path.startswith(root + ".")
+
+
+def compare_pair(records: list[dict], position: int) -> dict:
+    """T2 for records[position], a record of a chain that is not its first, against the log before it.
+
+    A create request (R7): its messages start with the conversation rebuilt from the log — the
+    messages of the previous create request, then for each continue request since then the assistant
+    message assembled from the response before it and that request's messages, then the assistant
+    message assembled from the last response — followed by new content only; system, tools and the
+    other keys equal those of the previous create request. A continue request (R6): the increment its
+    predecessor calls for; every key R6 does not word equals that of the create request it follows.
+    R3-R5 compare with the previous record in both cases. Each difference is tagged with the rule
+    that covers it ("rule"), or names the rule it breaks ("violates"), or neither.
     """
     previous, following = records[position - 1], records[position]
     first = position == 1
     r5_applies = data_flow_count(records) > 0
+    kind = following["kind"]
     result = {"flows": [previous["flow"], following["flow"]], "steps": [previous["step"], following["step"]],
+              "kinds": [previous["kind"], kind], "checked_by": {"create": "R7", "continue": "R6"}.get(kind),
               "differences": [], "rules": collections.Counter(), "tail": [], "prefix_messages": None,
-              "prefix_stops_at": None, "problem": None, "r5_applies": r5_applies}
-    a, b = previous["request"], following["request"]
-    if a is None or b is None:
+              "prefix_stops_at": None, "rebuilt_from": None, "reference_flow": None, "problem": None,
+              "r5_applies": r5_applies}
+    if previous["request"] is None or following["request"] is None:
         result["problem"] = "a request body is not valid JSON"
         return result
-    if previous["message"] is None or not previous["message"]["complete"]:
-        result["problem"] = f"the response of flow {previous['flow']} could not be assembled to message_stop"
+    if kind is None:
+        result["problem"] = f"thread.type of flow {following['flow']} is neither create nor continue"
         return result
+    creates = [i for i in range(position) if records[i]["kind"] == "create"]
+    if not creates:
+        result["problem"] = "no create request before it in the chain"
+        return result
+    since = records[creates[-1]:position]
+    reference = since[0]
+    result["reference_flow"] = reference["flow"]
+    for record in since:
+        if record["request"] is None:
+            result["problem"] = "a request body is not valid JSON"
+        elif record is not reference and record["kind"] != "continue":
+            result["problem"] = f"thread.type of flow {record['flow']} is neither create nor continue"
+        elif record["message"] is None or not record["message"]["complete"]:
+            result["problem"] = f"the response of flow {record['flow']} could not be assembled to message_stop"
+        if result["problem"]:
+            return result
+    a, b = reference["request"], following["request"]
+    differences = []
+    # (rule, path, value before, value after, problems): values that a rule predicts instead of keeping
+    predicted = [("R3", RULE_PATHS["R3"], _system0_text(previous["request"]), _system0_text(b),
+                  _r3_problems(previous, following, first)),
+                 ("R4", RULE_PATHS["R4"], _previous_message_id(previous["request"]), _previous_message_id(b),
+                  _r4_problems(previous, following)),
+                 ("R5", RULE_PATHS["R5"], _previous_message_ids(previous["request"]), _previous_message_ids(b),
+                  _r5_problems(previous, following) if r5_applies else [])]
+    compared_plainly = [key for key in [*a, *(k for k in b if k not in a)] if key != "messages"]
+    expected, from_request, actual = [], [], []
 
-    from_request = a.get("messages") or []
-    expected = [*from_request, {"role": "assistant", "content": previous["message"]["content"]}]
-    actual = b.get("messages") or []
-    differences = diff_json(expected, actual[:len(expected)], "messages")
-    result["prefix_messages"] = len(expected)
-    for offset, message in enumerate(actual[len(expected):]):
-        content = message.get("content")
-        blocks = collections.Counter(str(x.get("type")) if isinstance(x, dict) else "?" for x in content) \
-            if isinstance(content, list) else {"(string content)": 1}
-        result["tail"].append({"role": message.get("role"), "blocks": dict(blocks)})
-        if message.get("role") not in NEW_CONTENT_ROLES:
-            # an assistant message nobody answered in this log: a response is missing between the two records
-            differences.append({"path": f"messages[{len(expected) + offset}]", "kind": "added", "block_type": None,
-                                "before": None, "after": _describe(message), "unaccounted": True})
+    if kind == "create":
+        for record in since:
+            messages = record["request"].get("messages") or []
+            expected += [*messages, {"role": "assistant", "content": record["message"]["content"]}]
+            from_request += [True] * len(messages) + [False]
+        actual = b.get("messages") or []
+        differences += diff_json(expected, actual[:len(expected)], "messages")
+        result["prefix_messages"] = len(expected)
+        result["rebuilt_from"] = [record["flow"] for record in since]
+        result["tail"] = _describe_messages(actual[len(expected):])
+        for offset, message in enumerate(actual[len(expected):]):
+            if message.get("role") not in NEW_CONTENT_ROLES:
+                # an assistant message nobody answered in this log: a response is missing between the two records
+                differences.append({"path": f"messages[{len(expected) + offset}]", "kind": "added",
+                                    "block_type": None, "before": None, "after": _describe(message),
+                                    "unaccounted": True})
+        if r5_applies:
+            edges = []
+            for record in since:
+                found = _edges(record["request"])
+                edges = MISSING if edges is MISSING or not isinstance(found, list) else edges + found
+            predicted.append(("R7", EDGES_PATH, _edges(a), _edges(b), [] if edges == _edges(b) else [
+                "it is not the edges of the previous create request followed by those of the continue "
+                "requests since"]))
+    else:
+        problems = _r6_problems(previous, following, r5_applies)
+        # R6 words these whole; the billing line in system[0] stays with R3
+        compared_plainly = [key for key in compared_plainly if key not in ("thread", "tools", "system")]
+        a0, b0 = ([system[0]] if isinstance(system, list) and system else MISSING
+                  for system in (a.get("system"), b.get("system")))
+        differences += diff_json(a0, b0, "system")
+        predicted += [("R6", path, a.get(path, MISSING), b.get(path, MISSING), problems[path])
+                      for path in ("thread", "messages", "system", "tools")]
+        if r5_applies:
+            predicted.append(("R6", EDGES_PATH, _edges(a), _edges(b), problems[EDGES_PATH]))
+        result["tail"] = _describe_messages(b.get("messages") if isinstance(b.get("messages"), list) else [])
+
     for key in ("system", "tools"):
-        differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
-    for key in [*a, *(k for k in b if k not in a)]:
-        if key not in ("messages", "system", "tools"):
+        if key in compared_plainly:
+            differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
+    for key in compared_plainly:
+        if key not in ("system", "tools"):
             differences += diff_json(a.get(key, MISSING), b.get(key, MISSING), key)
 
-    # R3-R5 govern three values: take them out of the plain comparison and check them instead.
-    governed = {rule: [d for d in differences if d["path"] == path or d["path"].startswith(path + "[")]
-                for rule, path in RULE_PATHS.items()}
-    taken = {id(d) for entries in governed.values() for d in entries}
-    differences = [d for d in differences if id(d) not in taken]
-    values = {"R3": (_system0_text(a), _system0_text(b)),
-              "R4": (_previous_message_id(a), _previous_message_id(b)),
-              "R5": (_previous_message_ids(a), _previous_message_ids(b))}
-    problems = {"R3": _r3_problems(previous, following, first),
-                "R4": _r4_problems(previous, following),
-                "R5": _r5_problems(previous, following) if r5_applies else []}
-    for rule, path in RULE_PATHS.items():
-        before, after = values[rule]
+    # take the predicted values out of the plain comparison and check them instead; of system, R6
+    # words only the number of blocks, so what was compared inside system[0] stays
+    absorbing = [path for _, path, *_ in predicted if path != "system"]
+    differences = [d for d in differences if not any(_under(d["path"], path) for path in absorbing)]
+    for rule, path, before, after, problems in predicted:
         entry = {"path": path, "kind": "changed", "block_type": "text" if rule == "R3" else None,
                  "before": _describe(before), "after": _describe(after)}
-        for problem in problems[rule]:
+        for problem in problems:
             differences.append(entry | {"rule": None, "violates": rule, "note": problem})
-        if not problems[rule] and governed[rule]:
+        if not problems and not (type(before) is type(after) and before == after):
             differences.append(entry | {"rule": rule})
 
     combined = expected + actual[len(expected):]
@@ -694,10 +888,10 @@ def compare_pair(records: list[dict], position: int) -> dict:
         if "rule" in difference:
             continue
         difference["rule"] = None
-        # R2 speaks of the messages of request N, not of the assistant message assembled from response N
+        # R2 speaks of messages that a request carried, not of an assistant message assembled from a response
         r2 = R2_PATH.fullmatch(difference["path"])
-        if r2 and int(r2[1]) < len(from_request) and {difference["before"]["json_type"],
-                                                     difference["after"]["json_type"]} == {"array", "string"}:
+        if r2 and int(r2[1]) < len(expected) and from_request[int(r2[1])] \
+                and {difference["before"]["json_type"], difference["after"]["json_type"]} == {"array", "string"}:
             index = int(r2[1])
             problem = _r2_problem(expected[index].get("content"), actual[index].get("content"))
             if problem is None:

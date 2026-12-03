@@ -24,8 +24,9 @@ resume it. Leaves logs/<run-id>/ with:
 
 A category may name a fixture (fixtures/<name>.toml): its files are created in
 the scratch directory before the first step, each with its size in bytes of
-"x". It may also give extra claude flags (claude_args), appended to every
-step. A step that runs longer than --step-timeout is stopped and the run is
+"x", and removed again after the last listing (--keep-scratch keeps them);
+what the session itself created stays. It may also give extra claude flags
+(claude_args), appended to every step. A step that runs longer than --step-timeout is stopped and the run is
 invalid.
 
 flows.mitm is the single source of truth: every request and response body is
@@ -202,6 +203,24 @@ def make_fixture(fixture, scratch: Path) -> None:
             f.write(block[:size % len(block)])
 
 
+def remove_fixture(fixture, scratch: Path) -> int:
+    """Remove the files the fixture created, and the directories that are empty without them.
+    Returns how many files went; whatever else is in scratch stays."""
+    removed, directories = 0, set()
+    for name, _ in fixture.files:
+        path = scratch / name
+        directories.update(parent for parent in path.parents if scratch in parent.parents)
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+            removed += 1
+    for directory in sorted(directories, key=lambda d: len(d.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
 def scratch_listing(scratch: Path) -> dict:
     """Regular files under scratch as relative path and size; anything else that is not a directory by kind."""
     files, other = [], []
@@ -290,6 +309,8 @@ def main() -> int:
                     help="extra variable to copy into the claude environment (repeatable)")
     ap.add_argument("--step-timeout", type=float, default=300.0, metavar="SECONDS",
                     help="a step that runs longer is stopped and the run is invalid (default 300)")
+    ap.add_argument("--keep-scratch", action="store_true",
+                    help="leave the files of the fixture in the scratch directory after the run")
     args = ap.parse_args()
 
     try:
@@ -473,6 +494,9 @@ def main() -> int:
             if leaks:
                 failed = f"run is invalid: the API key is in {', '.join(leaks)}"
         manifest["error"] = failed
+        # the listings are stored by now: the fixture has served its purpose
+        manifest["fixture_files_removed"] = (remove_fixture(fixture, scratch)
+                                             if fixture and not args.keep_scratch else None)
         manifest["scratch_entries_left"] = len(list(scratch.iterdir()))
         if not manifest["scratch_entries_left"]:
             scratch.rmdir()
