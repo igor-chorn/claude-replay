@@ -2,6 +2,33 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-03 (owner's rule on ids)
+
+- **A replay refers only to ids of its own session** (owner). From the
+  recording come texts, tool results and other content, not ids. A replay
+  must not depend on what the server still holds of the recorded session; it
+  should work long after the recording. This answers report 013, question 3.
+- **The probe "send a `continue` request as recorded" is removed from task
+  014** before it ran, and the `--as-recorded` flag with it. Reason: it would
+  have referred to a message of the recorded session, which is exactly what
+  the rule forbids; the planning chat had put it in as a fact-finding step
+  and the owner rejected it.
+- **A step with a tool loop is replayed as a session of its own**: in order,
+  with the replay's own message and tool-use ids, and the recorded tool
+  results as content. Not "rebuilt into one full request": the owner's rule
+  asks for own ids, and this form sends what Claude Code sends.
+- **Consequences, accepted**: replay inside a step is sequential; a replay
+  can diverge from the recording when the model asks for other tools, and
+  then the step stops; token totals of such requests are compared but exact
+  equality is not presupposed.
+- **The rule also covers the bookkeeping ids of a full request** (previous
+  message id, previous request id). The byte-exact replays of category A
+  sent them as recorded and stand as they are; from the session replay on
+  they are the replay's own.
+- **`docs/SURPRISE.ru.md`** is started: what turned out different from what
+  we thought and changed the plan. In Russian, for the owner, written by the
+  planning chat. First entry: the thread continuation.
+
 ## 2026-12-02 (after report 013)
 
 - **A premise of the project is corrected.** Until now the plan assumed that

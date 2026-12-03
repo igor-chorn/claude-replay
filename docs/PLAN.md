@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-02 (after report 013).
+Owner of this file: planning chat. Last updated: 2026-12-03 (owner's rule on ids).
 
 ## Goal
 
@@ -150,12 +150,11 @@ Stages:
    (F-067). The log still holds everything: the next step's full request
    equals what the short requests add up to (F-068).
 2. **Rules and facts** (task 014): R6, R7 and T4 in `verify`; the same cases
-   recorded with the API key; and a probe of what the API does with a
-   replayed `continue` request.
-3. **How to replay a `continue` record** — open, decided after task 014:
-   as recorded (relies on the server still holding the thread), rebuilt into
-   a full request from the log (a named adaptation), or both. Then the
-   mutation `truncate-tool-result`.
+   recorded with the API key; one replay of a tool-calling first record; the
+   list of server-made ids in the requests.
+3. **Session replay** (task 015): a step with a tool loop is replayed as a
+   session of its own, under the owner's rule on ids (see "Replay rules").
+   Then the mutation `truncate-tool-result`.
 4. **Category gate**: `dev` full matrix and `confirm` short matrix, with the
    API key.
 
@@ -261,8 +260,31 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   `--all` sends every record of the main chain in order; `--attempts N`
   repeats that. Each record is an independent request: a replay of record 5
   carries the recorded answers 1–4, not the replayed ones. This holds for a
-  `create` request. A `continue` request is not self-contained (F-067); how
-  such a record is replayed is open (category C, stage 3).
+  `create` request. A `continue` request is not self-contained (F-067) and is
+  never sent as recorded.
+- **Ids (owner's rule, 2026-12-03).** A replay refers only to ids of its own
+  session. From the recording it takes texts, tool results and other content,
+  never an id that names something the server made in the recorded session.
+  A replay must not depend on what the server still holds of that session.
+  - Sent with the replay's own ids, or empty where the replay has no
+    predecessor: `thread.previous_message_id`, the `tool_use_id` of the
+    `tool_result` blocks in a `continue` request, and the bookkeeping fields
+    that name the previous message or request.
+  - Left as recorded: the ids inside the `messages` of a full request that
+    label a `tool_use` block and the `tool_result` pointing at it. They refer
+    to blocks of the same body, not to anything on the server.
+  - The exact list of fields comes from task 014 and is fixed with task 015.
+- **Session replay of a step with tools** (outline; wording with task 015).
+  The requests of one step are sent in order: the `create` request, then each
+  `continue` request with the ids taken from the replay's own previous
+  response and the content taken from the log. Steps stay independent of each
+  other, since each starts with a full request. If the replay's response asks
+  for other tools than the recorded one (another number of calls, or other
+  tool names), the recorded results do not fit: the step stops there and is
+  marked as diverged. A differing tool input alone does not stop it.
+- A request sent with changed ids is no longer byte-for-byte the recorded
+  one. Whether the input totals still equal the recorded ones is measured,
+  not assumed. The byte-exact results of category A stand as recorded.
 - **Strict replay** (recording made with the key): the recorded body,
   byte-for-byte, to the same path and query string, with the recorded
   `anthropic-version`, `anthropic-beta` and `content-type`.

@@ -55,11 +55,14 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
 6. **Unknown means error.** An SSE event type, content-block type, delta type,
    host or endpoint the code does not know must be reported loudly (non-zero
    exit or an explicit "unknown" bucket in the output). Never skip silently.
-7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`,
+7. **Do not edit** `docs/PLAN.md`, `docs/DECISIONS.md`, `docs/SURPRISE.ru.md`, `cases/*.toml`,
    `fixtures/*.toml`, `models.toml`, or `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
 8. **Every recording names its model and its auth.** `run_case` gets the
    model from `models.toml` (`dev` unless the task says otherwise) and
    `--auth` has no default. Never rely on Claude Code's default model.
+9. **A replay refers only to ids of its own session.** It takes content from
+   the recording, never an id that names something the server made in the
+   recorded session. A `continue` request is never sent as recorded.
 
 ## Terms
 
@@ -71,7 +74,7 @@ Use these words this way in code, output, reports and the HOWTO.
 
 | Path | Owner |
 |---|---|
-| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `cases/*.toml`, `fixtures/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
+| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `docs/SURPRISE.ru.md`, `cases/*.toml`, `fixtures/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
 | `tools/`, `tests/`, `pyproject.toml`, `uv.lock`, `docs/FINDINGS.md`, `docs/HOWTO.ru.md`, `tasks/NNN-*.report.md` | you |
 
 Both sides commit to `main`. Run `git pull --rebase` before you start and before
@@ -105,6 +108,7 @@ No code in reports. No log excerpts beyond sanitized counts and names.
 - Python via `uv`; mitmproxy via `uv tool run --from mitmproxy ...` or as a
   project dependency, your choice (state it in the report).
 - Tests with `pytest`. Tests must run offline, on synthetic data.
-- Code, comments, docs and reports are in English. The one exception is
-  `docs/HOWTO.ru.md`: the owner's manual, in Russian. Whenever a task changes
-  how the tools are used, update it in the same commit.
+- Code, comments, docs and reports are in English. Two files are in Russian,
+  for the owner: `docs/HOWTO.ru.md`, the manual, which you update in the
+  same commit whenever a task changes how the tools are used; and
+  `docs/SURPRISE.ru.md`, which the planning chat writes.

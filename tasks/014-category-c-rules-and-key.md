@@ -1,9 +1,13 @@
-# Task 014 — Category C: rules R6, R7, T4; key recordings; thread probe
+# Task 014 — Category C: rules R6, R7, T4; key recordings; first tool-call replay
 
 Read `docs/DECISIONS.md` (section "2026-12-02 (after report 013)") and, in
 `docs/PLAN.md`, rows T2 and T4 of the checks table, rules R6 and R7, and the
-stages of category C. Report 013 is accepted; questions 1 and 2 are answered
-there, questions 3 and 4 wait for what this task finds.
+stages of category C, and in "Replay rules" the paragraph on ids. Report 013
+is accepted; questions 1 and 2 are answered there. Question 3 is answered by
+the owner's rule of 2026-12-03 (section "2026-12-03" of the decisions): a
+replay never refers to a message of the recorded session. So a `continue`
+record is **not** sent as recorded, in this task or later; replaying a tool
+loop is task 015.
 
 This task spends a little of the owner's API credits. The budget is a hard
 limit.
@@ -21,9 +25,10 @@ limit.
 3. **`extract`**: the index says for each record whether it is `create` or
    `continue`, and for a `continue` record which records make up its
    conversation.
-4. **`replay` listing** shows the kind of each record. Sending a `continue`
-   record needs the explicit flag `--as-recorded`; without it the tool
-   refuses and says why (the request is not self-contained). `--all` skips
+4. **`replay` listing** shows the kind of each record. A `continue` record
+   cannot be sent: the tool refuses and says that such a request names a
+   message of the recorded session and needs the session replay, which does
+   not exist yet. There is no flag to override this. `--all` skips
    `continue` records and says how many it skipped.
 5. **`run_case`** removes the files the fixture created from the scratch
    directory after the last listing; `--keep-scratch` keeps them. Files the
@@ -51,42 +56,30 @@ counts per pair as before (R7 must give what the old rule gave).
 If `verify` has a FAIL, describe it as in task 013, do not change a rule, and
 skip Part C for that recording.
 
-## Part C — thread probe (at most 4 requests)
+## Part C — one replay of a tool-calling record (1 request)
 
-On the `C1-C5` key recording, right after it is made:
+On the `C1-C5` key recording:
 
-1. `replay --record 1` — a `create` record, strict. Expected: accepted.
-2. `replay --record 2 --as-recorded` — a `continue` record, sent exactly as
-   recorded.
-3. If step 2 was accepted: the same once more.
-4. `compare_replay`.
+1. `replay --record 1` — the first record of the chain, a `create` request,
+   strict. It is the start of a chain, so it carries no id of an earlier
+   message.
+2. `compare_replay`.
 
-On the `C4` key recording, at least 10 minutes after it was made:
-
-5. `replay --record 2 --as-recorded`.
-
-A rejection in steps 2, 3 or 5 is a result, not a stop: record the status and
-the error type and message verbatim and go on. A rejection in step 1 stops
-Part C.
-
-For `compare_replay`: an as-recorded `continue` attempt gets rows of its own
-(`D1c`, `D2c`, `D3c`), kept apart from strict rows, and counted separately in
-the header. Add nothing else.
+Nothing else is sent. No `continue` record, on any recording.
 
 ## Budget (hard limit)
 
 - 2 recordings with the key, plus 1 repeat if a run was invalid for a reason
   you can name.
-- 4 `replay` requests, plus 1 repeat for a 429 or 529.
+- 1 `replay` request, plus 1 repeat for a 429 or 529.
 - No subscription recording is needed; the key file is used by the tools only.
 
 ## Acceptance criteria
 
 - Part A as stated above.
 - Part B: both recordings exist; `verify` rows in the report as id and result.
-- Part C: executed as far as its conditions allow; every attempt's status,
-  and for an accepted one the three input-side numbers and the total next to
-  the original's.
+- Part C: the one request sent; its status, the three input-side numbers and
+  the total next to the original's, and the D rows.
 - Tables in `tasks/014-category-c-rules-and-key.tables.md` if they do not fit.
 - Nothing a tool printed appears in the report, tables or findings. HOWTO
   updated. Secret check passes; nothing from `logs/` is committed.
@@ -98,12 +91,12 @@ the header. Add nothing else.
   `data_flow`, headers, sizes.
 - **Key vs subscription in category C**: number of requests per step, tools
   offered, usage per request.
-- **A `continue` request sent again**: status; on rejection the error type
-  and message verbatim; on acceptance the usage next to the original's, the
-  `stop_reason` and block types, whether the answer is a text or another tool
-  call, and the response headers by name against a strict replay. The same
-  for the second sending and for the one after 10 minutes, with the age of
-  the recording each time.
+- **Ids in the requests**: for a `create` and a `continue` request, every
+  field whose value is an id made by the server in this session (message
+  ids, request ids, `tool_use` ids), by JSON path, and which earlier response
+  or header each one comes from. Which of them sit in `messages` and point at
+  a block of the same body, and which point outside the body. Task 015 needs
+  this list.
 - **The `create` replay**: D1, D2, and whether the model called the same tool
   (name) with the same input (yes/no) as in the recording.
 - **T4**: equal in how many of how many, per recording.
@@ -111,5 +104,5 @@ the header. Add nothing else.
 
 ## Out of scope
 
-Rebuilding a `continue` request into a full one, the mutation
-`truncate-tool-result`, the full matrix, `confirm`, other categories.
+Sending a `continue` record in any form, the session replay (task 015), the
+mutation `truncate-tool-result`, the full matrix, `confirm`, other categories.
