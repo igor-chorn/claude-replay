@@ -33,20 +33,7 @@ limit.
 5. **`run_case`** removes the files the fixture created from the scratch
    directory after the last listing; `--keep-scratch` keeps them. Files the
    session itself created stay.
-6. **`run_case --logdir DIR`**, for the owner's manual runs. The option
-   exists as `--logs-dir`; make `--logdir` its name in the help and the HOWTO
-   and keep `--logs-dir` working. The run directory is `DIR/<run-id>/`; `DIR`
-   is created if missing. Refuse, before anything starts, a `DIR` that lies
-   inside this repository and is not ignored by git: a recording must never
-   become committable. The last line the tool prints is the path of the run
-   directory. `inventory`, `extract`, `verify`, `replay` and `compare_replay`
-   already take that path; make sure none of them assumes `logs/`.
-   HOWTO: a short section on manual runs — record into a directory of one's
-   own, then the same pipeline on the printed path — with a note that such
-   runs are the owner's and are not evidence for a category gate.
-7. **Tests**: `--logdir` outside the repository; inside `logs/`; inside the
-   repository elsewhere (refused); the printed path. R6 and R7 pass on
-   synthetic chains built to match, and FAIL
+6. **Tests**: R6 and R7 pass on synthetic chains built to match, and FAIL
    naming the rule after each of: a wrong `previous_message_id` in `thread`;
    a `tool_result` id that no `tool_use` of the previous response has; a
    missing or extra `tool_result`; results out of order; `tools` present in a
