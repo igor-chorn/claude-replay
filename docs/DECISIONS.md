@@ -2,6 +2,32 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-03 (after report 015)
+
+- **The session replay works.** 56 of 56 requests accepted with own ids and
+  own history, on key recordings and, adapted, on a subscription recording.
+- **S2 judges every request** (report 015, question 3): a later request must
+  have the recorded total shifted by the difference in output tokens of the
+  answers before it. Reason: F-083 holds in 44 of 44; it gives back the exact
+  token comparison that the autonomous strategy was thought to cost.
+- **A coverage row SC is added**: every place of the script sent in at least
+  one session.
+- **Gate wording — not decided by the planning chat.** Category C does not
+  meet the `dev` item as fixed before the data (0 of 3 sessions run through).
+  The planning chat proposes to ask for coverage (SC) instead of one
+  uninterrupted session and says openly that this is a rewording after the
+  data. The owner decides; until then both wordings are reported
+  (question 1).
+- **A step that ended early is not a divergence** (question 2): the session
+  went on. The places of that step it did not send count as not reached for
+  SC.
+- **No further sessions are run on the `dev` recordings of category C for
+  now.** Coverage is already complete there; more sessions would only chase
+  an uninterrupted run.
+- **The implementing agent's readings in report 015 stand**: the outcome
+  `stopped`, the repeat on 429/529 inside a session, `edges[].source.id` as
+  recorded, the R2 spelling.
+
 ## 2026-12-03 (after report 014; session replay specified)
 
 - **The edges rule is part of R7** (report 014, question 1).

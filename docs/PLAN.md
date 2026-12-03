@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-03 (after report 014; session replay specified).
+Owner of this file: planning chat. Last updated: 2026-12-03 (after report 015).
 
 ## Goal
 
@@ -30,9 +30,10 @@ from run to run), so most checks below are deterministic.
 | D4 | Sufficient | One row per record, over the replays that have a text answer; needs three of them, otherwise SKIP (a replay without text is counted and left out). Coarse by design, since three replays cannot support a sharp test: (a) the median word-set similarity (Jaccard, lower-cased words) between the original and the replays is at least half the lowest similarity between two replays; (b) the original's length lies between half the shortest and twice the longest replay. The reason also states whether the tight form of (a) — median not below the lowest replay pair — holds; that form fails about one record in five by chance alone | yes |
 | K  | Control | Deliberately damaged logs must be noticed. Offline: each mutation makes a P or T check fail. Online: a replay of a damaged request is either rejected by the API or returns a different input-token total; "accepted with the same total" fails K | partly |
 | S1 | Sufficient (session) | Every request of a session replay is accepted: HTTP 200, the stream runs to `message_stop`, no `error` event, no `anthropic-thinking-prefix-mismatch` header | yes |
-| S2 | Sufficient (session) | The first request of the session has the same total of input tokens as the recorded first request. It is the only request with no history of the replay's own. For every later request the replay's total, the recorded total and their difference are reported, not judged | yes |
+| S2 | Sufficient (session) | Every request of a session has the input total the recording predicts. First request: the recorded total. Later request: the recorded total at that place of the script, plus the output tokens of the session's own answers so far, minus the output tokens of the recorded answers up to that place (F-083: exact in 44 of 44). One row per session; a single request off by one token fails it | yes |
 | S3 | Sufficient (session) | One row per step, over the sessions that reached the step. A step **follows the script** when each of its responses makes the recorded kind of decision: the same tools by name and number where the recording called tools, a text answer where the recording ended. Other outcomes: **ended early** (text where the recording called tools), **diverged** (tools for which the recording has no result; the session stops), **not reached**. PASS when more than half of those sessions follow the script. The number of tool calls with an input identical to the recorded one is reported | yes |
 | S4 | Sufficient (session) | One row per step: the final text answer of the step in the replays against the recorded one, measured as in D4; needs three sessions with a text answer for that step | yes |
+| SC | Sufficient (session) | Coverage, one row per run: every place of the script — every recorded request of the main chain — was sent in at least one session. The reason lists the places no session reached | yes |
 | SK | Control (session) | A session whose first request is sent damaged (`halve-system-message` on that request) is rejected or shows another input total for it than the recorded one | yes |
 
 T2 compares parsed JSON, not bytes. Every difference between what request
@@ -161,10 +162,15 @@ Stages:
    passes, key and subscription. Claude Code continues threads with the key
    too (F-074). A first record that calls a tool replays with an equal input
    total and the same tool, worded differently (F-079).
-3. **Session replay** (task 015): a run is replayed as an autonomous session
-   (see "Replay rules"); checks S1–S4 and SK. Built and tried on `dev`: first
-   category A, which has no tools, then category C.
-4. **Category gate** for A again and for C: the `confirm` runs (task 016).
+3. **Session replay** (task 015): **done.** 56 of 56 requests accepted, own
+   ids and own history throughout. Fed with the recorded answers, the builder
+   gives back all 75 recorded requests byte for byte (F-080). Every later
+   request's input total is the recorded one shifted by exactly the output
+   tokens of the answers before it (F-083). Category A follows the script in
+   15 of 15 steps; category C sessions on the key recording all ask for one
+   more tool call somewhere (F-084).
+4. **Category gate** for A again and for C (task 016): S2 by the rule of
+   F-083, the coverage row SC, and the `confirm` runs.
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -190,7 +196,8 @@ subagents) come later and are out of scope until this file says otherwise.
 ## Category gate
 
 A category is closed, and the next one may start, only when both exist.
-Fixed on 2026-12-03, before any session-replay data existed.
+
+**As fixed on 2026-12-03, before any session-replay data existed:**
 
 1. **`dev` run**: a recording with the API key; `verify` all PASS; the run
    replayed three times as a session; S1 and S2 PASS in all three; at least
@@ -199,11 +206,18 @@ Fixed on 2026-12-03, before any session-replay data existed.
 2. **`confirm` run**: a recording with the API key; `verify` all PASS; the
    run replayed once as a session; S1 and S2 PASS.
 
-Why S3 and S4 do not decide the gate: they measure whether the model takes
-the same path twice. The gate is about the log and the replay built from it.
+**Proposed after the first data (report 015), waiting for the owner:** in
+item 1, replace "at least one of the three sessions runs through every step
+without diverging" by "SC PASS: every place of the script is sent in at least
+one session". Reason: with tools, a replay often asks for one more call where
+the recording ended (5 of 6 key sessions of category C, F-084); that is the
+model's path, not the log. What the log has to answer for is each recorded
+request, and S1, S2 and SC together check every one of them. Until the owner
+decides, reports state the gate under both wordings.
 
-Category A was closed on 2026-12-02 by the record-by-record replay, which is
-no longer used. It is replayed again as a session in task 015; C follows.
+Category A, replayed as a session (task 015): the `dev` item is met under
+both wordings. Category C: met under the proposed wording, not met under the
+one fixed before the data. The `confirm` runs are task 016.
 
 The planning chat reminds the owner of this gate at every move to a new
 category; a task for a new category is not written before the gate is met.
@@ -331,8 +345,10 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
     names, another number, or a call where the recording ended with text):
     the session stops and is marked as diverged.
 - **What this costs.** After the first request the replay's conversation is
-  not the recorded one, so input totals can no longer be expected to be
-  equal; they are reported. The exact, record-by-record comparison that
+  not the recorded one, so input totals are not equal to the recorded ones.
+  They turned out to be predictable instead (F-083, check S2), so the token
+  comparison is kept for every request. What is really given up is
+  independence: requests go in order, and a session can stop early. The exact, record-by-record comparison that
   category A was first shown by (history taken from the recording, D2 equal
   on every record) is the thing this principle rules out. Those results
   stand as recorded; the checks D2–D4 and K are reworded for session replay
