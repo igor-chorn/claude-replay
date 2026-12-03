@@ -47,7 +47,50 @@ ERROR_BODY = json.dumps({"type": "error", "error": {"type": "invalid_request_err
                                                     "message": "messages.1: unexpected role"}}).encode()
 BAD_REQUEST = {"status": 400, "content_type": "application/json", "body": ERROR_BODY}
 MISMATCH = {"anthropic-thinking-prefix-mismatch": "position=3; detail=SENTINEL-HEADER-VALUE"}
+COUNTED = ("session", "session_adapted", "strict", "adapted")
 READ = {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/tmp/x"}}
+
+
+def marked(text) -> dict:
+    """A system-role message with the cache marker, as Claude Code sends one after each prompt and
+    after each batch of tool results (F-070)."""
+    return {"role": "system", "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
+
+
+def say(text) -> dict:
+    return {"type": "text", "text": text}
+
+
+# three steps without tools, and three steps with a tool loop: what a session replay follows as a script
+PLAIN = [
+    {"step": 1, "new": [user("prompt 1"), marked("note 1")], "blocks": [say("Recorded answer one.")]},
+    {"step": 2, "new": [user("prompt 2"), marked("note 2")], "blocks": [THINKING, say("Recorded answer two.")]},
+    {"step": 3, "new": [user("prompt 3"), marked("note 3")], "blocks": [say(ORIGINAL_TEXT)]},
+]
+LOOP = [
+    {"step": 1, "new": [user("prompt 1"), marked("note 1")], "blocks": [tool_use(1, "Bash")]},
+    {"step": 1, "new": [results(1), marked("note 1b")], "blocks": [say("Recorded answer one.")]},
+    {"step": 2, "new": [user("prompt 2"), marked("note 2")],
+     "blocks": [THINKING, tool_use(2, "Bash"), tool_use(3, "Read")]},
+    {"step": 2, "new": [results(2, 3), marked("note 2b")], "blocks": [tool_use(4, "Bash")]},
+    {"step": 2, "new": [results(4), marked("note 2c")], "blocks": [say("Recorded answer two.")]},
+    {"step": 3, "new": [user("prompt 3"), marked("note 3")], "blocks": [say(ORIGINAL_TEXT)]},
+]
+OWN_THINKING = {"type": "thinking", "thinking": "My own thought.", "signature": "b3duLXNpZ25hdHVyZQ=="}
+
+
+def call(n, name="Bash") -> dict:
+    """A tool call of the fake API's own: its own id and its own input."""
+    return {"type": "tool_use", "id": f"toolu_own{n}", "name": name, "input": {"command": f"own command {n}"}}
+
+
+def answer(n, *blocks, usage=None, **more) -> dict:
+    """The n-th answer of the fake API's own script, under its own message id and request id."""
+    stop = "tool_use" if any(block["type"] == "tool_use" for block in blocks) else "end_turn"
+    return {"status": 200, "content_type": "text/event-stream", "request_id": f"req_own{n}",
+            "body": stream(list(blocks), usage=usage, stop_reason=stop, message_id=f"msg_own{n}")} | more
+
+
 NEVER_PRINTED = (ORIGINAL_TEXT, SYSTEM_TEXT, BODY_SENTINEL, "prompt 3", KEY, RECORDED_CREDENTIAL, "unexpected role",
                  "SENTINEL-HEADER-VALUE")
 
@@ -66,7 +109,7 @@ class _Api(http.server.BaseHTTPRequestHandler):
         self.send_response(reply["status"])
         self.send_header("Content-Type", reply["content_type"])
         self.send_header("Content-Length", str(len(reply["body"])))
-        self.send_header("request-id", "req_replay")
+        self.send_header("request-id", reply.get("request_id", "req_replay"))
         for name, value in reply.get("headers", {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -103,12 +146,21 @@ def busy_reply(status=429, kind="rate_limit_error"):
 class Setup:
     """A run that was extracted and verified and then lost its dump: all that replay may rely on."""
 
-    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False):
+    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False, shaped=False):
         self.server = server
         self.base = f"http://127.0.0.1:{server.server_port}"
         self.run = chain_run(tmp_path, records, manifest_extra=NAMED | {"auth_kind": auth_kind}, threads=threads)
         self.flows = read_flows(self.run)
-        for flow in self.flows:
+        for flow, record in zip(self.flows, records):
+            if shaped:
+                # as Claude Code spells a body: compact JSON, and a system-role message that has moved
+                # into the history is a string (R2)
+                body = json.loads(flow.request.raw_content)
+                if body.get("thread", {}).get("type") != "continue":
+                    for message in body["messages"][:len(body["messages"]) - len(record["new"])]:
+                        if message["role"] == "system" and isinstance(message["content"], list):
+                            message["content"] = message["content"][0]["text"]
+                flow.request.content = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
             if auth_kind == "api_key":
                 del flow.request.headers["authorization"]
                 flow.request.headers["x-api-key"] = RECORDED_CREDENTIAL
@@ -162,6 +214,24 @@ class Setup:
             patch.setattr(replay, "later_record_problem", lambda entry: None)
             return replay.main(self.arguments(record, extra, base))
 
+    def session(self, replies, *extra, base=None):
+        """tools/replay --session as a subprocess, the fake API answering with `replies` in order."""
+        self.server.reply, self.server.replies = None, list(replies)
+        return subprocess.run([sys.executable, str(TOOLS / "replay"), str(self.run), "--session", "--key-file",
+                               str(self.key_file), "--base-url", base or self.base, "--timeout", "10",
+                               "--busy-wait", "0", *extra], capture_output=True, text=True, timeout=60)
+
+    def sent(self) -> list[dict]:
+        """The bodies the fake API received, parsed."""
+        return [json.loads(request["body"]) for request in self.server.requests]
+
+    def session_json(self, number=1) -> dict:
+        return json.loads((self.run / "session" / f"{number:02d}" / "session.json").read_text())
+
+    def request_json(self, number, request):
+        folder = self.run / "session" / f"{number:02d}" / f"{request:02d}"
+        return folder, json.loads((folder / "request.json").read_text())
+
     def check(self):
         """tools/compare_replay as a subprocess: (CompletedProcess, rows as [id, status, reason])."""
         done = subprocess.run([sys.executable, str(TOOLS / "compare_replay"), str(self.run)],
@@ -173,8 +243,8 @@ class Setup:
         assert [[c["id"], c["status"], c["reason"]] for c in stored["checks"]] == rows
         assert len({row[0] for row in rows}) == len(rows), "row ids must be unique"
         header = done.stdout.splitlines()[0]
-        assert header == (f"strict: {stored['strict']['rows']} row(s), {stored['strict']['failed']} FAIL; "
-                          f"adapted: {stored['adapted']['rows']} row(s), {stored['adapted']['failed']} FAIL")
+        assert header == "; ".join(f"{name.replace('_', ' ')}: {stored[name]['rows']} row(s), "
+                                   f"{stored[name]['failed']} FAIL" for name in COUNTED)
         return done, rows
 
     def details(self, row_id):
@@ -216,6 +286,23 @@ def setup(tmp_path, api):
 @pytest.fixture
 def oauth_setup(tmp_path, api):
     return Setup(tmp_path, api, auth_kind="oauth")
+
+
+@pytest.fixture
+def plain(tmp_path, api):
+    """Three steps without tools, recorded with the key, shaped as Claude Code shapes its bodies."""
+    return Setup(tmp_path, api, records=PLAIN, shaped=True)
+
+
+@pytest.fixture
+def loop(tmp_path, api):
+    """Three steps with a tool loop of continue requests, recorded with the key."""
+    return Setup(tmp_path, api, records=LOOP, threads=True, shaped=True)
+
+
+@pytest.fixture
+def oauth_loop(tmp_path, api):
+    return Setup(tmp_path, api, records=LOOP, threads=True, shaped=True, auth_kind="oauth")
 
 
 @pytest.fixture

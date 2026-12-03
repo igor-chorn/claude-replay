@@ -17,7 +17,7 @@ from replay_setup import (  # noqa: F401
 
 SENDING = "sending 1 request(s) with the API key, strict: record(s) {} x 1 attempt(s)\n"
 SENT = "sent 1 of 1 request(s)\n"
-NEEDS = "that needs the session replay, which does not exist yet"
+NEEDS = "that needs the session replay (--session)"
 LATER = "record {} is a later create request of its chain: it carries recorded answers and ids as history; " + NEEDS
 CONTINUE = "record {} is a continue request: it names a message of the recorded session; " + NEEDS
 LEFT_OUT = "; 2 record(s) of the main chain left out (2 create): they need the session replay"
@@ -89,7 +89,8 @@ def test_without_record_or_all_it_lists_and_sends_nothing(setup):
         f"     2 c1 2 create main {sizes[1]} claude-test api_key yes [0] no: {LATER.format(2)}",
         f"     3 c1 3 create main {sizes[2]} claude-test api_key yes [strict 1, mutation 1] no: {LATER.format(3)}"]
     assert lines[6:] == ["--all would make 1 request(s) per attempt: record(s) 1 of the main chain" + LEFT_OUT,
-                         "nothing sent"]
+                         "--session would make up to 3 request(s) per session: 3 step(s) of the main chain; "
+                         "0 session(s) stored", "nothing sent"]
     for text in (SYSTEM_TEXT, "prompt 3", RECORDED_CREDENTIAL):
         assert text not in done.stdout
 
@@ -285,7 +286,7 @@ def test_a_record_whose_kind_the_extract_does_not_say_is_refused(setup):
 
 def test_record_and_all_exclude_each_other(setup):
     done = setup.send("all", None, "--record", "1")
-    assert done.returncode == 2 and "give --record K or --all, not both" in done.stderr
+    assert done.returncode == 2 and "give one of --session, --record K and --all" in done.stderr
     assert setup.server.requests == []
 
 
@@ -394,8 +395,10 @@ def test_all_sends_the_first_record_and_says_how_many_it_left_out(setup):
 def test_all_of_a_run_of_one_record_leaves_nothing_out(single):
     done = single.send("all")
     assert done.returncode == 0 and done.stdout == one(1, "record 1 attempt 1: status 200\n")
-    assert single.send(None).stdout.splitlines()[-2:] == [
-        "--all would make 1 request(s) per attempt: record(s) 1 of the main chain", "nothing sent"]
+    assert single.send(None).stdout.splitlines()[-3:] == [
+        "--all would make 1 request(s) per attempt: record(s) 1 of the main chain",
+        "--session would make up to 1 request(s) per session: 1 step(s) of the main chain; 0 session(s) stored",
+        "nothing sent"]
 
 
 def test_all_leaves_out_records_of_other_chains(setup):

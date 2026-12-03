@@ -1123,3 +1123,151 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   recorded, 253 replayed). Response header names equal those of the original response
   apart from `content-encoding` (the replay asks for no compression).
 - Affects: D1, D2, D3
+
+## F-080 — Fed with the recorded answers and ids, the session builder gives back every recorded request byte for byte
+- Observed: 2026-12-03, offline, Claude Code 2.1.333 and earlier, auth kinds api_key and oauth
+- Evidence: every recording under logs/ (20 runs: A1, A1-A2, A1-A5, C1…C5, C1-C5, C4, one made by hand), extract/*.request.json and extract/*.message.json
+- Detail: `tools/session.py` puts a request together from the session's own requests and
+  responses by rule R7 (shared code with `verify`), with what the client supplied taken
+  from the recorded request at the same place. With the recorded answers, the recorded
+  message and request ids, the recorded session id and prompt ids in place of own ones,
+  it rebuilds 75 of 75 recorded requests byte for byte (first `create`, later `create`
+  and `continue`; with and without `data_flow`). A recorded body also re-serialises to
+  its own bytes (compact JSON, non-ASCII kept) in every request checked (29 of 29, four runs). In a first request the
+  new session id and prompt id replace values of the same length: the body keeps its size.
+- Affects: replay (the session replay sends what Claude Code would send), S1, S2
+
+## F-081 — Session replay, acceptance: 56 of 56 requests accepted, whatever their kind; tokens spent
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev), auth kinds api_key and oauth
+- Evidence: logs/20261202T120214Z-A1-A5, logs/20261203T110919Z-C1-C5, logs/20261203T110857Z-C4, logs/20261202T133149Z-C1-C5: session/*/session.json, session/*/*/request.json, compare_replay.json
+- Detail: 12 sessions over four recordings, 56 requests, each answered with status 200 and
+  a stream that runs to `message_stop`; no `error` event, no unknown type, no
+  `anthropic-thinking-prefix-mismatch` header; no 429 or 529, so no repeat. By kind:
+  12 first `create` requests (2 of them damaged), 22 later `create` requests, 22
+  `continue` requests. Every body passed the check before sending: no recorded id, no
+  assistant message that the session had not received itself; no own answer was equal
+  to a recorded one. S1 PASS in 10 of 10 undamaged sessions (9 strict, 1 adapted).
+  Spent over the 56 requests: input 112, cache creation 61,473, cache read 1,052,119
+  (input total 1,113,704), output 17,520 tokens.
+- Affects: S1
+
+## F-082 — The first request of a session counts the recorded input total, although session id and prompt id are new
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: the four runs of F-081: session/*/01/request.json, response.body; compare_replay.json rows S2, S2a
+- Detail: 10 of 10 undamaged first requests have the recorded total: 18,327 (A1-A5), 18,997
+  (C1-C5, key), 19,943 (C4), 17,789 (C1-C5, subscription, adapted). The body differs
+  from the recorded one in the session id (in `metadata.user_id`; under the subscription
+  also `data_flow.session.id`) and in `cc_prompt_id`, and has the recorded length. Input /
+  cache creation / cache read: in the first session of each key recording the split is
+  the recorded one (2/6,363/11,962; 2/5,471/13,524; 2/6,417/13,524), although the
+  recordings were 2 h and 25 h old; the second and third sessions, seconds later, read
+  everything from cache (2/0/18,325 and so on) under another session id and prompt id.
+  The adapted first request: 2/6,781/11,006 against 2/4,808/12,979 recorded.
+- Affects: S2
+
+## F-083 — A later request's input total differs from the recorded one by exactly the difference in output tokens of the answers before it
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: the four runs of F-081: usage in session/*/*/response.body against extract/*.message.json; compare_replay.json, details of S2
+- Detail: for every request after the first, (replay total − recorded total) equals
+  (sum of `output_tokens` of the session's answers so far − the same sum over the recorded
+  answers up to that place): 44 of 44 requests (A1-A5 12, C1-C5 key 15, C4 8, C1-C5
+  adapted 9), later `create` and `continue` alike, with thinking blocks in the answers or
+  without. The differences themselves: −41…+113 (A1-A5), −210…+39 (C key), −84…+108
+  (adapted). The difference in characters of the answers has in places the other sign. So the
+  part of the input that the client supplied counts the same in the replay and in the
+  recording at every place of the script that a session reached.
+- Affects: S2 (a later request can be checked exactly: recorded total plus the difference in output tokens)
+
+## F-084 — Session outcomes: category A follows the script in 15 of 15 steps; with the key, no category C session runs through without a further tool call
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: the four runs of F-081: session/*/session.json; compare_replay.json rows S3, S3a
+- Detail: A1-A5, three sessions: 5 of 5 steps follow in each. C1-C5 with the key, three
+  sessions: session 1 diverged in step 1 (record 2), session 2 followed steps 1–2 and
+  diverged in step 3 (record 6), session 3 followed steps 1–4 and diverged in step 5
+  (record 10); per step, sessions that follow of those that reached it: 2 of 3, 2 of 2,
+  1 of 2, 1 of 1, 0 of 1. C4 with the key, one step of four requests: sessions 1 and 2
+  diverged at record 4, session 3 ended early at record 3 (text where the recording
+  called `Bash` a third time). C1-C5 from the subscription, adapted, one session: 5 of 5
+  steps follow. All five divergences are of one kind: the replay calls `Bash` once more
+  where the recorded step ended with text; no other tool name, no other number of calls.
+  Tool calls that followed the script (same tool, recorded result sent): 9, 8 and 5; with
+  an input identical to the recorded one: 0 of 9, 0 of 8, 1 of 5; with an identical
+  `command`: 1 of 9, 0 of 8, 1 of 5 (the input keys, `command` and `description`, are the
+  same in all 22). Similarity of the command to the recorded one (difflib ratio):
+  0.05–1.00.
+- Affects: S3, category gate (the `dev` item asks for one of three sessions without divergence)
+
+## F-085 — Final answers of the session steps: category A is within the D4 measure in all five steps
+- Observed: 2026-12-03, replay with the API key, recording `claude-haiku-5-5` (dev), auth kind api_key
+- Evidence: logs/20261202T120214Z-A1-A5/compare_replay.json rows S4.1–S4.5; the C runs rows S4, S4a
+- Detail: A1-A5, three sessions with a text answer in every step: S4 PASS in 5 of 5.
+  Median word-set similarity recording–replay against the lowest replay–replay:
+  0.515/0.524, 0.648/0.549, 0.467/0.296, 0.294/0.232, 0.410/0.365 (the tight form holds
+  in steps 2–5). Characters, recorded and the three replays: 132 and 200, 152, 208; 1,761
+  and 1,670, 1,876, 1,907; 372 and 386, 423, 298; 392 and 462, 500, 344; 3,056 and 2,271,
+  3,057, 3,592. Category C: S4 is SKIP in every step, since no step has three sessions
+  with a text answer (C1-C5 key: 2, 2, 1, 1, 0; C4: 1, the session that ended early;
+  adapted: 1 per step, lengths 663, 671, 141, 227, 510 against 682, 628, 123, 258, 523).
+- Affects: S4
+
+## F-086 — A session's own thinking block, echoed in a later full request, is accepted without the prefix-mismatch header
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: the four runs of F-081: session/*/*/request.body (block types of assistant messages), response headers in request.json
+- Detail: 19 later `create` requests carry one or two `thinking` blocks with the signature
+  that the session's own response held (A1-A5: requests 3–5 of each session, 9 in all;
+  C1-C5 key: 6; C1-C5 adapted: 4). All 19 were answered with status 200 and without the
+  header `anthropic-thinking-prefix-mismatch`. The text before such a block in the
+  history is the session's own, not the recorded one. A `continue` request carries no
+  assistant message and so no thinking block.
+- Affects: S1
+
+## F-087 — A `continue` request with the session's own ids is accepted; it reads from cache what its predecessor read and wrote
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: logs/20261203T110919Z-C1-C5, logs/20261203T110857Z-C4, logs/20261202T133149Z-C1-C5: session/*/*/request.json with kind continue
+- Detail: 22 of 22 `continue` requests accepted (9, 8 and 5). Each names the message id of
+  the session's previous response in `thread.previous_message_id` and
+  `diagnostics.previous_message_id`, the `request-id` header of that response in
+  `cc_prev_req`, and the ids of the session's own `tool_use` blocks in its `tool_result`
+  blocks (under the subscription also in `data_flow.edges` and
+  `data_flow.previous_message_ids`); the result content is the recorded one. The body has
+  the recorded length (ids have the same length). Usage: `cache_read_input_tokens` equals
+  cache creation plus cache read of the session's previous request, as in the recording;
+  22 of 22; the total against the recorded total as in F-083 (key −210…+39, adapted
+  −84…+99).
+- Affects: S1, S2
+
+## F-088 — Age of the recordings at the session replays: 2 hours and about a day, no difference in acceptance
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev)
+- Evidence: `recording_age_seconds` in session/*/*/request.json of the four runs of F-081
+- Detail: A1-A5 (key): 25 h 13 min to 25 h 14 min. C1-C5 (key): 2 h 07 min to 2 h 08 min.
+  C4 (key): 2 h 09 min. C1-C5 (subscription): 23 h 46 min. All requests accepted at every age;
+  the first request has the recorded total at every age (F-082). A session replay
+  names no id of the recorded session, so nothing the server may still hold of that
+  session is referred to.
+- Affects: S1, S2
+
+## F-089 — The adapted session on a subscription recording: accepted in all ten requests, follows all five steps
+- Observed: 2026-12-03, replay with the API key, recording `claude-haiku-5-5` (dev), auth kind oauth
+- Evidence: logs/20261202T133149Z-C1-C5/session/01, compare_replay.json rows S1a–S4a
+- Detail: one session with `--adapt oauth-to-key` (`oauth-2025-04-20` removed from
+  `anthropic-beta` in each request), 10 requests: 5 `create`, 5 `continue`, all status
+  200. `data_flow` went out with own ids: `session.id` and `edges[].destination.id` the
+  new session id, `previous_message_ids` and `edges[].trigger.tool_use_id` from the
+  session's own responses; `edges[].source` as recorded (its `id` is one value in all
+  five subscription recordings that have edges: it names the tool, not the session).
+  S1a PASS, S2a PASS (17,789 in both), S3a PASS in 5 of 5 steps, S4a SKIP (one session).
+  Against the sessions on the key recording of the same scenario: this one follows the
+  script throughout, those three diverge (F-084); 1 of 5 tool inputs identical against
+  0 of 9; later totals +12…+108 and −84 against −210…+20, by the rule of F-083 in both.
+- Affects: S1–S4 (adapted rows)
+
+## F-090 — SK: a damaged first request is accepted and counted differently
+- Observed: 2026-12-03, replay with the API key, recordings `claude-haiku-5-5` (dev), auth kind api_key
+- Evidence: logs/20261202T120214Z-A1-A5/session/04, logs/20261203T110919Z-C1-C5/session/04; compare_replay.json row SK.4 of each
+- Detail: `halve-system-message` on the first request of a session (new session id and
+  prompt id, the first system-role message cut to half). Both requests: status 200, a
+  complete stream, no `anthropic-thinking-prefix-mismatch` header. Input total 16,124
+  against 18,327 recorded (A1-A5, body 47,631 bytes against 53,905) and 17,247 against
+  18,997 (C1-C5, 50,177 against 55,063). SK PASS in both. The damaged C request was
+  answered with the recorded kind of decision, a tool call.
+- Affects: SK

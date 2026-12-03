@@ -17,10 +17,13 @@ from mitmproxy import http
 from mitmproxy import io as mitm_io
 from mitmproxy.net import encoding
 
+from conversation import (  # noqa: F401
+    MISSING, R2_BLOCK_KEYS, parse_billing, r2_problem, rebuild_conversation, rebuild_edges, request_edges,
+)
 from extracted import FORMAT_VERSION, REPLAYED_HEADERS, load_manifest  # noqa: F401
 from streams import (  # noqa: F401
-    KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, StreamError, analyse_response, assemble, gunzip,
-    message_text, parse_sse, sha256,
+    KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, StreamError, analyse_response, assemble, content_sha256,
+    gunzip, message_text, parse_sse, sha256,
 )
 
 SAFE_HEADER_VALUES = ("anthropic-version", "anthropic-beta", "content-type", "x-claude-code-request-class")
@@ -120,11 +123,6 @@ def usage_numbers(usage) -> dict:
     if not isinstance(usage, dict):
         return {}
     return {k: usage[k] for k in USAGE_FIELDS if isinstance(usage.get(k), int)}
-
-def content_sha256(value) -> str:
-    """sha256 of a parsed JSON value, the same for every spelling of the same value."""
-    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())
-
 
 def tool_results(messages) -> list[dict]:
     """The tool_result blocks of a list of messages: the tool_use id each answers and the sha256 of its content."""
@@ -467,7 +465,6 @@ def build_index(run: dict, dump_sha256: str) -> dict:
 
 # ---- T2: every request of a chain against what the log before it predicts ----
 
-MISSING = object()
 # New content after the expected prefix may be user input (prompts, tool
 # results) and injected system-role messages. An assistant message there was
 # produced by a response that is not in the chain.
@@ -519,31 +516,11 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
 # R5, and the data_flow condition of R0, apply to a chain whose requests carry
 # data_flow (subscription login); a chain recorded with the API key has none (F-042).
 # R6 and R7 say what a whole request must be: R7 a create request, R6 a continue request.
-BILLING_HEADER = "x-anthropic-billing-header"
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
-R2_BLOCK_KEYS = {"type", "text", "cache_control"}
 R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
 RULE_PATHS = {"R3": "system[0].text", "R4": "diagnostics.previous_message_id",
               "R5": "data_flow.previous_message_ids"}
 EDGES_PATH = "data_flow.edges"
-
-
-def parse_billing(text) -> dict | None:
-    """Fields of the billing-header line 'x-anthropic-billing-header: name=value; ...', or None."""
-    if not isinstance(text, str):
-        return None
-    head, colon, rest = text.partition(":")
-    if not colon or head.strip() != BILLING_HEADER:
-        return None
-    fields = {}
-    for part in rest.split(";"):
-        if not part.strip():
-            continue
-        name, equals, value = part.strip().partition("=")
-        if not equals or not name or name in fields:
-            return None
-        fields[name] = value
-    return fields
 
 
 def _system0_text(request: dict):
@@ -598,21 +575,6 @@ def chain_start_problems(records: list[dict]) -> list[str]:
         problems.append("data_flow.previous_message_ids is "
                         + ("missing" if previous_ids is MISSING else "not an empty list"))
     return problems
-
-
-def _r2_problem(before, after) -> str | None:
-    """None if R2 makes the two spellings of a message content equal, else what breaks the rule."""
-    blocks, text = (before, after) if isinstance(before, list) else (after, before)
-    if not isinstance(blocks, list) or not isinstance(text, str):
-        return "not an array on one side and a string on the other"
-    if len(blocks) != 1 or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text":
-        return "the array does not hold exactly one text block"
-    extra = sorted(set(blocks[0]) - R2_BLOCK_KEYS)
-    if extra:
-        return f"the block has a key besides type, text, cache_control: {', '.join(extra)}"
-    if blocks[0].get("text") != text:
-        return "the string differs from the text of the block"
-    return None
 
 
 def _r3_problems(previous: dict, following: dict, first: bool) -> list[str]:
@@ -688,11 +650,6 @@ def _r5_problems(previous: dict, following: dict) -> list[str]:
     return []
 
 
-def _edges(request: dict):
-    data_flow = request.get("data_flow")
-    return data_flow.get("edges", MISSING) if isinstance(data_flow, dict) else MISSING
-
-
 def _tool_use_ids(message: dict) -> list:
     return [block.get("id") for block in message["content"] if block.get("type") == "tool_use"]
 
@@ -755,7 +712,7 @@ def _r6_problems(previous: dict, following: dict, with_edges: bool) -> dict[str,
     if "tools" in request:
         problems["tools"].append("it is present")
     if with_edges:
-        edges = _edges(request)
+        edges = request_edges(request)
         named = [edge.get("trigger", {}).get("tool_use_id") if isinstance(edge, dict)
                  and isinstance(edge.get("trigger"), dict) else None for edge in edges] \
             if isinstance(edges, list) else None
@@ -824,10 +781,8 @@ def compare_pair(records: list[dict], position: int) -> dict:
     expected, from_request, actual = [], [], []
 
     if kind == "create":
-        for record in since:
-            messages = record["request"].get("messages") or []
-            expected += [*messages, {"role": "assistant", "content": record["message"]["content"]}]
-            from_request += [True] * len(messages) + [False]
+        expected, sources = rebuild_conversation(since)
+        from_request = [j is not None for _, j in sources]
         actual = b.get("messages") or []
         differences += diff_json(expected, actual[:len(expected)], "messages")
         result["prefix_messages"] = len(expected)
@@ -840,13 +795,10 @@ def compare_pair(records: list[dict], position: int) -> dict:
                                     "block_type": None, "before": None, "after": _describe(message),
                                     "unaccounted": True})
         if r5_applies:
-            edges = []
-            for record in since:
-                found = _edges(record["request"])
-                edges = MISSING if edges is MISSING or not isinstance(found, list) else edges + found
-            predicted.append(("R7", EDGES_PATH, _edges(a), _edges(b), [] if edges == _edges(b) else [
-                "it is not the edges of the previous create request followed by those of the continue "
-                "requests since"]))
+            predicted.append(("R7", EDGES_PATH, request_edges(a), request_edges(b),
+                              [] if rebuild_edges(since) == request_edges(b) else [
+                                  "it is not the edges of the previous create request followed by those of "
+                                  "the continue requests since"]))
     else:
         problems = _r6_problems(previous, following, r5_applies)
         # R6 words these whole; the billing line in system[0] stays with R3
@@ -857,7 +809,7 @@ def compare_pair(records: list[dict], position: int) -> dict:
         predicted += [("R6", path, a.get(path, MISSING), b.get(path, MISSING), problems[path])
                       for path in ("thread", "messages", "system", "tools")]
         if r5_applies:
-            predicted.append(("R6", EDGES_PATH, _edges(a), _edges(b), problems[EDGES_PATH]))
+            predicted.append(("R6", EDGES_PATH, request_edges(a), request_edges(b), problems[EDGES_PATH]))
         result["tail"] = _describe_messages(b.get("messages") if isinstance(b.get("messages"), list) else [])
 
     for key in ("system", "tools"):
@@ -893,7 +845,7 @@ def compare_pair(records: list[dict], position: int) -> dict:
         if r2 and int(r2[1]) < len(expected) and from_request[int(r2[1])] \
                 and {difference["before"]["json_type"], difference["after"]["json_type"]} == {"array", "string"}:
             index = int(r2[1])
-            problem = _r2_problem(expected[index].get("content"), actual[index].get("content"))
+            problem = r2_problem(expected[index].get("content"), actual[index].get("content"))
             if problem is None:
                 difference["rule"] = "R2"
             else:

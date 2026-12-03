@@ -15,6 +15,10 @@ from conftest import TOOLS
 SECRET = "sk-test-SECRET-TOKEN-VALUE"
 BODY_SENTINEL = "SENTINEL-SYSTEM-PROMPT-TEXT"
 USER_ID = "user_SENTINEL_ACCOUNT"
+SESSION_ID = "SENTINEL-SESSION"
+# metadata.user_id as Claude Code sends it: a JSON string that names the device, the account and the session (F-078)
+USER_ID_JSON = json.dumps({"device_id": "SENTINEL-DEVICE", "account_uuid": USER_ID, "session_id": SESSION_ID},
+                          separators=(",", ":"))
 USAGE_START = {"input_tokens": 3, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 20, "output_tokens": 1}
 USAGE_FINAL = USAGE_START | {"output_tokens": 5}
 ROUTINE_LOG = """\
@@ -208,8 +212,8 @@ def billing_fields(text: str) -> dict:
 
 
 def edge(tool_use_id: str) -> dict:
-    return {"source": {"type": "tool", "id": f"source-of-{tool_use_id}", "tool_name": "Read"}, "action": "read",
-            "destination": {"type": "message", "id": "destination"},
+    return {"source": {"type": "anthropic_tool", "id": "SENTINEL-TOOL-SOURCE", "tool_name": "Read"}, "action": "called_by",
+            "destination": {"type": "claude_code_session", "id": SESSION_ID},
             "trigger": {"type": "tool_use", "tool_use_id": tool_use_id}}
 
 
@@ -243,13 +247,14 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None, t
             billing["cc_prev_req"] = f"req_test{k}"
         billing |= {"cc_prompt_id": prompt_id, "cc_turn_origin": "cli", "cc_prompt_index": "0", "cc_turn_index": str(k)}
         request = {
-            "model": "claude-test", "max_tokens": 100, "stream": True, "metadata": {"user_id": USER_ID},
+            "model": "claude-test", "max_tokens": 100, "stream": True, "metadata": {"user_id": USER_ID_JSON},
             "system": [{"type": "text", "text": billing_line(billing)}, {"type": "text", "text": BODY_SENTINEL}],
             "messages": copy.deepcopy(messages),
             "tools": [{"name": "Read", "description": "read", "input_schema": {}},
                       {"name": "Write", "description": "write", "input_schema": {}}],
             "thinking": {"type": "adaptive"},
-            "data_flow": {"previous_message_ids": earlier_ids[-1:], "complete": True},
+            "data_flow": {"session": {"type": "claude_code_session", "id": SESSION_ID},
+                          "previous_message_ids": earlier_ids[-1:], "complete": True},
             "diagnostics": {"previous_message_id": earlier_ids[-1] if earlier_ids else None},
         }
         if threads:

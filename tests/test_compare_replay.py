@@ -13,6 +13,7 @@ from replay_setup import (  # noqa: F401
 )
 
 ADAPT = ("--adapt", "oauth-to-key")
+NO_SESSION = "session: 0 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; "
 
 
 def no_listener(setup, record, *extra):
@@ -31,7 +32,7 @@ def test_passes_on_an_accepted_replay_without_the_dump(setup):
     assert not (setup.run / "flows.mitm").exists()
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL"
     assert statuses(rows) == [("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
     assert rows[0][2].startswith("HTTP 200, stream of 7 events runs to message_stop, no error event, only known "
                                  "types, no anthropic-thinking-prefix-mismatch header; body sent is the recorded")
@@ -100,7 +101,7 @@ def test_d1_fails(setup, reply, complaint):
     setup.store(3, reply)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == "strict: 4 row(s), 1 FAIL; adapted: 0 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 4 row(s), 1 FAIL; adapted: 0 row(s), 0 FAIL"
     assert statuses(rows) == [("D1.3.1", "FAIL"), ("D2.3.1", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
     assert complaint in rows[0][2] and rows[2][2] == "0 complete attempt(s), 2 needed"
 
@@ -457,7 +458,7 @@ def test_adapted_attempts_get_a_rows(oauth_setup):
     setup.store(3, text_reply(usage=OTHER_TOTAL), *ADAPT, "--mutation", "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL"
     assert statuses(rows) == [
         ("D1a.2.1", "PASS"), ("D2a.2.1", "PASS"), ("D3a.2", "SKIP"), ("D4a.2", "SKIP"),
         ("D1a.3.1", "PASS"), ("D2a.3.1", "PASS"), ("D1a.3.2", "PASS"), ("D2a.3.2", "PASS"),
@@ -476,7 +477,7 @@ def test_a_failing_adapted_row_is_fail_and_is_counted_apart(oauth_setup):
     setup.store(3, BAD_REQUEST, *ADAPT)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == "strict: 0 row(s), 0 FAIL; adapted: 4 row(s), 1 FAIL"
+    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 4 row(s), 1 FAIL"
     assert statuses(rows) == [("D1a.3.1", "FAIL"), ("D2a.3.1", "SKIP"), ("D3a.3", "SKIP"), ("D4a.3", "SKIP")]
     assert rows[0][2].startswith("HTTP 400, error type invalid_request_error" + ADAPTED_NOTE)
 
@@ -498,7 +499,7 @@ def test_strict_and_adapted_attempts_of_one_record_are_kept_apart(setup):
         as_adapted(setup, 3, attempt)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == "strict: 6 row(s), 0 FAIL; adapted: 7 row(s), 2 FAIL"
+    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 6 row(s), 0 FAIL; adapted: 7 row(s), 2 FAIL"
     assert statuses(rows) == [
         ("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.3", "PASS"), ("D2.3.3", "PASS"),
         ("D3.3", "PASS"), ("D4.3", "SKIP"),

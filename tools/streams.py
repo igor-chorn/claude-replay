@@ -22,6 +22,11 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def content_sha256(value) -> str:
+    """sha256 of a parsed JSON value, the same for every spelling of the same value."""
+    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())
+
+
 def parse_sse(data: bytes) -> list[tuple[str, str]]:
     """Return (event, data) pairs; raises ValueError on non-UTF-8 input."""
     text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
