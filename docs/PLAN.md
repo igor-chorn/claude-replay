@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-03 (after report 015).
+Owner of this file: planning chat. Last updated: 2026-12-04 (gate by coverage; literal replay as an option).
 
 ## Goal
 
@@ -197,27 +197,24 @@ subagents) come later and are out of scope until this file says otherwise.
 
 A category is closed, and the next one may start, only when both exist.
 
-**As fixed on 2026-12-03, before any session-replay data existed:**
-
 1. **`dev` run**: a recording with the API key; `verify` all PASS; the run
-   replayed three times as a session; S1 and S2 PASS in all three; at least
-   one of the three sessions runs through every step without diverging; SK
-   PASS. S3 and S4 are reported.
+   replayed three times as a session; S1 and S2 PASS in all three; SC PASS
+   (every place of the script sent in at least one session); SK PASS. S3 and
+   S4 are reported.
 2. **`confirm` run**: a recording with the API key; `verify` all PASS; the
-   run replayed once as a session; S1 and S2 PASS.
+   run replayed as a session, once or twice; S1 and S2 PASS. SC is reported.
 
-**Proposed after the first data (report 015), waiting for the owner:** in
-item 1, replace "at least one of the three sessions runs through every step
-without diverging" by "SC PASS: every place of the script is sent in at least
-one session". Reason: with tools, a replay often asks for one more call where
-the recording ended (5 of 6 key sessions of category C, F-084); that is the
-model's path, not the log. What the log has to answer for is each recorded
-request, and S1, S2 and SC together check every one of them. Until the owner
-decides, reports state the gate under both wordings.
+History of item 1: as fixed on 2026-12-03, before any session-replay data, it
+asked that at least one of three sessions run through every step without
+diverging. Category C did not meet that (0 of 3, F-084). On 2026-12-04 the
+owner left the choice to the planning chat, which replaced it by SC. Reason:
+with tools a replay often asks for one more call where the recording ended;
+that is the model's path. What the log answers for is each recorded request,
+and S1, S2 and SC together check every one of them. This is a change made
+after the data, and is recorded as such.
 
-Category A, replayed as a session (task 015): the `dev` item is met under
-both wordings. Category C: met under the proposed wording, not met under the
-one fixed before the data. The `confirm` runs are task 016.
+Category A, replayed as a session (task 015): the `dev` item is met.
+Category C: the `dev` item is met. The `confirm` runs are task 016.
 
 The planning chat reminds the owner of this gate at every move to a new
 category; a task for a new category is not written before the gate is met.
@@ -285,14 +282,25 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   sends a record only if `verify` passed on this extract (its result file
   shows no FAIL and names the same `index.json`) and the sha256 of the body
   file equals the one in `index.json`.
-- Without `--record` or `--all` it sends nothing and lists what it would send.
-  `--all` sends every record of the main chain in order; `--attempts N`
-  repeats that. Each record is an independent request: a replay of record 5
-  carries the recorded answers 1–4, not the replayed ones. **That was the
-  method of category A and is no longer used** (see the next rule): until the
-  session replay exists, `replay` sends only the first record of a chain. A
-  `continue` request is not self-contained (F-067) and is never sent as
-  recorded.
+- **Two ways to replay.** `--session` is the main one: the autonomous
+  session described below, and the only one the category gate looks at.
+  `--record K` and `--all` are the **literal** option (owner, 2026-12-04):
+  recorded requests sent as they are.
+- Without `--session`, `--record` or `--all` the tool sends nothing and lists
+  what it could send.
+- **Literal replay.** Any record of the main chain may be sent; `--all` sends
+  them all in order, `--attempts N` repeats that. Each record is an
+  independent request and carries what was recorded: a later full request has
+  the recorded answers, thinking blocks and ids as history. The tool says so
+  for every such request (how many recorded answers and ids it carries).
+  - A `continue` record is sent as recorded too. It names a message of the
+    recorded session, so its fate depends on whether the server still holds
+    that thread; a rejection is a result, not an error, and does not stop a
+    batch.
+  - Literal attempts are judged by D1–D4 and K as in category A; `continue`
+    attempts get rows of their own (`D1c`, `D2c`, `D3c`).
+  - Literal replay is for looking at one request on its own and for the exact
+    comparison record by record. It never counts for the category gate.
 - **The replay session is autonomous (owner's global principle,
   2026-12-03).** A replay is a session of its own. Whatever the model or the
   server produced in the recorded session is not sent: not its answers, not

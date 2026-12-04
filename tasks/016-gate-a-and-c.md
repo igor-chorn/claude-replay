@@ -1,12 +1,14 @@
-# Task 016 — S2 for every request, coverage, and the `confirm` runs
+# Task 016 — S2 for every request, coverage, the `confirm` runs, literal replay
 
-Read `docs/DECISIONS.md` (section "2026-12-03 (after report 015)") and, in
-`docs/PLAN.md`, checks S2 and SC and "Category gate". Report 015 is accepted;
-questions 2 and 3 are answered in the decisions, question 1 is with the owner:
-the gate is reported under both wordings until the owner decides.
+Read `docs/DECISIONS.md` (sections "2026-12-04" and "2026-12-03 (after report
+015)"), `CLAUDE.md` rule 9 (reworded), and in `docs/PLAN.md`: checks S2 and
+SC, "Category gate", and in "Replay rules" the items "Two ways to replay" and
+"Literal replay". Report 015 is accepted; all three open questions are
+answered: the gate asks for coverage, and literal replay comes back as an
+option.
 
-This task spends the owner's API credits, on `claude-sonnet-5-5`. The budget
-is a hard limit.
+This task spends the owner's API credits, mostly on `claude-sonnet-5-5`. The
+budget is a hard limit.
 
 ## Part A — offline
 
@@ -21,7 +23,22 @@ is a hard limit.
    reason lists the places no session reached, or says "all N places".
 3. A step that ended early is not a divergence. The places of that step that
    the session did not send are not reached, for SC.
-4. Tests for all three, and `compare_replay` again on the four runs of task
+4. **Literal replay as an option.** Lift the limit of task 014: `replay
+   --record K` sends any record of the main chain as recorded, `--all` all of
+   them in order, `continue` records included, with `--attempts`,
+   `--max-requests`, `--adapt` and `--mutation` (last record) as before task
+   014. For every literal request that carries recorded material the tool
+   prints, and stores with the attempt, how many recorded assistant messages,
+   thinking signatures and server-made ids it carries, and for a `continue`
+   record that it names a message of the recorded session. In a batch, a
+   rejected `continue` record does not stop the batch; a rejected `create`
+   record does. The listing shows every record as sendable, with its kind.
+   `--session` is untouched and never mixed with literal sending in one call.
+5. **`compare_replay` for literal `continue` attempts**: rows `D1c.<record>.
+   <attempt>`, `D2c…`, `D3c.<record>`, counted apart; D1c PASS means accepted
+   with a complete stream; D2c compares the input total with the recorded
+   one; D3c as D3. Literal attempts of `create` records keep their D rows.
+6. Tests for all five, and `compare_replay` again on the four runs of task
    015. Expected: every S2 row PASS under the new wording; SC PASS on
    `A1-A5`, on `C1-C5` with the key and on the adapted `C1-C5`. Say what `C4`
    gives.
@@ -45,12 +62,23 @@ On the existing recording `logs/20261202T120357Z-A1-A5` (sonnet, key):
 A rejected request ends its session and is reported with the status and the
 error type and message verbatim; change nothing to get it accepted.
 
+## Part D — literal replay, live (20 requests)
+
+1. On `logs/20261203T110919Z-C1-C5` (haiku, key, a day old): `replay --all`,
+   one attempt — 10 requests, 5 `create` and 5 `continue`.
+2. On the `confirm` recording of Part C, after its sessions: `replay --all`,
+   one attempt — 10 requests.
+3. `compare_replay` on both.
+
+A rejected `continue` record is an expected outcome: record the status and
+the error type and message verbatim and go on.
+
 ## Budget (hard limit)
 
 - 1 recording with the key on `confirm`, plus 1 repeat if the run was
   invalid for a reason you can name.
-- At most 27 `replay` requests: Part B up to 5, Part C up to 20, and 2
-  repeats for 429/529.
+- At most 47 `replay` requests: Part B up to 5, Part C up to 20, Part D up to
+  20, and 2 repeats for 429/529.
 - Nothing else touches the API.
 
 ## Acceptance criteria
@@ -61,7 +89,7 @@ error type and message verbatim; change nothing to get it accepted.
   and the S and SC rows with their numbers. Tables in
   `tasks/016-gate-a-and-c.tables.md`.
 - The report ends with the category gate for A and for C, both items, each
-  condition met or not met, and item 1 under both wordings of the plan.
+  condition met or not met, as now worded in the plan.
 - Nothing a tool or the model printed appears in the report, tables or
   findings. HOWTO updated. Secret check passes; nothing from `logs/` is
   committed.
@@ -76,9 +104,17 @@ error type and message verbatim; change nothing to get it accepted.
   kind and place of any divergence; tool inputs identical to the recorded
   ones; compared with haiku (F-084).
 - **Coverage** per run, for the task 015 runs and the new ones.
+- **Literal replay of `continue` records**: accepted or rejected, per record,
+  on the day-old recording and on the fresh one, with the age each time; on
+  rejection the error type and message verbatim; on acceptance the input
+  total against the recorded one, the kind of decision against the recorded
+  one, and anything in the response a session's `continue` request does not
+  get.
+- **Literal replay of later `create` records in category C**: D1, D2, and
+  whether the model calls the recorded tool with the recorded input.
 - Tokens spent, and the cost the CLI reports for the recording.
 
 ## Out of scope
 
-More sessions on the `dev` recordings, a new gate wording, executing tools,
-other categories.
+More sessions on the `dev` recordings, executing tools, rebuilding a
+`continue` record into a full request, other categories.

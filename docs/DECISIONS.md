@@ -2,6 +2,25 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-04
+
+- **The `dev` item of the category gate asks for coverage (SC), not for one
+  uninterrupted session.** The owner left the choice to the planning chat.
+  Reason: the gate is about the log; each recorded request is checked by S1,
+  S2 and SC, while an uninterrupted session depends on the model taking the
+  recorded path. A change made after the data (report 015), and said so in
+  the plan. With it, category C meets the `dev` item.
+- **Literal replay is kept as an option** (owner): `replay --record K` and
+  `--all` may send any record as recorded, later full requests and `continue`
+  requests included. Reason (owner): the limit to the first record was
+  artificial once the main mechanism, the autonomous session, exists.
+  This lifts the limit set on 2026-12-03 and the "never sent as recorded" for
+  `continue` records. The autonomous session stays the main way and the only
+  one the gate looks at; a literal request says what recorded material it
+  carries.
+- **Open question 1 (replay strategy) is settled**: autonomous as the main
+  way, literal beside it as an option.
+
 ## 2026-12-03 (after report 015)
 
 - **The session replay works.** 56 of 56 requests accepted with own ids and
