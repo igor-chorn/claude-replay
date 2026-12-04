@@ -1,34 +1,43 @@
 #!/usr/bin/env python3
-"""The replays match the recording: checks S1-S4 and SK, D1-D4 and K of docs/PLAN.md on the stored responses.
+"""The replays match the recording: checks S1-S4, SC and SK, D1-D4 and K of docs/PLAN.md on the stored responses.
 
     uv run tools/compare_replay logs/<run-id>        offline, free, repeatable
 
 Reads extract/index.json, the recorded requests and assembled messages under
-extract/, the sessions that tools/replay --session stored under session/ and
-the attempts that tools/replay stored under replay/. It never opens the dump
-and sends nothing. Like tools/replay it refuses an extract that tools/verify
-has not passed: verify.json must have no FAIL and name the index.json present. Prints the rows and writes logs/<run-id>/compare_replay.json.
+extract/, the sessions that tools/replay --autonomous stored under
+replay_autonomous/ and the attempts that tools/replay --verbatim stored under
+replay_verbatim/ (and what earlier versions stored under session/ and
+replay/). It never opens the dump and sends nothing. Like tools/replay it
+refuses an extract that tools/verify has not passed: verify.json must have no
+FAIL and name the index.json present. Its first line says where the result
+goes (created file or updated file logs/<run-id>/compare_replay.json), the
+second how many rows there are and how many failed, then the rows.
 
-Rows for sessions (a run replayed as a session of its own):
+Rows for sessions (--autonomous: a run replayed as a session of its own):
 S1.<session>  every request of the session was accepted
-S2.<session>  the first request counts as many input tokens as the recorded first request; the
-              later requests are listed, replay total against recorded total, and not judged
+S2.<session>  every request has the input total the recording predicts: the first the recorded
+              total, a later one the recorded total at its place of the script, plus the output
+              tokens of the session's own answers so far, minus those of the recorded answers
+              before that place
 S3.<step>     more than half of the sessions that reached the step follow the script there
 S4.<step>     the final text answer of the step, replays against recording, measured as in D4
+SC            coverage: every place of the script was sent in at least one session
 SK.<session>  a session whose first request went out damaged: rejected, or counted differently
-Sessions sent with --adapt get rows of their own: S1a, S2a, S3a, S4a, SKa.
+Sessions sent with --adapt get rows of their own: S1a, S2a, S3a, S4a, SCa, SKa.
 
-Rows for strict attempts (a recording made with the API key, sent as recorded):
-D1.<record>.<attempt> and D2.<record>.<attempt> for every unmutated attempt,
-D3.<record> and D4.<record> once per record, K.<mutation>.<record>.<attempt>
-for every mutation attempt. Adapted attempts (a recording made under the
-subscription, sent with --adapt) get rows of their own, D1a, D2a, D3a, D4a and
-Ka, and are never counted together with strict ones: they are no evidence for
-the strict claim. The first line says how many rows there are and how many
-failed, apart for strict attempts, adapted attempts, sessions and adapted
-sessions. Exit code 1 if any row is FAIL. Reasons hold counts, names and
-hashes only, never recorded text; compare_replay.json adds the per-attempt
-numbers behind D3 and D4.
+Rows for attempts (--verbatim: recorded requests sent as they are). For a
+create record: D1.<record>.<attempt> and D2.<record>.<attempt> for every
+unmutated attempt, D3.<record> and D4.<record> once per record,
+K.<mutation>.<record>.<attempt> for every mutation attempt. For a continue
+record, which names a message of the recorded session: D1c, D2c, D3c and Kc,
+read the same way, counted apart; there is no D4c. Adapted attempts (a recording
+made under the subscription, sent with --adapt) get rows of their own, D1a,
+D2a, D3a, D4a, Ka and D1ca, D2ca, D3ca, and are never counted together with
+strict ones: they are no evidence for the strict claim. The counts line keeps
+sessions, adapted sessions, strict attempts, adapted attempts, continue
+attempts and adapted continue attempts apart. Exit code 1 if any row is FAIL.
+Reasons hold counts, names and hashes only, never recorded text;
+compare_replay.json adds the numbers behind the rows.
 """
 
 import argparse
@@ -41,10 +50,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import session as sessions  # noqa: E402
-from extracted import ExtractError, load_index, load_manifest, read_extract_file, verify_problem  # noqa: E402
+from announce import announce  # noqa: E402
+from extracted import (  # noqa: E402
+    AUTONOMOUS_DIRS, VERBATIM_DIRS, ExtractError, load_index, load_manifest, read_extract_file, verify_problem,
+)
 from streams import SAYS_NOTHING, analyse_response, api_error, message_text, sha256  # noqa: E402
 
 INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted")
 # The API accepts a request whose text before an echoed thinking block was changed, and says so here (F-053).
 PREFIX_MISMATCH = "anthropic-thinking-prefix-mismatch"
 D3_MIN_ATTEMPTS = 2
@@ -52,10 +65,16 @@ D3_MIN_ATTEMPTS = 2
 D4_MIN_TEXTS = 3
 
 
+def stored_files(run_dir: Path, names: tuple[str, str], pattern: str) -> list[Path]:
+    """The files of that pattern under the directory tools/replay writes now and under the one it
+    wrote before 2026-12-04, the older first."""
+    return [path for name in reversed(names) for path in sorted((run_dir / name).glob(pattern))]
+
+
 def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
     """Every stored attempt with its response analysed, ordered by record and attempt."""
-    attempts, problems = [], []
-    for path in sorted((run_dir / "replay").glob("*/*/attempt.json")):
+    attempts, problems, seen = [], [], set()
+    for path in stored_files(run_dir, VERBATIM_DIRS, "*/*/attempt.json"):
         where = path.parent.relative_to(run_dir)
         try:
             meta = json.loads(path.read_text())
@@ -69,9 +88,13 @@ def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
         except (ValueError, KeyError, TypeError):
             problems.append(f"{where}: attempt.json is not readable")
             continue
+        if (entry["record"], entry["attempt"]) in seen:
+            problems.append(f"{where}: attempt {entry['attempt']} of record {entry['record']} is stored twice")
+            continue
+        seen.add((entry["record"], entry["attempt"]))
         read_response(path, response, entry)
         attempts.append(entry)
-    return attempts, problems
+    return sorted(attempts, key=lambda entry: (entry["record"], entry["attempt"])), problems
 
 
 def read_response(meta_path: Path, response: dict | None, entry: dict) -> None:
@@ -94,7 +117,7 @@ def read_response(meta_path: Path, response: dict | None, entry: dict) -> None:
 def load_sessions(run_dir: Path) -> tuple[list[dict], list[str]]:
     """Every stored session with its requests and their responses analysed, in order."""
     found, problems = [], []
-    for path in sorted((run_dir / "session").glob("*/session.json")):
+    for path in stored_files(run_dir, AUTONOMOUS_DIRS, "*/session.json"):
         where = path.parent.relative_to(run_dir)
         try:
             summary = json.loads(path.read_text())
@@ -102,6 +125,9 @@ def load_sessions(run_dir: Path) -> tuple[list[dict], list[str]]:
                    "adaptation": summary.get("adaptation"), "summary": summary, "requests": []}
         except (ValueError, KeyError, TypeError):
             problems.append(f"{where}: session.json is not readable")
+            continue
+        if any(other["session"] == one["session"] for other in found):
+            problems.append(f"{where}: session {one['session']} is stored twice")
             continue
         for request_path in sorted(path.parent.glob("*/request.json")):
             try:
@@ -124,7 +150,7 @@ def load_sessions(run_dir: Path) -> tuple[list[dict], list[str]]:
             read_response(request_path, response, entry)
             one["requests"].append(entry)
         found.append(one)
-    return found, problems
+    return sorted(found, key=lambda one: one["session"]), problems
 
 
 def load_original(run_dir: Path, entry: dict | None, number: int) -> tuple[dict | None, str | None]:
@@ -336,7 +362,8 @@ def check_k(original: dict, attempt: dict, undamaged: str = "the recorded reques
 
 
 def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str]) -> list[dict]:
-    """The rows. Strict and adapted attempts of a record are judged apart, under ids with and without "a"."""
+    """The rows. Strict and adapted attempts of a record are judged apart, under ids with and without
+    "a"; the attempts of a continue record under ids with "c", and without a D4 row."""
     entries = {entry["record"]: entry for entry in index["inference"]}
     rows = [{"id": f"replay.{n}", "status": "FAIL", "reason": problem, "record": None, "attempt": None,
              "adapted": False} for n, problem in enumerate(problems, start=1)]
@@ -345,15 +372,18 @@ def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str
         rows.append({"id": f"{check_id}.{attempt['record']}.{attempt['attempt']}", "status": result[0],
                      "reason": result[1], "record": attempt["record"], "attempt": attempt["attempt"],
                      "mutation": attempt["mutation"], "adapted": bool(attempt["adaptation"]),
-                     "adaptation": attempt["adaptation"], "recording_age_seconds": attempt["age"]})
+                     "adaptation": attempt["adaptation"], "recording_age_seconds": attempt["age"],
+                     "of_continue": entries.get(attempt["record"], {}).get("kind") == "continue"})
 
     def record_row(check_id, number, adapted, result):
         rows.append({"id": f"{check_id}.{number}", "status": result[0], "reason": result[1], "record": number,
-                     "attempt": None, "mutation": None, "adapted": adapted, "details": result[2]})
+                     "attempt": None, "mutation": None, "adapted": adapted, "details": result[2],
+                     "of_continue": entries.get(number, {}).get("kind") == "continue"})
 
     for number in sorted({attempt["record"] for attempt in attempts}):
         original, why = load_original(run_dir, entries.get(number), number)
-        for adapted, a in ((False, ""), (True, "a")):
+        is_continue = entries.get(number, {}).get("kind") == "continue"
+        for adapted, a in ((False, "c" * is_continue), (True, "c" * is_continue + "a")):
             mine = [x for x in attempts if x["record"] == number and bool(x["adaptation"]) == adapted]
             if original is None:
                 for attempt in mine:
@@ -371,7 +401,8 @@ def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str
                 row(f"D2{a}", attempt, check_d2(original["message"], replayed))
             if any(not x["mutation"] for x in mine):
                 record_row(f"D3{a}", number, adapted, check_d3(original["message"], complete))
-                record_row(f"D4{a}", number, adapted, check_d4(original["message"], complete))
+                if not is_continue:
+                    record_row(f"D4{a}", number, adapted, check_d4(original["message"], complete))
             for attempt in (x for x in mine if x["mutation"]):
                 status, reason = check_k(original, attempt)
                 if attempt["status"] is not None:
@@ -438,32 +469,92 @@ def check_s1(one: dict, outcomes: dict) -> tuple[str, str]:
                     + notes)
 
 
+def output_tokens(message: dict) -> int | None:
+    value = message["usage"].get("output_tokens")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def check_s2(script: dict, one: dict) -> tuple[str, str, dict]:
-    """Sufficient (session): the first request counts as many input tokens as the recorded first
-    request. The later requests are listed, replay against recording, and not judged."""
-    places = {place["record"]: place for place in script["places"]}
-    first_record = script["places"][0]["record"]
-    answered = [(request, complete_message(request)) for request in processed(one["requests"])]
-    answered = [(request, message) for request, message in answered if message is not None]
-    later = []
-    for request, message in answered:
-        if request["record"] == first_record:
+    """Sufficient (session): every request has the input total the recording predicts (F-083). The
+    first request: the recorded total. A later one: the recorded total at its place of the script,
+    plus the output tokens of the session's own answers so far, minus the output tokens of the
+    recorded answers before that place. Where the session left out a place before the request (a
+    step that ended early), its conversation lacks what the recording has there and the recording
+    predicts no total: such a request is counted and not judged."""
+    places = script["places"]
+    order = [place["record"] for place in places]
+    repeated = {request["repeat_of"] for request in one["requests"]}
+    rows, own_output, sent = [], 0, set()
+    for request in one["requests"]:
+        message = complete_message(request)
+        if request["request"] in repeated or message is None:
             continue
-        (replayed, _), (recorded, _) = input_total(message), input_total(places[request["record"]]["message"])
-        later.append({"request": request["request"], "step": request["step"], "record": request["record"],
-                      "kind": request["kind"], "replay_total": replayed, "recorded_total": recorded,
-                      "difference": replayed - recorded if None not in (replayed, recorded) else None})
-    table = "; later requests, replay total against recorded total: " + (", ".join(
-        f"record {row['record']} (step {row['step']}, {row['kind']}) {row['replay_total']} against "
-        f"{row['recorded_total']} ({row['difference']:+d})" if row["difference"] is not None
-        else f"record {row['record']} (step {row['step']}, {row['kind']}) a usage field is missing"
-        for row in later) or "none")
-    details = {"first_record": first_record, "later_requests": later}
-    first = [message for request, message in answered if request["record"] == first_record]
-    if not first:
-        return "SKIP", "no accepted, complete response to the first request (see S1)", details
-    status, reason = check_d2(script["places"][0]["message"], first[0])
-    return status, f"first request: {reason}{table}", details
+        at = order.index(request["record"])
+        recorded_total, _ = input_total(places[at]["message"])
+        found, _ = input_total(message)
+        recorded_output = [output_tokens(place["message"]) for place in places[:at]]
+        left_out = [place["record"] for place in places[:at] if place["record"] not in sent]
+        known = None not in (recorded_total, found, own_output, *recorded_output)
+        expected = recorded_total + own_output - sum(recorded_output) if known else None
+        rows.append({"request": request["request"], "step": request["step"], "record": request["record"],
+                     "kind": request["kind"], "recorded_total": recorded_total,
+                     "own_output_before": own_output, "recorded_output_before": sum(recorded_output) if known else None,
+                     "expected_total": expected, "replay_total": found, "places_left_out_before": left_out,
+                     "judged": not left_out, "as_predicted": known and expected == found if not left_out else None})
+        sent.add(request["record"])
+        own_output = own_output + output_tokens(message) if None not in (own_output, output_tokens(message)) else None
+    judged = [row for row in rows if row["judged"]]
+    details = {"first_record": order[0], "requests": rows, "judged": len(judged), "not_judged": len(rows) - len(judged)}
+    if not judged:
+        return "SKIP", "no accepted, complete response to judge (see S1)", details
+
+    def where(row):
+        return f"request {row['request']} (step {row['step']}, record {row['record']}, {row['kind']})"
+
+    def sum_text(row):
+        if row["expected_total"] is None:
+            return "a usage field is missing"
+        return (f"{row['replay_total']} against {row['expected_total']} predicted (recorded {row['recorded_total']} "
+                f"+ own output {row['own_output_before']} - recorded output {row['recorded_output_before']})")
+
+    first = next((row for row in judged if row["record"] == order[0]), None)
+    first_text = ""
+    if first:
+        answer = next(complete_message(r) for r in one["requests"] if r["request"] == first["request"])
+        first_text = f"; first request: {check_d2(places[0]['message'], answer)[1]}"
+    skipped = [row for row in rows if not row["judged"]]
+    not_judged = (f"; {len(skipped)} request(s) not judged, the session had left out a place of the script before "
+                  f"them: {', '.join(where(row) for row in skipped)}" if skipped else "")
+    wrong = [row for row in judged if not row["as_predicted"]]
+    if wrong:
+        return "FAIL", (f"{len(wrong)} of {len(judged)} request(s) judged do not have the predicted input total: "
+                        + "; ".join(f"{where(row)}: {sum_text(row)}" for row in wrong) + first_text + not_judged), details
+    later = [row for row in judged if row["record"] != order[0]]
+    table = "; later requests, replay total against predicted total: " + (", ".join(
+        f"record {row['record']} {sum_text(row)}" for row in later) or "none")
+    return "PASS", (f"{len(judged)} request(s) judged, each with the input total the recording predicts"
+                    + first_text + table + not_judged), details
+
+
+def check_sc(script: dict, plain: list[dict]) -> tuple[str, str, dict]:
+    """Sufficient (session), coverage: every place of the script was sent in at least one session.
+    A request counts when it was sent and the API looked at it (not a 429 or 529)."""
+    by_place = {place["record"]: sorted({one["session"] for one in plain
+                                         for request in processed(one["requests"]) if request["record"] == place["record"]})
+                for place in script["places"]}
+    per_session = ", ".join(f"session {one['session']}: {sum(one['session'] in at for at in by_place.values())}"
+                            for one in plain)
+    missing = [place for place in script["places"] if not by_place[place["record"]]]
+    details = {"places": len(by_place), "sessions_by_record": by_place,
+               "not_reached": [place["record"] for place in missing]}
+    if len(missing) == len(by_place):
+        return "SKIP", "no request of any session was looked at by the API", details
+    tail = f" of {len(plain)} session(s); places sent, {per_session}"
+    if missing:
+        return "FAIL", (f"{len(missing)} of {len(by_place)} places of the script were sent in no session: "
+                        + ", ".join(f"record {place['record']} (step {place['step']}, {place['kind']})" for place in missing)
+                        + f"; {len(plain)} session(s); places sent, {per_session}"), details
+    return "PASS", f"all {len(by_place)} places of the script were sent in at least one{tail}", details
 
 
 def check_s3(step: int, sessions_outcomes: list[tuple[int, dict]]) -> tuple[str, str, dict]:
@@ -552,6 +643,9 @@ def session_rows(run_dir: Path, index: dict, found: list[dict], problems: list[s
                 reason += f"; of these, sessions whose step ended early: {', '.join(map(str, early)) or 'none'}"
                 rows.append(row(f"S4{a}.{step}", status, reason, adapted, step=step,
                                 details=details | {"sessions_ended_early": early}))
+        if outcomes:
+            status, reason, details = check_sc(script, [one for one in plain if one["session"] in outcomes])
+            rows.append(row(f"SC{a}", status, reason, adapted, details=details))
         first = script["places"][0]
         for one in (one for one in mine if one["mutation"]):
             judged = processed(one["requests"])
@@ -592,18 +686,20 @@ def main(argv=None) -> int:
     attempts, problems = load_attempts(run_dir)
     found, session_problems = load_sessions(run_dir)
     if not attempts and not problems and not found and not session_problems:
-        print(f"compare_replay: no stored session under {run_dir / 'session'} and no stored attempt under "
-              f"{run_dir / 'replay'}", file=sys.stderr)
+        print(f"compare_replay: no stored session under {run_dir / AUTONOMOUS_DIRS[0]} and no stored attempt under "
+              f"{run_dir / VERBATIM_DIRS[0]}", file=sys.stderr)
         return 2
     rows = session_rows(run_dir, index, found, session_problems) + compare(run_dir, index, attempts, problems)
 
-    def summary(of_session, adapted):
-        mine = [r for r in rows if r.get("of_session", False) == of_session and r["adapted"] == adapted]
+    def summary(name):
+        of_session, of_continue = name.startswith("session"), name.startswith("continue")
+        mine = [r for r in rows if r.get("of_session", False) == of_session and r["adapted"] == name.endswith("adapted")
+                and (of_session or r.get("of_continue", False) == of_continue)]
         return {"rows": len(mine), "failed": sum(r["status"] == "FAIL" for r in mine)}
 
-    counts = {"session": summary(True, False), "session_adapted": summary(True, True),
-              "strict": summary(False, False), "adapted": summary(False, True)}
+    counts = {name: summary(name) for name in COUNTED}
     manifest = load_manifest(run_dir) or {}
+    announce(run_dir / "compare_replay.json", "file")
     (run_dir / "compare_replay.json").write_text(json.dumps(
         {"run_id": manifest.get("run_id"), "index_sha256": index_sha256, **counts, "checks": rows}, indent=2) + "\n")
     print("; ".join(f"{name.replace('_', ' ')}: {count['rows']} row(s), {count['failed']} FAIL"

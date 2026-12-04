@@ -34,7 +34,7 @@ def verify(run):
     """extract + verify: (rows as id -> status, the output of verify)."""
     run_tool("extract", run)
     done = run_tool("verify", run)
-    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines() if not line.startswith(" ")}
+    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()[1:] if not line.startswith(" ")}
     assert done.returncode == (1 if "FAIL" in rows.values() else 0), done.stdout + done.stderr
     for words in ("First answer", "first prompt", "file text", "/tmp/file-", "a note that travels"):
         assert words not in done.stdout

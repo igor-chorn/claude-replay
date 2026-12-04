@@ -114,6 +114,9 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
 
     run, manifest = setup.only_run()
     assert run.name.endswith("Z-T1-T2")
+    # the first line says where the output goes, the last names the run directory again
+    assert done.stdout.splitlines()[0] == f"created dir {setup.logs / run.name}"
+    assert done.stdout.splitlines()[-1] == f"run directory: {run.resolve()}"
     assert manifest["category"] == "T" and manifest["scenario"] == "T1-T2" and manifest["adhoc"] is False
     assert manifest["cases"] == ["T1", "T2"] and manifest["prompts"] == urls
     assert manifest["cases_files"] == [

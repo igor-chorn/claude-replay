@@ -1,4 +1,4 @@
-"""tools/replay --session: a run replayed as a session of its own, against a local fake API that
+"""tools/replay --autonomous: a run replayed as a session of its own, against a local fake API that
 answers by a script of its own."""
 
 import json
@@ -98,6 +98,7 @@ def test_a_session_without_tools_carries_the_servers_answers(plain):
         assert body["system"][1:] == json.loads(recorded)["system"][1:]
 
     assert outcomes(plain) == ["follows"] * 3
+    assert done.stdout.splitlines()[0] == f"created dir {plain.run / 'replay_autonomous'}"
     assert done.stdout.splitlines()[-1] == "session 1: completed; steps: 1 follows, 2 follows, 3 follows; 3 request(s)"
     assert "session 1 request 2 (step 2, record 2, create): status 200; text" in done.stdout
 
@@ -156,8 +157,10 @@ def test_every_session_has_ids_of_its_own(plain):
     assert len(bodies[3]["messages"]) == 2 and bodies[3]["diagnostics"] == {"previous_message_id": None}
     assert bodies[4]["messages"][2]["content"] == [say("Own 4.")]
     assert plain.session_json(2)["session"] == 2 and outcomes(plain, 2) == ["follows"] * 3
-    assert "sending 2 session(s) with the API key, strict: up to 3 request(s) over 3 step(s) per session; at most 20 " \
-           "request(s) in all" in done.stdout
+    assert done.stdout.splitlines()[:2] == [
+        f"created dir {plain.run / 'replay_autonomous'}",
+        "sending 2 session(s) with the API key, strict: up to 3 request(s) over 3 step(s) per session; at most 20 "
+        "request(s) in all"]
 
 
 def test_fed_with_the_recorded_answers_the_builder_rebuilds_every_recorded_request(loop):
@@ -326,7 +329,7 @@ def test_a_rejected_request_ends_the_session_and_the_call(plain):
     assert outcomes(plain) == ["follows", "stopped", "not reached"]
     summary = plain.session_json()
     assert summary["outcome"] == "stopped" and summary["requests"][1]["status"] == 400
-    assert not (plain.run / "session" / "02").exists()
+    assert not (plain.run / "replay_autonomous" / "02").exists()
     folder, meta = plain.request_json(1, 2)
     assert meta["response"]["status"] == 400 and (folder / "response.body").read_bytes() == BAD_REQUEST["body"]
 
@@ -374,18 +377,20 @@ def test_max_requests_covers_the_whole_call_repeats_included(plain):
 
 # ---- what a session is refused for --------------------------------------------------
 
-def test_session_goes_with_neither_record_nor_all(plain):
-    for extra in (["--record", "1"], ["--all"]):
+def test_autonomous_goes_with_neither_record_nor_all_nor_verbatim(plain):
+    for extra, complaint in ((["--record", "1"], "--record and --all belong to --verbatim"),
+                             (["--all"], "--record and --all belong to --verbatim"),
+                             (["--verbatim", "--all"], "--autonomous and --verbatim are two ways to replay")):
         done = plain.session([], *extra)
-        assert done.returncode == 2 and "give one of --session, --record K and --all" in done.stderr
-    assert plain.server.requests == []
+        assert done.returncode == 2 and complaint in done.stderr and done.stdout == ""
+    assert plain.server.requests == [] and not (plain.run / "replay_autonomous").exists()
 
 
 def test_no_session_without_a_passed_verify(plain):
     (plain.run / "verify.json").unlink()
     done = plain.session([])
     assert done.returncode == 2 and "run tools/verify first" in done.stderr and plain.server.requests == []
-    assert not (plain.run / "session").exists()
+    assert not (plain.run / "replay_autonomous").exists() and done.stdout == ""
 
 
 def test_a_changed_request_file_is_refused(plain):
@@ -529,7 +534,7 @@ def test_a_body_that_fails_the_check_is_stored_and_not_sent(plain, monkeypatch, 
 
     monkeypatch.setattr(session.Session, "build", leaky)
     plain.server.reply, plain.server.replies = None, answers((say("Own one."),), (say("Own two."),))
-    code = replay.main([str(plain.run), "--session", "--key-file", str(plain.key_file), "--base-url", plain.base,
+    code = replay.main([str(plain.run), "--autonomous", "--key-file", str(plain.key_file), "--base-url", plain.base,
                         "--attempts", "2"])
     assert code == 3 and len(plain.server.requests) == 1  # the leaking body never left; no second session
     out = capsys.readouterr().out
@@ -549,7 +554,7 @@ def test_a_request_that_cannot_be_built_is_not_sent(plain, monkeypatch, capsys):
 
     monkeypatch.setattr(session.Session, "record", no_request_id)
     plain.server.reply, plain.server.replies = None, answers((say("Own one."),))
-    code = replay.main([str(plain.run), "--session", "--key-file", str(plain.key_file), "--base-url", plain.base])
+    code = replay.main([str(plain.run), "--autonomous", "--key-file", str(plain.key_file), "--base-url", plain.base])
     assert code == 3 and len(plain.server.requests) == 1
     assert "the request for record 2 could not be built: record 2 names a previous request, the session has no " \
            "request-id header of a previous response" in capsys.readouterr().out
@@ -563,7 +568,19 @@ def test_the_listing_says_what_a_session_would_send(loop):
     loop.server.requests.clear()
     done = loop.send(None)
     assert done.returncode == 0 and loop.server.requests == []
-    assert "--session would make up to 6 request(s) per session: 3 step(s) of the main chain; 1 session(s) stored" \
+    assert "--autonomous would make up to 6 request(s) per session: 3 step(s) of the main chain; 1 session(s) stored" \
         in done.stdout
-    assert "record 2 is a continue request: it names a message of the recorded session; that needs the session " \
-           "replay (--session)" in done.stdout
+    assert ("--verbatim --all would make 6 request(s) per attempt: record(s) 1, 2, 3, 4, 5, 6 of the main chain "
+            "(3 create, 3 continue)") in done.stdout
+
+
+def test_sessions_are_numbered_after_those_an_earlier_version_stored(plain):
+    texts = [(say(f"Own {n}."),) for n in (1, 2, 3)]
+    assert plain.session(answers(*texts)).returncode == 0
+    (plain.run / "replay_autonomous").rename(plain.run / "session")   # where tools/replay wrote before 2026-12-04
+    done = plain.session(answers(*texts))
+    assert done.returncode == 0 and done.stdout.splitlines()[0] == f"created dir {plain.run / 'replay_autonomous'}"
+    assert sorted(str(p.relative_to(plain.run)) for p in plain.run.glob("*/*/session.json")) == [
+        "replay_autonomous/02/session.json", "session/01/session.json"]
+    assert plain.session_json(2)["session"] == 2
+    assert "2 session(s) stored" in plain.send(None).stdout

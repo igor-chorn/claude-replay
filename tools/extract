@@ -3,7 +3,8 @@
 
     uv run tools/extract logs/<run-id>
 
-Writes logs/<run-id>/extract/ (removed and rebuilt on every call):
+Writes logs/<run-id>/extract/ (removed and rebuilt on every call) and says so in its first
+line: created dir <path>, or updated dir <path> if it was there:
     index.json                   format_version, and one entry per /v1/messages flow: record number,
                                  step, chain, position in the chain, kind (create: the request carries
                                  the whole conversation; continue: it continues a thread) and the
@@ -31,6 +32,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from announce import announce  # noqa: E402
 from rundata import (  # noqa: E402
     CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_run, build_index, message_document, sha256,
 )
@@ -102,6 +104,7 @@ def main(argv=None) -> int:
     if not (args.run_dir / "flows.mitm").is_file():
         print(f"extract: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
         return 2
+    announce(args.run_dir / "extract", "dir")
     entries, chain_errors, out = extract(args.run_dir)
     print(f"{len(entries)} inference flow(s) -> {out}")
     failed = bool(chain_errors)

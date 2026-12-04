@@ -12,6 +12,10 @@ from streams import sha256
 FORMAT_VERSION = 2
 # The only recorded headers a replay carries (docs/PLAN.md, "Replay rules").
 REPLAYED_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
+# Where tools/replay stores what it sent: --autonomous and --verbatim. The second name of each pair
+# is the one it used before 2026-12-04; such directories are still read, never written.
+AUTONOMOUS_DIRS = ("replay_autonomous", "session")
+VERBATIM_DIRS = ("replay_verbatim", "replay")
 
 
 class ExtractError(Exception):

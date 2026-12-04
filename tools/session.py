@@ -1,15 +1,16 @@
-"""A run as a script, and the conversation of a session replay (docs/PLAN.md, "Replay rules").
+"""A run as a script, and the conversation of an autonomous replay (docs/PLAN.md, "Replay rules").
 
-A session replay is a session of its own. It sends nothing that the model or the server
+An autonomous replay is a session of its own. It sends nothing that the model or the server
 produced in the recorded session: its history is made of its own answers and its ids are its
 own. From the recording it takes what the client supplied and, as the one exception, the content
-of tool results. This module holds what tools/replay --session and tools/compare_replay share:
+of tool results. This module holds what tools/replay --autonomous and tools/compare_replay share:
 
     load_script     the main chain of a verified extract as a script: one place per record
     Session.build   the request to send at a place, from the session's own requests and responses
     leak_check      nothing recorded that the model or the server made is in a body
     decide, after   the replay's answer against the recorded one, and what the script says next
     step_outcomes   follows / ended early / diverged / not reached / stopped, per step
+    carried         what a recorded request, sent as it is by --verbatim, holds of recorded material
 
 It reads the JSON side of a run only and never imports mitmproxy.
 """
@@ -28,6 +29,7 @@ RECORDED = "recorded request"
 OWN_ANSWER = "the replay's own response"
 OWN_MESSAGE_ID = "message id of the replay's previous response"
 ID_KINDS = ("message_ids", "request_ids", "tool_use_ids", "thinking_signatures", "session_ids", "prompt_ids")
+SERVER_MADE_IDS = ("message_ids", "request_ids", "tool_use_ids")
 # what a step of a session can come to; the first three say what the model decided
 DECIDED = ("follows", "ended early", "diverged")
 OUTCOMES = (*DECIDED, "not reached", "stopped")
@@ -67,7 +69,7 @@ def _system0(request: dict):
     return system[0].get("text") if isinstance(system, list) and system and isinstance(system[0], dict) else None
 
 
-def _recorded_material(run_dir: Path, index: dict) -> dict:
+def recorded_material(run_dir: Path, index: dict) -> dict:
     """What the model and the server made in the recorded session, over every inference record of
     the run: the ids, and the sha256 of every answer. None of it may be in a replayed body."""
     found = {kind: set() for kind in ID_KINDS} | {"answers": set()}
@@ -151,7 +153,7 @@ def load_script(run_dir: Path, index: dict) -> dict:
     in_order = [place["step"] for place in places]
     if in_order != sorted(in_order):
         raise ScriptError("the records of the main chain are not in the order of their steps")
-    return {"places": places, "steps": list(dict.fromkeys(in_order)), "recorded": _recorded_material(run_dir, index)}
+    return {"places": places, "steps": list(dict.fromkeys(in_order)), "recorded": recorded_material(run_dir, index)}
 
 
 def step_places(script: dict, step: int) -> list[dict]:
@@ -424,3 +426,20 @@ def leak_check(raw: bytes, recorded: dict, answered: list[dict]) -> dict:
             "assistant_messages": len(assistant), "assistant_messages_not_of_this_session": foreign,
             "own_answers_equal_to_a_recorded_answer": sum(h in own and h in recorded["answers"] for h in hashes),
             "problems": problems}
+
+
+def carried(raw: bytes, recorded: dict) -> dict:
+    """What a recorded request holds of the model's and the server's making, for a request that
+    tools/replay --verbatim sends as it is. Counts only."""
+    check = leak_check(raw, recorded, [])
+    found = check["recorded_ids_found"]
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    thread = body.get("thread") if isinstance(body, dict) else None
+    named = thread.get("previous_message_id") if isinstance(thread, dict) else None
+    return {"assistant_messages": check["assistant_messages"],
+            "thinking_signatures": found["thinking_signatures"],
+            "server_made_ids": {kind: found[kind] for kind in SERVER_MADE_IDS},
+            "names_recorded_message": isinstance(named, str) and named in recorded["message_ids"]}

@@ -18,7 +18,7 @@ def check(run, expect_exit):
     extracted = run_tool("extract", run)
     done = run_tool("verify", run)
     assert done.returncode == expect_exit, done.stdout + done.stderr
-    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines() if not line.startswith(" ")}
+    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()[1:] if not line.startswith(" ")}
     for text in ("First answer", "Second answer", "first prompt", BODY_SENTINEL, "Let me think"):
         assert text not in done.stdout and text not in extracted.stdout
     return rows, done.stdout, extracted

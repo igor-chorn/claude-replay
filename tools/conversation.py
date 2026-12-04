@@ -2,7 +2,7 @@
 
 Rules R2 and R7 of docs/PLAN.md as code, shared by the two sides that need them: tools/verify
 checks a recorded create request against the conversation rebuilt from the log, and
-tools/replay --session builds its own create requests the same way from its own requests and
+tools/replay --autonomous builds its own create requests the same way from its own requests and
 responses. Nothing here reads the dump or imports mitmproxy.
 """
 

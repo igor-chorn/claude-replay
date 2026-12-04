@@ -16,7 +16,8 @@ Code's default model. An alias such as haiku is refused.
 
 Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
 invocation (a step): the first starts a fresh session, the following ones
-resume it. Leaves logs/<run-id>/ with:
+resume it. The first line printed is `created dir <logs-dir>/<run-id>`, the
+last one names the run directory again. Leaves logs/<run-id>/ with:
     manifest.json  flows.mitm  mitmdump.log
     steps/NN/stdout.jsonl  steps/NN/stderr.txt
     scratch/00.json  scratch/NN.json   the files of the scratch directory (path, size)
@@ -62,6 +63,7 @@ from mitmproxy import io as mitm_io
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+from announce import announce  # noqa: E402
 import cases as cases_lib  # noqa: E402
 import keyfile  # noqa: E402
 
@@ -382,6 +384,7 @@ def main() -> int:
     if leaks:
         print(f"run_case: {scratch} would inherit instruction files: {', '.join(leaks)}", file=sys.stderr)
         return 2
+    announce(args.logs_dir / run_id, "dir")
     for d in (scratch, run_dir / "steps", run_dir / "scratch"):
         d.mkdir(parents=True, exist_ok=False)
     if fixture:
@@ -502,11 +505,11 @@ def main() -> int:
             scratch.rmdir()
         (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    print(f"run directory: {run_dir}")
     print("steps: " + ", ".join(f"{s['n']}{'/' + s['case'] if s['case'] else ''}:exit={s.get('exit_code')}"
                                 for s in manifest["steps"]))
     print(f"model: {model}" + (f" ({model_role})" if model_role else ""))
     print(f"auth: asked {args.auth}, auth kind: {manifest['auth_kind']}")
+    print(f"run directory: {run_dir}")
     if failed:
         print(f"run_case: FAILED: {failed}", file=sys.stderr)
         return 1

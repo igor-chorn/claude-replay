@@ -1,4 +1,4 @@
-"""tools/compare_replay on stored sessions: rows S1-S4 and SK, counted apart from the D rows."""
+"""tools/compare_replay on stored sessions: rows S1-S4, SC and SK, counted apart from the D rows."""
 
 import json
 
@@ -12,7 +12,8 @@ from test_session import FOLLOWING, answers
 
 ADAPT = ("--adapt", "oauth-to-key")
 MUTATION = ("--mutation", "halve-system-message")
-NO_ATTEMPTS = "; strict: 0 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL"
+NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL"
+NO_ATTEMPTS = "; strict: 0 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE
 NOT_JUDGED = "ended early 0, diverged 0, not reached 0, stopped by a request without a complete answer 0"
 
 
@@ -31,9 +32,9 @@ def test_three_sessions_that_follow_the_script_pass_every_row(plain):
     plain.session([*as_recorded(1), *as_recorded(4), *as_recorded(7)], "--attempts", "3")
     done, rows = plain.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == "session: 12 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL" + NO_ATTEMPTS
+    assert done.stdout.splitlines()[1] == "session: 13 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL" + NO_ATTEMPTS
     assert statuses(rows) == [(row, "PASS") for row in (
-        "S1.1", "S2.1", "S1.2", "S2.2", "S1.3", "S2.3", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3")]
+        "S1.1", "S2.1", "S1.2", "S2.2", "S1.3", "S2.3", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3", "SC")]
     by_id = {row[0]: row[2] for row in rows}
     assert by_id["S1.2"].startswith(
         "3 request(s) (3 create), each HTTP 200 with a stream that runs to message_stop, no error event, only known "
@@ -42,22 +43,58 @@ def test_three_sessions_that_follow_the_script_pass_every_row(plain):
         "steps: 1 follows, 2 follows, 3 follows; recording ")
     assert by_id["S1.2"].endswith(" at the first request")
     assert by_id["S2.1"] == (
-        "first request: total input tokens 33 in both; input/cache_creation/cache_read: original 3/10/20, replay "
-        "3/10/20; later requests, replay total against recorded total: record 2 (step 2, create) 33 against 33 (+0), "
-        "record 3 (step 3, create) 33 against 33 (+0)")
+        "3 request(s) judged, each with the input total the recording predicts; first request: total input tokens "
+        "33 in both; input/cache_creation/cache_read: original 3/10/20, replay 3/10/20; later requests, replay total "
+        "against predicted total: record 2 33 against 33 predicted (recorded 33 + own output 5 - recorded output 5), "
+        "record 3 33 against 33 predicted (recorded 33 + own output 10 - recorded output 10)")
+    assert by_id["SC"] == ("all 3 places of the script were sent in at least one of 3 session(s); places sent, "
+                           "session 1: 3, session 2: 3, session 3: 3")
     assert by_id["S3.2"] == (f"3 of 3 session(s) that reached the step follow the script; {NOT_JUDGED}; tool calls "
                              f"with an input identical to the recorded one: 0 of 0")
     assert by_id["S4.3"].startswith("3 replays with text, 0 complete session(s) without text left out; (a) median "
                                     "word-set similarity original-replay 1.000 >= 0.500")
     assert by_id["S4.3"].endswith("; of these, sessions whose step ended early: none")
     stored = json.loads((plain.run / "compare_replay.json").read_text())
-    assert stored["session"] == {"rows": 12, "failed": 0} and stored["strict"] == {"rows": 0, "failed": 0}
+    assert stored["session"] == {"rows": 13, "failed": 0} and stored["strict"] == {"rows": 0, "failed": 0}
+    assert stored["continue"] == stored["continue_adapted"] == {"rows": 0, "failed": 0}
     assert all(check["of_session"] and not check["adapted"] for check in stored["checks"])
     assert details(plain, "S4.1")["sessions_with_text"] == [1, 2, 3]
     assert details(plain, "S3.1")["sessions"]["follows"] == [1, 2, 3]
 
 
-def test_s2_lists_the_later_requests_and_fails_on_another_total_of_the_first(plain):
+def total(n) -> dict:
+    """Usage whose three input fields add up to n."""
+    return {"input_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": n - 3}
+
+
+def test_s2_judges_every_request_by_the_output_tokens_of_the_answers_before_it(plain):
+    """The recorded answers have 5 output tokens each and every recorded request counts 33 input
+    tokens. A session whose answers have 7 and 9 must count 33, then 33 + 7 - 5, then 33 + 16 - 10."""
+    plain.session([answer(1, say("Own one."), output=7), answer(2, say("Own two."), usage=total(35), output=9),
+                   answer(3, say("Own three."), usage=total(39))])
+    plain.session([answer(4, say("Own one."), output=7), answer(5, say("Own two."), usage=total(35), output=9),
+                   answer(6, say("Own three."), usage=total(38))])
+    done, rows = plain.check()
+    assert done.returncode == 1
+    by_id = {row[0]: row for row in rows}
+    assert by_id["S2.1"][1] == "PASS" and by_id["S2.1"][2] == (
+        "3 request(s) judged, each with the input total the recording predicts; first request: total input tokens "
+        "33 in both; input/cache_creation/cache_read: original 3/10/20, replay 3/10/20; later requests, replay total "
+        "against predicted total: record 2 35 against 35 predicted (recorded 33 + own output 7 - recorded output 5), "
+        "record 3 39 against 39 predicted (recorded 33 + own output 16 - recorded output 10)")
+    # one token off in one request fails the row; the reason names the place, the predicted and the found total
+    assert by_id["S2.2"][1] == "FAIL" and by_id["S2.2"][2].startswith(
+        "1 of 3 request(s) judged do not have the predicted input total: request 3 (step 3, record 3, create): 38 "
+        "against 39 predicted (recorded 33 + own output 16 - recorded output 10); first request: total input tokens "
+        "33 in both")
+    assert details(plain, "S2.2")["requests"][2] == {
+        "request": 3, "step": 3, "record": 3, "kind": "create", "recorded_total": 33, "own_output_before": 16,
+        "recorded_output_before": 10, "expected_total": 39, "replay_total": 38, "places_left_out_before": [],
+        "judged": True, "as_predicted": False}
+    assert (details(plain, "S2.2")["judged"], details(plain, "S2.2")["not_judged"]) == (3, 0)
+
+
+def test_s2_fails_on_another_total_of_the_first_request_and_of_later_ones(plain):
     plain.session([answer(1, say("Own one."), usage=OTHER_TOTAL),
                    answer(2, say("Own two."), usage={"cache_read_input_tokens": 25}),
                    answer(3, say("Own three."), usage={"cache_creation_input_tokens": 0})])
@@ -66,15 +103,46 @@ def test_s2_lists_the_later_requests_and_fails_on_another_total_of_the_first(pla
     by_id = {row[0]: row for row in rows}
     assert by_id["S1.1"][1] == "PASS" and by_id["S2.1"][1] == "FAIL"
     assert by_id["S2.1"][2] == (
-        "first request: total input tokens differ: original 33, replay 32; input/cache_creation/cache_read: original "
-        "3/10/20, replay 3/10/19; later requests, replay total against recorded total: record 2 (step 2, create) 38 "
-        "against 33 (+5), record 3 (step 3, create) 23 against 33 (-10)")
-    assert details(plain, "S2.1") == {"first_record": 1, "later_requests": [
-        {"request": 2, "step": 2, "record": 2, "kind": "create", "replay_total": 38, "recorded_total": 33,
-         "difference": 5},
-        {"request": 3, "step": 3, "record": 3, "kind": "create", "replay_total": 23, "recorded_total": 33,
-         "difference": -10}]}
-    assert done.stdout.splitlines()[0].startswith("session: 8 row(s), 1 FAIL;")
+        "3 of 3 request(s) judged do not have the predicted input total: request 1 (step 1, record 1, create): 32 "
+        "against 33 predicted (recorded 33 + own output 0 - recorded output 0); request 2 (step 2, record 2, create): "
+        "38 against 33 predicted (recorded 33 + own output 5 - recorded output 5); request 3 (step 3, record 3, "
+        "create): 23 against 33 predicted (recorded 33 + own output 10 - recorded output 10); first request: total "
+        "input tokens differ: original 33, replay 32; input/cache_creation/cache_read: original 3/10/20, replay "
+        "3/10/19")
+    assert [row["as_predicted"] for row in details(plain, "S2.1")["requests"]] == [False, False, False]
+    assert done.stdout.splitlines()[1].startswith("session: 9 row(s), 1 FAIL;")
+
+
+def test_s2_does_not_judge_what_follows_a_step_that_ended_early(loop):
+    """After a step that ended early the session's conversation lacks the recorded tool results:
+    the recording predicts no total for the requests after it."""
+    loop.session([answer(11, say("No tool needed.")),
+                  *answers(*FOLLOWING[2:], first=12)])
+    done, rows = loop.check()
+    by_id = {row[0]: row for row in rows}
+    assert by_id["S1.1"][1] == "PASS" and "; steps: 1 ended early, 2 follows, 3 follows; " in by_id["S1.1"][2]
+    assert by_id["S2.1"][1] == "PASS" and by_id["S2.1"][2].startswith("1 request(s) judged, each with the input total")
+    assert by_id["S2.1"][2].endswith(
+        "; 4 request(s) not judged, the session had left out a place of the script before them: request 2 (step 2, "
+        "record 3, create), request 3 (step 2, record 4, continue), request 4 (step 2, record 5, continue), request 5 "
+        "(step 3, record 6, create)")
+    assert details(loop, "S2.1")["requests"][1]["places_left_out_before"] == [2]
+    # the place the session left out is not covered
+    assert by_id["SC"][1] == "FAIL" and by_id["SC"][2] == (
+        "1 of 6 places of the script were sent in no session: record 2 (step 1, continue); 1 session(s); places "
+        "sent, session 1: 5")
+    assert details(loop, "SC") == {"places": 6, "not_reached": [2], "sessions_by_record": {
+        "1": [1], "2": [], "3": [1], "4": [1], "5": [1], "6": [1]}}
+
+
+def test_sc_is_met_by_sessions_that_together_reach_every_place(loop):
+    loop.session([answer(11, say("No tool needed.")), *answers(*FOLLOWING[2:], first=12)])  # leaves out record 2
+    loop.session(answers(FOLLOWING[0], FOLLOWING[1], (call(23, "Read"),), first=21))        # diverges at record 3
+    done, rows = loop.check()
+    by_id = {row[0]: row for row in rows}
+    assert by_id["SC"][1] == "PASS" and by_id["SC"][2] == (
+        "all 6 places of the script were sent in at least one of 2 session(s); places sent, session 1: 5, session 2: 3")
+    assert "; steps: 1 follows, 2 diverged, 3 not reached; " in by_id["S1.2"][2]
 
 
 @pytest.mark.parametrize("second, complaint, steps", [
@@ -91,9 +159,12 @@ def test_s1_fails_on_a_request_that_was_not_accepted(plain, second, complaint, s
     by_id = {row[0]: row for row in rows}
     assert by_id["S1.1"][1] == "FAIL" and complaint in by_id["S1.1"][2] and f"; steps: {steps}; " in by_id["S1.1"][2]
     # the first request was answered: S2 stands; the steps after it were reached by no session
-    assert by_id["S2.1"][1] == "PASS" and by_id["S2.1"][2].endswith("recorded total: none")
+    assert by_id["S2.1"][1] == "PASS" and by_id["S2.1"][2].endswith("predicted total: none")
+    assert by_id["S2.1"][2].startswith("1 request(s) judged, ")
     assert statuses(rows)[2:] == [("S3.1", "PASS"), ("S3.2", "SKIP"), ("S3.3", "SKIP"), ("S4.1", "SKIP"),
-                                  ("S4.2", "SKIP"), ("S4.3", "SKIP")]
+                                  ("S4.2", "SKIP"), ("S4.3", "SKIP"), ("SC", "FAIL")]
+    assert by_id["SC"][2] == ("1 of 3 places of the script were sent in no session: record 3 (step 3, create); "
+                              "1 session(s); places sent, session 1: 2")
     assert by_id["S3.2"][2].startswith("no session reached the step; ended early 0, diverged 0, not reached 0, "
                                        "stopped by a request without a complete answer 1 (session 1)")
     assert by_id["S4.1"][2].startswith("1 session(s) with a text answer, 3 needed")
@@ -117,6 +188,7 @@ def test_a_session_that_met_only_a_busy_api_says_nothing(plain):
     assert rows[0][2].startswith("no request of the session was looked at by the API; 2 request(s) answered with "
                                  "429 or 529 left out; steps: 1 stopped, 2 not reached, 3 not reached")
     assert {status for _, status in statuses(rows)} == {"SKIP"}
+    assert rows[-1][0] == "SC" and rows[-1][2] == "no request of any session was looked at by the API"
 
 
 def test_a_repeated_request_is_judged_by_its_second_answer(plain):
@@ -154,6 +226,7 @@ def test_s3_counts_the_sessions_that_reached_a_step(loop):
     assert done.returncode == 1
     assert details(loop, "S3.1")["sessions"] == {"follows": [1], "ended early": [2], "diverged": [3],
                                                  "not reached": [], "stopped": []}
+    assert by_id["SC"][1] == "PASS" and by_id["SC"][2].endswith("places sent, session 1: 6, session 2: 5, session 3: 1")
 
 
 def test_s4_fails_when_the_recorded_answer_is_unlike_the_replays(plain):
@@ -179,7 +252,7 @@ def test_sk_judges_the_damaged_first_request(plain, replies, status, reason):
     plain.session(replies, *MUTATION)
     done, rows = plain.check()
     assert statuses(rows) == [("SK.1", status)] and reason in rows[0][2]
-    assert done.stdout.splitlines()[0] == (f"session: 1 row(s), {int(status == 'FAIL')} FAIL; session adapted: 0 "
+    assert done.stdout.splitlines()[1] == (f"session: 1 row(s), {int(status == 'FAIL')} FAIL; session adapted: 0 "
                                            f"row(s), 0 FAIL" + NO_ATTEMPTS)
 
 
@@ -188,8 +261,10 @@ def test_a_damaged_session_is_no_evidence_for_s1_to_s4(plain):
     plain.session([text_reply(usage=OTHER_TOTAL)], *MUTATION)
     done, rows = plain.check()
     assert [row_id for row_id, _ in statuses(rows)] == ["S1.1", "S2.1", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3",
-                                                        "SK.2"]
+                                                        "SC", "SK.2"]
     assert details(plain, "S3.1")["sessions"]["follows"] == [1]
+    # the damaged request does not count for the coverage either
+    assert details(plain, "SC")["sessions_by_record"] == {"1": [1], "2": [1], "3": [1]}
 
 
 def test_adapted_sessions_get_rows_of_their_own(oauth_loop):
@@ -198,8 +273,8 @@ def test_adapted_sessions_get_rows_of_their_own(oauth_loop):
     done, rows = oauth_loop.check()
     assert done.returncode == 0, done.stdout
     assert [row_id for row_id, _ in statuses(rows)] == ["S1a.1", "S2a.1", "S3a.1", "S3a.2", "S3a.3", "S4a.1", "S4a.2",
-                                                        "S4a.3", "SKa.2"]
-    assert done.stdout.splitlines()[0] == "session: 0 row(s), 0 FAIL; session adapted: 9 row(s), 0 FAIL" + NO_ATTEMPTS
+                                                        "S4a.3", "SCa", "SKa.2"]
+    assert done.stdout.splitlines()[1] == "session: 0 row(s), 0 FAIL; session adapted: 10 row(s), 0 FAIL" + NO_ATTEMPTS
     by_id = {row[0]: row[2] for row in rows}
     assert "; adapted: oauth-to-key (drop-oauth-beta); recording " in by_id["S1a.1"]
     assert "; adapted: oauth-to-key (drop-oauth-beta); recording " in by_id["SKa.2"]
@@ -211,17 +286,46 @@ def test_session_rows_are_counted_apart_from_the_rows_of_single_records(plain):
     assert plain.send(1, text_reply()).returncode == 0  # the first record, as recorded: rows D1-D4
     plain.session(as_recorded())
     done, rows = plain.check()
-    assert done.stdout.splitlines()[0] == ("session: 8 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; strict: 4 "
-                                           "row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL")
+    assert done.stdout.splitlines()[1] == ("session: 9 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; strict: 4 "
+                                           "row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE)
     assert [row_id for row_id, _ in statuses(rows)] == ["S1.1", "S2.1", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3",
-                                                        "D1.1.1", "D2.1.1", "D3.1", "D4.1"]
+                                                        "SC", "D1.1.1", "D2.1.1", "D3.1", "D4.1"]
     stored = json.loads((plain.run / "compare_replay.json").read_text())
-    assert [check.get("of_session", False) for check in stored["checks"]] == [True] * 8 + [False] * 4
+    assert [check.get("of_session", False) for check in stored["checks"]] == [True] * 9 + [False] * 4
+
+
+def test_sessions_and_attempts_an_earlier_version_stored_are_still_read(plain):
+    """Before 2026-12-04 tools/replay wrote to session/ and replay/; new ones are added beside them."""
+    assert plain.send(1, text_reply()).returncode == 0
+    plain.session(as_recorded())
+    (plain.run / "replay_autonomous").rename(plain.run / "session")
+    (plain.run / "replay_verbatim").rename(plain.run / "replay")
+    before = plain.check()[1]
+    assert [row[0] for row in before] == ["S1.1", "S2.1", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3", "SC",
+                                          "D1.1.1", "D2.1.1", "D3.1", "D4.1"]
+    assert plain.send(1, text_reply()).returncode == 0
+    plain.session(as_recorded(4))
+    done, rows = plain.check()
+    assert done.stdout.splitlines()[0] == f"updated file {plain.run / 'compare_replay.json'}"
+    assert [row[0] for row in rows] == ["S1.1", "S2.1", "S1.2", "S2.2", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3",
+                                        "SC", "D1.1.1", "D2.1.1", "D1.1.2", "D2.1.2", "D3.1", "D4.1"]
+    assert details(plain, "SC")["sessions_by_record"]["1"] == [1, 2]
+
+
+def test_a_session_number_stored_twice_is_a_failing_row(plain):
+    plain.session(as_recorded())
+    (plain.run / "replay_autonomous").rename(plain.run / "session")
+    (plain.run / "replay_autonomous" / "01").mkdir(parents=True)
+    (plain.run / "replay_autonomous" / "01" / "session.json").write_text(
+        (plain.run / "session" / "01" / "session.json").read_text())
+    done, rows = plain.check()
+    assert done.returncode == 1
+    assert rows[0] == ["session.1", "FAIL", "replay_autonomous/01: session 1 is stored twice"]
 
 
 def test_a_summary_that_disagrees_with_the_stored_responses_fails(plain):
     plain.session(as_recorded())
-    plain.edit_json("session/01/session.json", lambda summary: summary["steps"][1].update(outcome="diverged"))
+    plain.edit_json("replay_autonomous/01/session.json", lambda summary: summary["steps"][1].update(outcome="diverged"))
     done, rows = plain.check()
     assert done.returncode == 1 and ("session.1.summary", "FAIL") in statuses(rows)
     (row,) = [row for row in rows if row[0] == "session.1.summary"]
@@ -232,18 +336,18 @@ def test_a_summary_that_disagrees_with_the_stored_responses_fails(plain):
 def test_an_unreadable_session_and_a_request_outside_the_script_fail(plain):
     plain.session(as_recorded())
     plain.session(as_recorded(4))
-    (plain.run / "session" / "01" / "session.json").write_text("{")
-    plain.edit_json("session/02/02/request.json", lambda meta: meta["place"].update(record=9))
+    (plain.run / "replay_autonomous" / "01" / "session.json").write_text("{")
+    plain.edit_json("replay_autonomous/02/02/request.json", lambda meta: meta["place"].update(record=9))
     done, rows = plain.check()
     assert done.returncode == 1
     by_id = {row[0]: row for row in rows}
-    assert by_id["session.1"][1:] == ["FAIL", "session/01: session.json is not readable"]
+    assert by_id["session.1"][1:] == ["FAIL", "replay_autonomous/01: session.json is not readable"]
     assert by_id["S1.2"][1] == "FAIL" and "a request names record 9, which is not in the main chain" in by_id["S1.2"][2]
 
 
 def test_a_changed_response_body_fails_s1(plain):
     plain.session(as_recorded())
-    (plain.run / "session" / "01" / "03" / "response.body").write_bytes(b"event: ping\n\n")
+    (plain.run / "replay_autonomous" / "01" / "03" / "response.body").write_bytes(b"event: ping\n\n")
     done, rows = plain.check()
     by_id = {row[0]: row for row in rows}
     assert by_id["S1.1"][1] == "FAIL" and "request 3 (step 3, record 3, create): response.body is missing or does " \

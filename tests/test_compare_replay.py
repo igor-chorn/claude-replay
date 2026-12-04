@@ -1,4 +1,5 @@
-"""tools/compare_replay on attempts stored by tools/replay: the D and K rows, strict and adapted."""
+"""tools/compare_replay on attempts stored by tools/replay --verbatim: the D and K rows, strict and
+adapted, and the rows of continue records."""
 
 import json
 import subprocess
@@ -8,12 +9,13 @@ import pytest
 
 from conftest import TOOLS, free_port
 from replay_setup import (  # noqa: F401
-    BAD_REQUEST, MISMATCH, ORIGINAL_TEXT, OTHER_TOTAL, READ, SAME_TOTAL_OTHER_SPLIT, THINKING, api, busy_reply,
-    compare_replay, oauth_setup, setup, statuses, stream, text_reply, tool_reply,
+    BAD_REQUEST, MISMATCH, ORIGINAL_TEXT, OTHER_TOTAL, READ, SAME_TOTAL_OTHER_SPLIT, THINKING, THREAD_RECORDS, Setup,
+    api, busy_reply, compare_replay, oauth_setup, setup, statuses, stream, text_reply, tool_reply,
 )
 
 ADAPT = ("--adapt", "oauth-to-key")
 NO_SESSION = "session: 0 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; "
+NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL"
 
 
 def no_listener(setup, record, *extra):
@@ -32,7 +34,7 @@ def test_passes_on_an_accepted_replay_without_the_dump(setup):
     assert not (setup.run / "flows.mitm").exists()
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE
     assert statuses(rows) == [("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
     assert rows[0][2].startswith("HTTP 200, stream of 7 events runs to message_stop, no error event, only known "
                                  "types, no anthropic-thinking-prefix-mismatch header; body sent is the recorded")
@@ -101,7 +103,7 @@ def test_d1_fails(setup, reply, complaint):
     setup.store(3, reply)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 4 row(s), 1 FAIL; adapted: 0 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 4 row(s), 1 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE
     assert statuses(rows) == [("D1.3.1", "FAIL"), ("D2.3.1", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP")]
     assert complaint in rows[0][2] and rows[2][2] == "0 complete attempt(s), 2 needed"
 
@@ -132,7 +134,7 @@ def test_an_unreadable_attempt_is_a_failing_row(setup):
     (folder / "attempt.json").write_text("{")
     done, rows = setup.check()
     assert done.returncode == 1
-    assert rows == [["replay.1", "FAIL", "replay/003/01: attempt.json is not readable"]]
+    assert rows == [["replay.1", "FAIL", "replay_verbatim/003/01: attempt.json is not readable"]]
 
 
 def test_rows_carry_the_age_of_the_recording(setup):
@@ -458,7 +460,7 @@ def test_adapted_attempts_get_a_rows(oauth_setup):
     setup.store(3, text_reply(usage=OTHER_TOTAL), *ADAPT, "--mutation", "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
-    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL"
+    assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL" + NO_CONTINUE
     assert statuses(rows) == [
         ("D1a.2.1", "PASS"), ("D2a.2.1", "PASS"), ("D3a.2", "SKIP"), ("D4a.2", "SKIP"),
         ("D1a.3.1", "PASS"), ("D2a.3.1", "PASS"), ("D1a.3.2", "PASS"), ("D2a.3.2", "PASS"),
@@ -477,7 +479,7 @@ def test_a_failing_adapted_row_is_fail_and_is_counted_apart(oauth_setup):
     setup.store(3, BAD_REQUEST, *ADAPT)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 4 row(s), 1 FAIL"
+    assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 4 row(s), 1 FAIL" + NO_CONTINUE
     assert statuses(rows) == [("D1a.3.1", "FAIL"), ("D2a.3.1", "SKIP"), ("D3a.3", "SKIP"), ("D4a.3", "SKIP")]
     assert rows[0][2].startswith("HTTP 400, error type invalid_request_error" + ADAPTED_NOTE)
 
@@ -499,7 +501,7 @@ def test_strict_and_adapted_attempts_of_one_record_are_kept_apart(setup):
         as_adapted(setup, 3, attempt)
     done, rows = setup.check()
     assert done.returncode == 1
-    assert done.stdout.splitlines()[0] == NO_SESSION + "strict: 6 row(s), 0 FAIL; adapted: 7 row(s), 2 FAIL"
+    assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 6 row(s), 0 FAIL; adapted: 7 row(s), 2 FAIL" + NO_CONTINUE
     assert statuses(rows) == [
         ("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.3", "PASS"), ("D2.3.3", "PASS"),
         ("D3.3", "PASS"), ("D4.3", "SKIP"),
@@ -570,3 +572,52 @@ def test_refuses_when_verify_judged_another_index(setup):
     assert setup.prepare() == 0
     done, rows = setup.check()
     assert done.returncode == 0 and statuses(rows)[0] == ("D1.3.1", "PASS")
+
+
+# ---- verbatim attempts of continue records: rows of their own --------------------------------
+
+def test_attempts_of_a_continue_record_get_c_rows_counted_apart(tmp_path, api):
+    """Record 2 continues a thread: it names a message of the recorded session. Its attempts are
+    judged like the others, without a D4 row, and never counted with those of create records."""
+    setup = Setup(tmp_path, api, records=THREAD_RECORDS, threads=True)
+    setup.store(1, tool_reply({"type": "tool_use", "id": "toolu_other", "name": "Read", "input": {"file_path": "/tmp/file-1"}}))
+    setup.store(2, text_reply("Hello there."))
+    setup.store(2, text_reply("Hello again.", usage=OTHER_TOTAL))
+    setup.store(2, BAD_REQUEST)
+    done, rows = setup.check()
+    assert done.returncode == 1
+    assert done.stdout.splitlines()[1] == (NO_SESSION + "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL; "
+                                           "continue: 7 row(s), 2 FAIL; continue adapted: 0 row(s), 0 FAIL")
+    assert statuses(rows) == [
+        ("D1.1.1", "PASS"), ("D2.1.1", "PASS"), ("D3.1", "SKIP"), ("D4.1", "SKIP"),
+        ("D1c.2.1", "PASS"), ("D2c.2.1", "PASS"), ("D1c.2.2", "PASS"), ("D2c.2.2", "FAIL"),
+        ("D1c.2.3", "FAIL"), ("D2c.2.3", "SKIP"), ("D3c.2", "PASS")]
+    by_id = {row[0]: row[2] for row in rows}
+    assert by_id["D1c.2.1"].startswith("HTTP 200, stream of 7 events runs to message_stop") \
+        and "body sent is the recorded request" in by_id["D1c.2.1"]
+    assert by_id["D2c.2.1"].startswith("total input tokens 33 in both")
+    assert by_id["D2c.2.2"].startswith("total input tokens differ: original 33, replay 32")
+    assert by_id["D1c.2.3"].startswith("HTTP 400, error type invalid_request_error; recording ")
+    assert by_id["D3c.2"].startswith("2 of 2 complete attempts reproduce the recorded decision")
+    stored = json.loads((setup.run / "compare_replay.json").read_text())
+    assert stored["continue"] == {"rows": 7, "failed": 2} and stored["strict"] == {"rows": 4, "failed": 0}
+    assert [check["of_continue"] for check in stored["checks"]] == [False] * 4 + [True] * 7
+
+
+def test_adapted_attempts_of_a_continue_record_get_ca_rows(tmp_path, api):
+    setup = Setup(tmp_path, api, records=THREAD_RECORDS, threads=True, auth_kind="oauth")
+    setup.store(2, text_reply("Hello there."), *ADAPT)
+    done, rows = setup.check()
+    assert done.returncode == 0, done.stdout
+    assert statuses(rows) == [("D1ca.2.1", "PASS"), ("D2ca.2.1", "PASS"), ("D3ca.2", "SKIP")]
+    assert done.stdout.splitlines()[1].endswith("continue: 0 row(s), 0 FAIL; continue adapted: 3 row(s), 0 FAIL")
+
+
+def test_an_attempt_number_stored_twice_is_a_failing_row(setup):
+    setup.store(3)
+    (setup.run / "replay" / "003" / "01").mkdir(parents=True)
+    (setup.run / "replay" / "003" / "01" / "attempt.json").write_text(
+        (setup.run / "replay_verbatim" / "003" / "01" / "attempt.json").read_text())
+    done, rows = setup.check()
+    assert done.returncode == 1
+    assert rows[0] == ["replay.1", "FAIL", "replay_verbatim/003/01: attempt 1 of record 3 is stored twice"]

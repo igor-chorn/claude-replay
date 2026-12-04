@@ -47,7 +47,7 @@ ERROR_BODY = json.dumps({"type": "error", "error": {"type": "invalid_request_err
                                                     "message": "messages.1: unexpected role"}}).encode()
 BAD_REQUEST = {"status": 400, "content_type": "application/json", "body": ERROR_BODY}
 MISMATCH = {"anthropic-thinking-prefix-mismatch": "position=3; detail=SENTINEL-HEADER-VALUE"}
-COUNTED = ("session", "session_adapted", "strict", "adapted")
+COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted")
 READ = {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/tmp/x"}}
 
 
@@ -84,11 +84,12 @@ def call(n, name="Bash") -> dict:
     return {"type": "tool_use", "id": f"toolu_own{n}", "name": name, "input": {"command": f"own command {n}"}}
 
 
-def answer(n, *blocks, usage=None, **more) -> dict:
-    """The n-th answer of the fake API's own script, under its own message id and request id."""
+def answer(n, *blocks, usage=None, output=None, **more) -> dict:
+    """The n-th answer of the fake API's own script, under its own message id and request id; `output`
+    is the number of output tokens it reports."""
     stop = "tool_use" if any(block["type"] == "tool_use" for block in blocks) else "end_turn"
     return {"status": 200, "content_type": "text/event-stream", "request_id": f"req_own{n}",
-            "body": stream(list(blocks), usage=usage, stop_reason=stop, message_id=f"msg_own{n}")} | more
+            "body": stream(list(blocks), usage=usage, stop_reason=stop, message_id=f"msg_own{n}", output=output)} | more
 
 
 NEVER_PRINTED = (ORIGINAL_TEXT, SYSTEM_TEXT, BODY_SENTINEL, "prompt 3", KEY, RECORDED_CREDENTIAL, "unexpected role",
@@ -118,11 +119,14 @@ class _Api(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
 
-def stream(blocks, usage=None, stop_reason="end_turn", complete=True, extra=(), message_id="msg_replay") -> bytes:
+def stream(blocks, usage=None, stop_reason="end_turn", complete=True, extra=(), message_id="msg_replay",
+           output=None) -> bytes:
     """An SSE body that assembles to `blocks`, with the given final input usage."""
     events = copy.deepcopy(events_for(message_id, blocks))
     events[0][1]["message"]["usage"] = dict(USAGE_START | (usage or {}))
     events[-2][1]["delta"]["stop_reason"] = stop_reason
+    if output is not None:
+        events[-2][1]["usage"]["output_tokens"] = output
     if not complete:
         events = events[:-1]
     return sse(*events, *extra)
@@ -196,7 +200,8 @@ class Setup:
         assert self.prepare() == 0
 
     def arguments(self, record, extra, base=None):
-        what = [] if record is None else ["--all"] if record == "all" else ["--record", str(record)]
+        what = ([] if record is None else ["--verbatim", "--all"] if record == "all"
+                else ["--verbatim", "--record", str(record)])
         return [str(self.run), *what, "--key-file", str(self.key_file), "--base-url", base or self.base,
                 "--timeout", "10", *extra]
 
@@ -207,17 +212,14 @@ class Setup:
                               capture_output=True, text=True, timeout=60)
 
     def store(self, record, reply=None, *extra, base=None):
-        """An attempt on disk for any record, as tools/replay stored them before it sent first records
-        only; such attempts stay on disk and tools/compare_replay still reads them. In-process."""
+        """tools/replay --verbatim in-process, for an attempt that only has to be on disk."""
         self.server.reply, self.server.replies = reply or text_reply(), []
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(replay, "later_record_problem", lambda entry: None)
-            return replay.main(self.arguments(record, extra, base))
+        return replay.main(self.arguments(record, extra, base))
 
     def session(self, replies, *extra, base=None):
-        """tools/replay --session as a subprocess, the fake API answering with `replies` in order."""
+        """tools/replay --autonomous as a subprocess, the fake API answering with `replies` in order."""
         self.server.reply, self.server.replies = None, list(replies)
-        return subprocess.run([sys.executable, str(TOOLS / "replay"), str(self.run), "--session", "--key-file",
+        return subprocess.run([sys.executable, str(TOOLS / "replay"), str(self.run), "--autonomous", "--key-file",
                                str(self.key_file), "--base-url", base or self.base, "--timeout", "10",
                                "--busy-wait", "0", *extra], capture_output=True, text=True, timeout=60)
 
@@ -226,24 +228,26 @@ class Setup:
         return [json.loads(request["body"]) for request in self.server.requests]
 
     def session_json(self, number=1) -> dict:
-        return json.loads((self.run / "session" / f"{number:02d}" / "session.json").read_text())
+        return json.loads((self.run / "replay_autonomous" / f"{number:02d}" / "session.json").read_text())
 
     def request_json(self, number, request):
-        folder = self.run / "session" / f"{number:02d}" / f"{request:02d}"
+        folder = self.run / "replay_autonomous" / f"{number:02d}" / f"{request:02d}"
         return folder, json.loads((folder / "request.json").read_text())
 
     def check(self):
         """tools/compare_replay as a subprocess: (CompletedProcess, rows as [id, status, reason])."""
         done = subprocess.run([sys.executable, str(TOOLS / "compare_replay"), str(self.run)],
                               capture_output=True, text=True, timeout=60)
-        rows = [line.split(maxsplit=2) for line in done.stdout.splitlines()[1:]]
+        lines = done.stdout.splitlines()
+        assert lines[0] in (f"created file {self.run / 'compare_replay.json'}",
+                            f"updated file {self.run / 'compare_replay.json'}")
+        rows = [line.split(maxsplit=2) for line in lines[2:]]
         for text in NEVER_PRINTED:
             assert text not in done.stdout and text not in done.stderr
         stored = json.loads((self.run / "compare_replay.json").read_text())
         assert [[c["id"], c["status"], c["reason"]] for c in stored["checks"]] == rows
         assert len({row[0] for row in rows}) == len(rows), "row ids must be unique"
-        header = done.stdout.splitlines()[0]
-        assert header == "; ".join(f"{name.replace('_', ' ')}: {stored[name]['rows']} row(s), "
+        assert lines[1] == "; ".join(f"{name.replace('_', ' ')}: {stored[name]['rows']} row(s), "
                                    f"{stored[name]['failed']} FAIL" for name in COUNTED)
         return done, rows
 
@@ -253,7 +257,7 @@ class Setup:
         return row["details"]
 
     def attempt(self, record, attempt):
-        folder = self.run / "replay" / f"{record:03d}" / f"{attempt:02d}"
+        folder = self.run / "replay_verbatim" / f"{record:03d}" / f"{attempt:02d}"
         return folder, json.loads((folder / "attempt.json").read_text())
 
     def edit_attempt(self, number, attempt, /, **fields):

@@ -1,10 +1,13 @@
 import gzip
 import hashlib
 import json
+import subprocess
+import sys
 
 import pytest
 from mitmproxy import flow as mitm_flow
 
+from conftest import TOOLS
 from synthetic import (
     BODY_SENTINEL, NAMED, SECRET, good_events, good_stream, make_flow, make_run, read_flows, run_tool, sse,
     write_flows,
@@ -23,7 +26,7 @@ def good_run(tmp_path, **kwargs):
 def statuses(run, expect_exit):
     done = run_tool("verify", run)
     assert done.returncode == expect_exit, done.stdout + done.stderr
-    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines() if not line.startswith(" ")}
+    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()[1:] if not line.startswith(" ")}
     stored = json.loads((run / "verify.json").read_text())
     assert {c["id"]: c["status"] for c in stored["checks"]} == rows
     return rows, done.stdout
@@ -33,6 +36,26 @@ def rewrite_cli(run, change):
     path = run / "steps" / "01" / "stdout.jsonl"
     events = change([json.loads(line) for line in path.read_text().splitlines()])
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+# ---- the first line says where the output goes ----------------------------
+
+def test_extract_and_verify_say_first_where_they_write(tmp_path):
+    run = good_run(tmp_path)
+    for made in ("created", "updated"):
+        assert run_tool("extract", run).stdout.splitlines()[0] == f"{made} dir {run / 'extract'}"
+    for made in ("created", "updated"):
+        assert run_tool("verify", run).stdout.splitlines()[0] == f"{made} file {run / 'verify.json'}"
+    # the path is spelled as the run directory was given: a relative one stays relative
+    for tool, line in (("extract", "updated dir run/extract"), ("verify", "updated file run/verify.json")):
+        done = subprocess.run([sys.executable, str(TOOLS / tool), run.name], capture_output=True, text=True,
+                              cwd=run.parent)
+        assert done.returncode == 0 and done.stdout.splitlines()[0] == line
+    # a tool that stops before it writes prints no such line
+    (run / "flows.mitm").unlink()
+    for tool in ("extract", "verify"):
+        done = run_tool(tool, run)
+        assert done.returncode == 2 and done.stdout == ""
 
 
 # ---- extract -------------------------------------------------------------

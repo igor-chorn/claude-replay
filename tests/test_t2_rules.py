@@ -15,7 +15,7 @@ def t2_rows(run):
     """extract + verify; the T2 rows (id -> status) and the whole verify output."""
     run_tool("extract", run)
     done = run_tool("verify", run)
-    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()
+    rows = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()[1:]
             if not line.startswith(" ") and line.startswith("T2")}
     return rows, done.stdout
 
