@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-04 (gate by coverage; replay --autonomous and --verbatim).
+Owner of this file: planning chat. Last updated: 2026-12-04 (after report 016).
 
 ## Goal
 
@@ -41,9 +41,8 @@ N+1 should contain and what it does contain is either covered by a named rule
 of the allow-list below or makes T2 fail. A rule is added here only after the
 difference has been observed and written to `docs/FINDINGS.md`.
 
-There is no rule for a moved `cache_control` marker: five steps showed none
-(F-035); the marker's block turns into a string instead, which is R2. A rule
-will be added when a category shows the need.
+Rule R1 was dropped on 2026-11-30 for want of an observation and came back on
+2026-12-04 with one (F-093), in a narrower form than first written.
 
 Rules R0 and R3–R5 are checks rather than exemptions: the value may change, but only
 to the one value the rest of the log predicts. They tie each request to the
@@ -52,6 +51,7 @@ responses before it, which also supports completeness.
 | Rule | Allowed difference | Finding |
 |---|---|---|
 | R0 | Chain start, checked on the first record of every chain (row `T2.0`, also on a run with a single record): no `cc_prev_req` in the billing line, `diagnostics.previous_message_id` null, and, if the chain carries `data_flow`, `data_flow.previous_message_ids` empty | F-028, F-042 |
+| R1 | A `tool_result` block that was sent with a `cache_control` key stands in the history of a later `create` request without that key; the block is otherwise equal. Only this direction, only this kind of block, only this key | F-093 |
 | R2 | `messages[i].content` is an array of exactly one `text` block in request N and a string in request N+1 (or the reverse); the string equals the block's `text`; the block has no key besides `type`, `text`, `cache_control` | F-027, F-035 |
 | R3 | `system[0].text` (billing-header line of `name=value;` fields): compared field by field. `cc_prompt_id` must equal the request's own `x-claude-code-prompt-id` header; `cc_prev_req` must be absent on the first record of a chain and otherwise equal the `request-id` response header of the previous record; `cc_turn_index` must not decrease; `cch` may differ but must keep its form (5 hex characters). Every other field, and the set of field names apart from `cc_prev_req`, must be equal | F-028 |
 | R4 | `diagnostics.previous_message_id` must be null on the first record of a chain and otherwise equal the message id of the previous record's response | F-028 |
@@ -169,8 +169,10 @@ Stages:
    tokens of the answers before it (F-083). Category A follows the script in
    15 of 15 steps; category C sessions on the key recording all ask for one
    more tool call somewhere (F-084).
-4. **Category gate** for A again and for C (task 016): S2 by the rule of
-   F-083, the coverage row SC, and the `confirm` runs.
+4. **Category gate** (task 016): S2 by the rule of F-083 and the coverage
+   row SC — done; category A met on `confirm`; category C stopped at `verify`.
+5. **Task 017**: rule R1, the `confirm` run of category C, and how long a
+   `continue` record stays replayable verbatim.
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -213,8 +215,11 @@ that is the model's path. What the log answers for is each recorded request,
 and S1, S2 and SC together check every one of them. This is a change made
 after the data, and is recorded as such.
 
-Category A, replayed as a session (task 015): the `dev` item is met.
-Category C: the `dev` item is met. The `confirm` runs are task 016.
+**Category A is closed again, now by autonomous replay (2026-12-04):** both
+items met (tasks 015, 016).
+**Category C:** the `dev` item is met. The `confirm` recording on sonnet
+failed three T2 rows for want of rule R1 (F-093), so nothing of it was
+replayed. Task 017 adds the rule and makes the `confirm` run.
 
 The planning chat reminds the owner of this gate at every move to a new
 category; a task for a new category is not written before the gate is met.
@@ -301,7 +306,8 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   - A `continue` record is sent as recorded too. It names a message of the
     recorded session, so its fate depends on whether the server still holds
     that thread; a rejection is a result, not an error, and does not stop a
-    batch.
+    batch. A day after the recording the server no longer holds it: 5 of 5
+    rejected with 404 `not_found_error` (F-096).
   - Verbatim attempts are judged by D1–D4 and K as in category A; `continue`
     attempts get rows of their own (`D1c`, `D2c`, `D3c`).
   - Verbatim replay is for looking at one request on its own and for the

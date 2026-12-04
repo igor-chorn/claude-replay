@@ -2,6 +2,26 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-04 (after report 016)
+
+- **Category A is closed again, by autonomous replay**: `dev` and `confirm`
+  items both met.
+- **Rule R1 comes back, narrow** (report 016, question 1): a `tool_result`
+  block loses its `cache_control` key when it returns as history. Reason:
+  observed now (F-093); it is what R2 already allows for a prompt and a
+  system-role message. The autonomous builder follows the same rule, and its
+  byte-for-byte check (F-080) must hold on the sonnet recording too.
+- **S2 does not judge a request sent after a step that ended early**
+  (question 2): the recording predicts no total for it. It is counted and
+  named.
+- **D3 does not ask for an identical tool input** (question 4): the plan says
+  the input is reported and does not decide; the code is brought in line.
+- **Whether a fresh `continue` record replays verbatim** (question 3) is
+  tried in task 017 on a new small recording, at once and some minutes later.
+- **The assembled answer is named `NNN.response.message.json`** (owner,
+  2026-12-03, via the implementing agent). `format_version` 3; stored
+  extracts are made again.
+
 ## 2026-12-04
 
 - **The `dev` item of the category gate asks for coverage (SC), not for one
