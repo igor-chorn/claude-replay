@@ -20,6 +20,13 @@ Owner of this file: planning chat. Newest first. One entry = date, decision, rea
   carries.
 - **Open question 1 (replay strategy) is settled**: autonomous as the main
   way, literal beside it as an option.
+- **Names** (owner): the two ways are `replay --autonomous` and
+  `replay --verbatim`, with output in `replay_autonomous/` and
+  `replay_verbatim/`. "Session replay" and "literal replay" in earlier
+  entries and findings mean these two. `--session` is gone; `--record` and
+  `--all` belong to `--verbatim`.
+- **Every tool that writes names its output first** (owner): first line
+  `created dir <path>` or `created file <path>`.
 
 ## 2026-12-03 (after report 015)
 

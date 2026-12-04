@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-04 (gate by coverage; literal replay as an option).
+Owner of this file: planning chat. Last updated: 2026-12-04 (gate by coverage; replay --autonomous and --verbatim).
 
 ## Goal
 
@@ -282,14 +282,19 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   sends a record only if `verify` passed on this extract (its result file
   shows no FAIL and names the same `index.json`) and the sha256 of the body
   file equals the one in `index.json`.
-- **Two ways to replay.** `--session` is the main one: the autonomous
-  session described below, and the only one the category gate looks at.
-  `--record K` and `--all` are the **literal** option (owner, 2026-12-04):
-  recorded requests sent as they are.
-- Without `--session`, `--record` or `--all` the tool sends nothing and lists
-  what it could send.
-- **Literal replay.** Any record of the main chain may be sent; `--all` sends
-  them all in order, `--attempts N` repeats that. Each record is an
+- **Two ways to replay**, chosen by a flag; one of the two is required to
+  send anything, and they are never combined.
+  - `replay <run-dir> --autonomous` is the main one: the autonomous session
+    described below, and the only one the category gate looks at. Options:
+    `--attempts N`, `--mutation halve-system-message`, `--adapt`.
+    Stored under `<run-dir>/replay_autonomous/`.
+  - `replay <run-dir> --verbatim` is the option (owner, 2026-12-04):
+    recorded requests sent as they are. It needs `--record K` or `--all`.
+    Options: `--attempts N`, `--mutation NAME`, `--adapt`. Stored under
+    `<run-dir>/replay_verbatim/`.
+  - `replay <run-dir>` alone sends nothing and lists what could be sent.
+- **Verbatim replay.** Any record of the main chain may be sent; `--all`
+  sends them all in order, `--attempts N` repeats that. Each record is an
   independent request and carries what was recorded: a later full request has
   the recorded answers, thinking blocks and ids as history. The tool says so
   for every such request (how many recorded answers and ids it carries).
@@ -297,10 +302,17 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
     recorded session, so its fate depends on whether the server still holds
     that thread; a rejection is a result, not an error, and does not stop a
     batch.
-  - Literal attempts are judged by D1–D4 and K as in category A; `continue`
+  - Verbatim attempts are judged by D1–D4 and K as in category A; `continue`
     attempts get rows of their own (`D1c`, `D2c`, `D3c`).
-  - Literal replay is for looking at one request on its own and for the exact
-    comparison record by record. It never counts for the category gate.
+  - Verbatim replay is for looking at one request on its own and for the
+    exact comparison record by record. It never counts for the category gate.
+- **Every tool says first where its output goes**: its first line is
+  `created dir <path>` or `created file <path>` (`updated` instead of
+  `created` when the path existed). `run_case`: the run directory.
+  `extract`: `<run-dir>/extract`. `verify`: `<run-dir>/verify.json`.
+  `replay --verbatim`: `<run-dir>/replay_verbatim`. `replay --autonomous`:
+  `<run-dir>/replay_autonomous`. `compare_replay`: its result file. A tool
+  that writes nothing (`inventory`, a `replay` listing) prints no such line.
 - **The replay session is autonomous (owner's global principle,
   2026-12-03).** A replay is a session of its own. Whatever the model or the
   server produced in the recorded session is not sent: not its answers, not
