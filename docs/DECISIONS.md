@@ -21,6 +21,10 @@ Owner of this file: planning chat. Newest first. One entry = date, decision, rea
 - **The assembled answer is named `NNN.response.message.json`** (owner,
   2026-12-03, via the implementing agent). `format_version` 3; stored
   extracts are made again.
+- **`replay --force`** (owner): the refusal after a failed `verify` names the
+  flag, and the flag sends anyway. It overrides the `verify` gate only;
+  forced results are marked and are not evidence. `compare_replay` takes the
+  same flag.
 
 ## 2026-12-04
 

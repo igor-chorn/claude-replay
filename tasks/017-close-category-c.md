@@ -27,14 +27,38 @@ This task spends the owner's API credits. The budget is a hard limit.
    `extract` again. Make every stored extract again and verify it.
 5. **S2**: a request sent after a step that ended early stays "not judged",
    counted and named in the reason.
-6. Tests for 1–4. Then `verify` on all recordings: the sonnet recording
+6. **`--force`** (owner). When `replay` refuses because of `verify`, it says
+   so in one line that names the way out:
+   `cannot replay: verify failed on this recording (FAIL in T2.4, T2.6, T2.8). Run replay --force to send anyway.`
+   With the matching wording when the verify result is missing ("verify has
+   not been run") or belongs to another `index.json` ("verify is out of
+   date").
+   - `replay … --force` sends in those three cases, in both ways
+     (`--autonomous`, `--verbatim`). Its first lines say that the run is
+     forced and why `verify` did not pass.
+   - `--force` overrides the `verify` gate only. A body file whose sha256
+     differs from `index.json`, an unknown `format_version`, and the check
+     before sending of an autonomous replay (no recorded model output, no
+     recorded id) are not overridden.
+   - Every attempt or session made this way stores `forced: true` and the
+     state of `verify` at that moment (missing, out of date, or the failing
+     row ids).
+   - `compare_replay` refuses an unverified extract as before, with the same
+     kind of message, and takes `--force` too. Forced attempts and sessions
+     are marked in their rows and counted apart in the first line; a run
+     judged with `--force` says so in its first lines.
+   - Forced results never count for a category gate.
+7. Tests for 1–4 and 6: each of the three refusals and its message; `--force`
+   sends; what it does not override; the marks in the stored files and in
+   `compare_replay`. Then `verify` on all recordings: the sonnet recording
    `logs/20261204T105446Z-C1-C5` must now pass every row, and no other
    recording may change a row or a rule count apart from R1 where it applies.
    `compare_replay` on the runs that have replays: say which rows changed
    (expected: `D3.1` of the haiku `C1-C5` back to PASS).
 
 If the sonnet recording still has a FAIL after Part A, describe it and stop;
-Part B is then not run.
+Part B is then not run. Do not use `--force` anywhere in this task: Parts B
+and C are evidence and need a recording that passes `verify`.
 
 ## Part B — `confirm`, category C
 

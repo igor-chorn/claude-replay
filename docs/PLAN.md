@@ -287,6 +287,13 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   sends a record only if `verify` passed on this extract (its result file
   shows no FAIL and names the same `index.json`) and the sha256 of the body
   file equals the one in `index.json`.
+- **`--force`** (owner, 2026-12-04) lets `replay` and `compare_replay` work
+  on a recording that `verify` has not passed: a FAIL, no verify result, or
+  one that is out of date. The refusal names the flag. Nothing else is
+  overridden: not a body whose sha256 differs, not an unknown format, not the
+  check before sending of an autonomous replay. What is made with `--force`
+  is marked as forced and never counts for a category gate. It is for looking
+  at what happens, not for evidence.
 - **Two ways to replay**, chosen by a flag; one of the two is required to
   send anything, and they are never combined.
   - `replay <run-dir> --autonomous` is the main one: the autonomous session
