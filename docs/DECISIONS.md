@@ -2,6 +2,24 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-04 (after report 017)
+
+- **Category C is closed.** Both gate items met; nothing forced is among the
+  evidence. The owner is reminded of the gate; the next category is the
+  owner's choice.
+- **`--verbatim` is for `create` records** (report 017, question 1). A
+  recorded `continue` request is refused at every age (F-102). `--verbatim
+  --all` leaves `continue` records out and says so; one can still be sent by
+  naming it, and its row is expected to fail. To be done in the first task of
+  the next category.
+- **No closer bound on how long the server holds a thread** (question 2).
+  Reason: between 10 s and 10 min 40 s is enough to know that verbatim
+  `continue` is not usable; the autonomous replay does not depend on it.
+- **`my-logs/` is added to `.gitignore`** (the implementing agent's
+  suggestion). Reason: the owner's manual runs sat in the repository root
+  unignored; a recording holds the key and full prompts, and the repository
+  is public. Nothing from it was ever tracked.
+
 ## 2026-12-04 (after report 016)
 
 - **Category A is closed again, by autonomous replay**: `dev` and `confirm`

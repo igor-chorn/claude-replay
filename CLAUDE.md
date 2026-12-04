@@ -81,7 +81,7 @@ Use these words this way in code, output, reports and the HOWTO.
 
 | Path | Owner |
 |---|---|
-| `CLAUDE.md`, `README.md`, `docs/PLAN.md`, `docs/DECISIONS.md`, `docs/SURPRISE.ru.md`, `docs/OPEN_QUESTIONS.ru.md`, `cases/*.toml`, `fixtures/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
+| `CLAUDE.md`, `README.md`, `.gitignore`, `docs/PLAN.md`, `docs/DECISIONS.md`, `docs/SURPRISE.ru.md`, `docs/OPEN_QUESTIONS.ru.md`, `cases/*.toml`, `fixtures/*.toml`, `models.toml`, `tasks/NNN-*.md` | planning chat |
 | `tools/`, `tests/`, `pyproject.toml`, `uv.lock`, `docs/FINDINGS.md`, `docs/HOWTO.ru.md`, `tasks/NNN-*.report.md` | you |
 
 Both sides commit to `main`. Run `git pull --rebase` before you start and before

@@ -1,5 +1,7 @@
 # Recorded traffic: credentials, account ids, full prompts. Never commit.
 logs/
+# The owner's manual runs (run_case --logs-dir my-logs). Same content, same rule.
+my-logs/
 *.mitm
 *.sse
 *.har

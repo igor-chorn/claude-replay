@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-04 (after report 016).
+Owner of this file: planning chat. Last updated: 2026-12-04 (after report 017; category C closed).
 
 ## Goal
 
@@ -171,8 +171,8 @@ Stages:
    more tool call somewhere (F-084).
 4. **Category gate** (task 016): S2 by the rule of F-083 and the coverage
    row SC — done; category A met on `confirm`; category C stopped at `verify`.
-5. **Task 017**: rule R1, the `confirm` run of category C, and how long a
-   `continue` record stays replayable verbatim.
+5. **Task 017**: **done.** Rule R1; the `confirm` run of category C passes;
+   a recorded `continue` request is never accepted verbatim (F-102).
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
 subagents) come later and are out of scope until this file says otherwise.
@@ -217,9 +217,12 @@ after the data, and is recorded as such.
 
 **Category A is closed again, now by autonomous replay (2026-12-04):** both
 items met (tasks 015, 016).
-**Category C:** the `dev` item is met. The `confirm` recording on sonnet
-failed three T2 rows for want of rule R1 (F-093), so nothing of it was
-replayed. Task 017 adds the rule and makes the `confirm` run.
+**Category C is closed (2026-12-04):** both items met (tasks 015–017). `dev`
+on haiku: 27 verify rows PASS, three sessions, S1, S2 PASS, SC 10 of 10
+places, SK PASS. `confirm` on sonnet: 27 verify rows PASS (R1 in three
+pairs), one session, 10 of 10 requests accepted, S1, S2 PASS, SC 10 of 10.
+
+**Next category: not chosen yet.** The owner decides; no task for it exists.
 
 The planning chat reminds the owner of this gate at every move to a new
 category; a task for a new category is not written before the gate is met.
@@ -313,8 +316,14 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
   - A `continue` record is sent as recorded too. It names a message of the
     recorded session, so its fate depends on whether the server still holds
     that thread; a rejection is a result, not an error, and does not stop a
-    batch. A day after the recording the server no longer holds it: 5 of 5
-    rejected with 404 `not_found_error` (F-096).
+    batch. In practice it is never accepted (F-102, 16 attempts on 13
+    records): seconds after the recording the API answers 400, because the
+    response it names has already been continued once, by the recorded
+    session itself; from about ten minutes on it answers 404, the thread
+    state being gone. So `--verbatim --all` sends the `create` records only
+    and says how many `continue` records it left out; a `continue` record
+    goes out only when named with `--record K`, and its `D1c` row is expected
+    to fail.
   - Verbatim attempts are judged by D1–D4 and K as in category A; `continue`
     attempts get rows of their own (`D1c`, `D2c`, `D3c`).
   - Verbatim replay is for looking at one request on its own and for the
