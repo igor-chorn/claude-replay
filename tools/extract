@@ -14,7 +14,7 @@ line: created dir <path>, or updated dir <path> if it was there:
     NNN.request.meta.json        method, path, header names, safe header values
     NNN.response.sse             response stream, decompressed
     NNN.response.events.jsonl    the events of the stream, one per line
-    NNN.message.json             assistant message assembled from the events
+    NNN.response.message.json    assistant message assembled from the events
 
 NNN is the number of the flow in the dump, the same as in tools/inventory.
 The record number counts inference flows only, in the order their requests

@@ -12,7 +12,8 @@ from test_session import FOLLOWING, answers
 
 ADAPT = ("--adapt", "oauth-to-key")
 MUTATION = ("--mutation", "halve-system-message")
-NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL"
+NO_FORCED = "; forced: 0 row(s), 0 FAIL"
+NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL" + NO_FORCED
 NO_ATTEMPTS = "; strict: 0 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE
 NOT_JUDGED = "ended early 0, diverged 0, not reached 0, stopped by a request without a complete answer 0"
 
@@ -354,3 +355,26 @@ def test_a_changed_response_body_fails_s1(plain):
         "not match the sha256 in request.json" in by_id["S1.1"][2]
     # the summary said the step followed; what is stored no longer shows it
     assert by_id["session.1.summary"][1] == "FAIL" and by_id["S3.3"][1] == "SKIP"
+
+
+def test_a_session_sent_with_force_gets_rows_of_its_own(plain):
+    plain.session(as_recorded())
+    passed = (plain.run / "verify.json").read_text()
+    (plain.run / "verify.json").unlink()
+    plain.session(as_recorded(4), "--force")
+    (plain.run / "verify.json").write_text(passed)
+    done, rows = plain.check()
+    assert done.returncode == 0, done.stdout
+    assert [row[0] for row in rows] == ["S1.1", "S2.1", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3", "SC",
+                                        "S1f.2", "S2f.2", "S3f.1", "S3f.2", "S3f.3", "S4f.1", "S4f.2", "S4f.3", "SCf"]
+    assert done.stdout.splitlines()[1] == ("session: 9 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; strict: 0 "
+                                           "row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL; continue: 0 row(s), 0 FAIL; "
+                                           "continue adapted: 0 row(s), 0 FAIL; forced: 9 row(s), 0 FAIL")
+    by_id = {row[0]: row[2] for row in rows}
+    assert "; forced, no evidence: sent although verify has not been run on this recording; recording " in by_id["S1f.2"]
+    assert "forced" not in by_id["S1.1"]
+    # the forced session is no evidence for the coverage of the run, nor for S3
+    assert details(plain, "SC")["sessions_by_record"] == {"1": [1], "2": [1], "3": [1]}
+    assert details(plain, "S3.1")["sessions"]["follows"] == [1] and details(plain, "S3f.1")["sessions"]["follows"] == [2]
+    stored = json.loads((plain.run / "compare_replay.json").read_text())
+    assert [check["forced"] for check in stored["checks"]] == [False] * 9 + [True] * 9

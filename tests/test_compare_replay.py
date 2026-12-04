@@ -15,7 +15,8 @@ from replay_setup import (  # noqa: F401
 
 ADAPT = ("--adapt", "oauth-to-key")
 NO_SESSION = "session: 0 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; "
-NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL"
+NO_FORCED = "; forced: 0 row(s), 0 FAIL"
+NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL" + NO_FORCED
 
 
 def no_listener(setup, record, *extra):
@@ -53,9 +54,9 @@ def test_without_attempts_it_judges_nothing(setup):
 
 def test_needs_an_extract_of_the_known_format(setup):
     setup.store(3)
-    setup.edit_json("extract/index.json", lambda index: index.update(format_version=3))
+    setup.edit_json("extract/index.json", lambda index: index.update(format_version=4))
     done = run_tool(setup)
-    assert done.returncode == 2 and "has format_version 3, this tool reads 2" in done.stderr
+    assert done.returncode == 2 and "has format_version 4, this tool reads 3" in done.stderr
     (setup.run / "extract" / "index.json").unlink()
     done = run_tool(setup)
     assert done.returncode == 2 and "index.json not found: run tools/extract first" in done.stderr
@@ -65,15 +66,15 @@ def test_needs_an_extract_of_the_known_format(setup):
 def test_fails_when_the_recorded_message_is_not_the_one_in_the_index(setup):
     setup.store(3)
     setup.store(3, None, "--mutation", "halve-system-message")
-    message = setup.run / "extract" / "003.message.json"
+    message = setup.run / "extract" / "003.response.message.json"
     message.write_text(message.read_text().replace("sieve", "sleeve"))
     done, rows = setup.check()
     assert done.returncode == 1
     assert statuses(rows) == [("D1.3.1", "FAIL"), ("K.halve-system-message.3.2", "FAIL")]
-    assert rows[0][2] == "record 3: extract/003.message.json does not match the sha256 in index.json"
+    assert rows[0][2] == "record 3: extract/003.response.message.json does not match the sha256 in index.json"
     message.unlink()
     _, rows = setup.check()
-    assert rows[0][2] == "record 3: extract/003.message.json is missing"
+    assert rows[0][2] == "record 3: extract/003.response.message.json is missing"
 
 
 def test_an_attempt_of_a_record_that_is_not_in_the_extract(setup):
@@ -212,7 +213,7 @@ def test_d3_two_of_three_passes_and_lists_the_deviation(setup):
                              f"deviates: stop_reason tool_use, block types ['text', 'tool_use'], tool Read; ")
     assert setup.details("D3.3")[1] == {
         "attempt": 2, "same_decision": False, "stop_reason": "tool_use", "block_types": ["text", "tool_use"],
-        "tool_names": ["Read"], "thinking_block": False, "text_characters": 12}
+        "tool_names": ["Read"], "identical_input": None, "thinking_block": False, "text_characters": 12}
 
 
 def test_d3_one_of_three_fails(setup):
@@ -264,18 +265,34 @@ def test_d3_ignores_thinking(setup):
     assert row3[2].endswith("thinking block: original no, replays 1: no, 2: yes")
 
 
-def test_d3_compares_tool_name_and_input(setup):
-    """The original itself is a tool call: the same call counts, other input or another tool deviates."""
+def test_d3_is_decided_by_the_tool_name_and_counts_identical_inputs(setup):
+    """The original itself is a tool call. The same tool with another input reproduces the decision,
+    another tool deviates; how many attempts gave the recorded input is counted in the reason."""
     tool = {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/tmp/x"}}
     for block in (tool | {"id": "toolu_other"}, tool | {"input": {"file_path": "/tmp/y"}}, tool | {"name": "Write"}):
         setup.store(3, tool_reply(block))
     setup.change_original([tool], stop_reason="tool_use")
     done, row = d3_row(setup)
-    assert row[1] == "FAIL"
-    assert row[2].startswith("1 of 3 complete attempts reproduce the recorded decision (stop_reason tool_use, "
-                             "block types ['tool_use'], tool Read); ")
-    assert "attempt 2 deviates: stop_reason tool_use, block types ['tool_use'], tool Read with other input; " in row[2]
-    assert "attempt 3 deviates: stop_reason tool_use, block types ['tool_use'], tool Write; " in row[2]
+    assert row[1] == "PASS"
+    assert row[2] == ("2 of 3 complete attempts reproduce the recorded decision (stop_reason tool_use, block types "
+                      "['tool_use'], tool Read); attempt 3 deviates: stop_reason tool_use, block types ['tool_use'], "
+                      "tool Write; tool input identical to the recorded one in 1 of 2 attempt(s) that call the "
+                      "recorded tools; thinking block: original no, replays 1: no, 2: no, 3: no")
+    assert [d["identical_input"] for d in setup.details("D3.3")] == [True, False, None]
+    assert [d["same_decision"] for d in setup.details("D3.3")] == [True, True, False]
+
+
+def test_d3_fails_when_most_attempts_call_another_tool_or_other_tools_in_order(setup):
+    tool = {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/tmp/x"}}
+    setup.store(3, tool_reply(tool | {"name": "Write"}))
+    setup.store(3, tool_reply(tool))
+    setup.store(3, {"status": 200, "content_type": "text/event-stream",
+                    "body": stream([tool, tool | {"id": "toolu_2"}], stop_reason="tool_use")})
+    setup.change_original([tool], stop_reason="tool_use")
+    done, row = d3_row(setup)
+    assert row[1] == "FAIL" and row[2].startswith("1 of 3 complete attempts reproduce the recorded decision")
+    assert "attempt 3 deviates: stop_reason tool_use, block types ['tool_use'], tool Read, Read; " in row[2]
+    assert "tool input identical to the recorded one in 1 of 1 attempt(s) that call the recorded tools" in row[2]
 
 
 # ---- D4: replays with a text answer only, coarse threshold ------------------------------
@@ -533,19 +550,18 @@ def test_one_strict_and_one_adapted_attempt_do_not_add_up_to_two(setup):
 
 # ---- only an extract that verify passed ---------------------------------------------------
 
-def not_judged(setup, complaint):
+def not_judged(setup, why, hint=" Run compare_replay --force to compare anyway.\n"):
     done = run_tool(setup)
-    assert done.returncode == 2 and done.stderr.startswith("compare_replay: refused: "), done.stdout + done.stderr
-    assert complaint in done.stderr and done.stdout == ""
-    assert not (setup.run / "compare_replay.json").exists()
+    assert done.returncode == 2 and done.stderr == f"cannot compare: {why}.{hint}", done.stdout + done.stderr
+    assert done.stdout == "" and not (setup.run / "compare_replay.json").exists()
 
 
 def test_refuses_without_a_verify_result(setup):
     setup.store(3)
     (setup.run / "verify.json").unlink()
-    not_judged(setup, "verify.json not found: run tools/verify first")
+    not_judged(setup, "verify has not been run on this recording")
     (setup.run / "verify.json").write_text("{not json")
-    not_judged(setup, "verify.json is not readable: run tools/verify again")
+    not_judged(setup, f"{setup.run / 'verify.json'} is not readable: run tools/verify again", hint="\n")
 
 
 def test_refuses_when_verify_has_a_fail(setup):
@@ -556,18 +572,18 @@ def test_refuses_when_verify_has_a_fail(setup):
         row["status"] = "FAIL"
 
     setup.edit_json("verify.json", fail_t3)
-    not_judged(setup, "verify did not pass on this recording: FAIL in T3.2")
+    not_judged(setup, "verify failed on this recording (FAIL in T3.2)")
 
 
 def test_refuses_when_verify_judged_another_index(setup):
     setup.store(3)
     path = setup.run / "extract" / "index.json"
     path.write_text(json.dumps(json.loads(path.read_text())))
-    not_judged(setup, "verify judged another extract/index.json than the one present")
+    not_judged(setup, "verify is out of date: it judged another extract/index.json than the one present")
     # a verify.json written before the index was named in it
     assert setup.prepare() == 0
     setup.edit_json("verify.json", lambda result: result.pop("index_sha256"))
-    not_judged(setup, "verify judged another extract/index.json than the one present")
+    not_judged(setup, "verify is out of date: it judged another extract/index.json than the one present")
     # verify again on the extract that is there: the stored attempts are judged
     assert setup.prepare() == 0
     done, rows = setup.check()
@@ -587,7 +603,7 @@ def test_attempts_of_a_continue_record_get_c_rows_counted_apart(tmp_path, api):
     done, rows = setup.check()
     assert done.returncode == 1
     assert done.stdout.splitlines()[1] == (NO_SESSION + "strict: 4 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL; "
-                                           "continue: 7 row(s), 2 FAIL; continue adapted: 0 row(s), 0 FAIL")
+                                           "continue: 7 row(s), 2 FAIL; continue adapted: 0 row(s), 0 FAIL" + NO_FORCED)
     assert statuses(rows) == [
         ("D1.1.1", "PASS"), ("D2.1.1", "PASS"), ("D3.1", "SKIP"), ("D4.1", "SKIP"),
         ("D1c.2.1", "PASS"), ("D2c.2.1", "PASS"), ("D1c.2.2", "PASS"), ("D2c.2.2", "FAIL"),
@@ -610,7 +626,7 @@ def test_adapted_attempts_of_a_continue_record_get_ca_rows(tmp_path, api):
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
     assert statuses(rows) == [("D1ca.2.1", "PASS"), ("D2ca.2.1", "PASS"), ("D3ca.2", "SKIP")]
-    assert done.stdout.splitlines()[1].endswith("continue: 0 row(s), 0 FAIL; continue adapted: 3 row(s), 0 FAIL")
+    assert done.stdout.splitlines()[1].endswith("continue: 0 row(s), 0 FAIL; continue adapted: 3 row(s), 0 FAIL" + NO_FORCED)
 
 
 def test_an_attempt_number_stored_twice_is_a_failing_row(setup):
@@ -621,3 +637,62 @@ def test_an_attempt_number_stored_twice_is_a_failing_row(setup):
     done, rows = setup.check()
     assert done.returncode == 1
     assert rows[0] == ["replay.1", "FAIL", "replay_verbatim/003/01: attempt 1 of record 3 is stored twice"]
+
+
+# ---- --force: judged without a passed verify, and what tools/replay sent with --force ----------
+
+def test_compare_with_force_judges_and_marks_every_row(setup):
+    setup.store(3)
+    (setup.run / "verify.json").unlink()
+    done = subprocess.run([sys.executable, str(TOOLS / "compare_replay"), str(setup.run), "--force"],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] == f"created file {setup.run / 'compare_replay.json'}"
+    assert lines[1] == ("forced: verify has not been run on this recording; every row is marked as forced and is no "
+                        "evidence")
+    assert lines[2] == (NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL; continue: 0 row(s), 0 FAIL; "
+                        "continue adapted: 0 row(s), 0 FAIL; forced: 4 row(s), 0 FAIL")
+    assert [line.split()[0] for line in lines[3:]] == ["D1.3.1", "D2.3.1", "D3.3", "D4.3"]
+    stored = json.loads((setup.run / "compare_replay.json").read_text())
+    assert stored["judged_forced"] is True and stored["verify"] == {"state": "missing"}
+    assert all(check["forced"] for check in stored["checks"])
+    assert stored["forced"] == {"rows": 4, "failed": 0} and stored["strict"] == {"rows": 0, "failed": 0}
+
+
+def test_compare_with_force_changes_nothing_where_verify_passed(setup):
+    setup.store(3)
+    done = subprocess.run([sys.executable, str(TOOLS / "compare_replay"), str(setup.run), "--force"],
+                          capture_output=True, text=True)
+    stored = json.loads((setup.run / "compare_replay.json").read_text())
+    assert done.returncode == 0 and not done.stdout.splitlines()[1].startswith("forced:")
+    assert stored["judged_forced"] is False and stored["verify"] == {"state": "passed"}
+    assert stored["strict"] == {"rows": 4, "failed": 0} and stored["forced"] == {"rows": 0, "failed": 0}
+
+
+def test_attempts_sent_with_force_get_rows_of_their_own_and_are_counted_apart(setup):
+    """Two attempts sent while verify passed, then two with --force after a FAIL; verify passes again
+    when they are judged. The forced ones stay forced and are not mixed into D3 and D4."""
+    setup.store(3)
+    setup.store(3)
+    passed = (setup.run / "verify.json").read_text()
+    setup.edit_json("verify.json", lambda result: [check.update(status="FAIL") for check in result["checks"]
+                                                   if check["id"] == "T3.2"])
+    assert setup.store(3, None, "--force") == 0
+    assert setup.store(3, BAD_REQUEST, "--force") == 1
+    (setup.run / "verify.json").write_text(passed)
+    done, rows = setup.check()
+    assert done.returncode == 1
+    assert done.stdout.splitlines()[1] == (NO_SESSION + "strict: 6 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL; continue: "
+                                           "0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL; forced: 6 row(s), 1 FAIL")
+    assert statuses(rows) == [
+        ("D1.3.1", "PASS"), ("D2.3.1", "PASS"), ("D1.3.2", "PASS"), ("D2.3.2", "PASS"), ("D3.3", "PASS"), ("D4.3", "SKIP"),
+        ("D1f.3.3", "PASS"), ("D2f.3.3", "PASS"), ("D1f.3.4", "FAIL"), ("D2f.3.4", "SKIP"), ("D3f.3", "SKIP"),
+        ("D4f.3", "SKIP")]
+    by_id = {row[0]: row[2] for row in rows}
+    assert "; forced, no evidence: sent although verify failed on this recording (FAIL in T3.2); recording " \
+        in by_id["D1f.3.3"]
+    assert "forced" not in by_id["D1.3.1"] and by_id["D3.3"].startswith("2 of 2 complete attempts")
+    stored = json.loads((setup.run / "compare_replay.json").read_text())
+    assert [check["forced"] for check in stored["checks"]] == [False] * 6 + [True] * 6
+    assert stored["judged_forced"] is False

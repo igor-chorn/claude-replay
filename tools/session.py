@@ -21,7 +21,7 @@ import re
 import uuid
 from pathlib import Path
 
-from conversation import parse_billing, r2_problem, rebuild_conversation, rebuild_edges
+from conversation import parse_billing, r1_applies, r2_problem, rebuild_conversation, rebuild_edges
 from extracted import ExtractError, main_chains, read_extract_file
 from streams import content_sha256
 
@@ -52,14 +52,22 @@ def tool_calls(message: dict) -> list[dict]:
     return [block for block in message["content"] if block.get("type") == "tool_use"]
 
 
-def same_message(a, b) -> bool:
-    """Equal, or equal apart from the two spellings of a content that R2 allows."""
-    if a == b:
+def same_message(before, after) -> bool:
+    """A message as an earlier request sent it against the same message in the history of a later
+    create request: equal, or equal apart from the two spellings of a content that R2 allows, or
+    apart from the cache_control key that R1 lets a tool_result block lose on the way."""
+    if before == after:
         return True
-    if not isinstance(a, dict) or not isinstance(b, dict):
+    if not isinstance(before, dict) or not isinstance(after, dict):
         return False
-    rest_a, rest_b = ({k: v for k, v in m.items() if k != "content"} for m in (a, b))
-    return rest_a == rest_b and r2_problem(a.get("content"), b.get("content")) is None
+    rest_before, rest_after = ({k: v for k, v in m.items() if k != "content"} for m in (before, after))
+    if rest_before != rest_after:
+        return False
+    sent, held = before.get("content"), after.get("content")
+    if r2_problem(sent, held) is None:
+        return True
+    return (isinstance(sent, list) and isinstance(held, list) and len(sent) == len(held)
+            and all(a == b or r1_applies(a, b) for a, b in zip(sent, held)))
 
 
 # ---- the script: the recorded main chain, one place per record -----------------

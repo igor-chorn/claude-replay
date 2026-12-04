@@ -55,7 +55,16 @@ Works from the JSON side of the run only: manifest.json, extract/index.json,
 the request body files and verify.json. It never opens the dump. Nothing is
 sent unless tools/verify passed on the extract that is present (verify.json
 has no FAIL and names this index.json) and each body file has the sha256 that
-index.json holds for it.
+index.json holds for it. A refusal because of verify is one line that names
+the way out:
+    cannot replay: verify failed on this recording (FAIL in T2.4). Run replay --force to send anyway.
+--force sends although verify failed, has not been run or is out of date, in
+both ways, and overrides nothing else: not a body file with another sha256,
+not an unknown format, not the check before sending of an autonomous replay.
+The second line printed then says that the run is forced and why; every
+session, request and attempt made this way stores forced: true and the state
+of verify at that moment. Forced results are no evidence and never count for
+a category gate.
 
 Every request goes out with the API key of --key-file and our own user-agent,
 whatever the recording was made with.
@@ -88,8 +97,8 @@ import keyfile  # noqa: E402
 import session as sessions  # noqa: E402
 from announce import announce  # noqa: E402
 from extracted import (  # noqa: E402
-    AUTONOMOUS_DIRS, VERBATIM_DIRS, ExtractError, load_index, load_manifest, main_chains, read_extract_file,
-    verify_problem,
+    AUTONOMOUS_DIRS, FORCEABLE, VERBATIM_DIRS, ExtractError, load_index, load_manifest, main_chains, not_verified,
+    read_extract_file, verify_state, verify_text,
 )
 from streams import SAYS_NOTHING, analyse_response, api_error, sha256  # noqa: E402
 
@@ -111,6 +120,10 @@ def utc_now() -> str:
 
 class Refusal(Exception):
     """Nothing is sent, and why."""
+
+
+class NotVerified(Refusal):
+    """Nothing is sent because tools/verify does not stand behind the extract; the message is the whole line."""
 
 
 # ---- mutations: deliberately damaged copies of a request body (check K) -------
@@ -216,11 +229,29 @@ def load_run(run_dir: Path) -> dict:
             "records": {entry["record"]: entry for entry in index["inference"]}}
 
 
-def run_problem(run: dict) -> str | None:
-    """Why nothing of this run may be sent, or None."""
+def manifest_problem(run: dict) -> str | None:
     if run["manifest"].get("error"):
         return f"the manifest records an error, the run is not valid: {run['manifest']['error']}"
-    return verify_problem(run["dir"], run["index_sha256"])
+    return None
+
+
+def gate(run: dict, force: bool) -> None:
+    """Nothing of a run is sent unless verify passed on the extract that is present, or --force
+    overrides just that. Sets run["verify"] (the state of verify now) and run["forced"]."""
+    problem = manifest_problem(run)
+    if problem:
+        raise Refusal(problem)
+    state = verify_state(run["dir"], run["index_sha256"])
+    if state["state"] != "passed" and not (force and state["state"] in FORCEABLE):
+        raise NotVerified(not_verified(state, "replay", "replay", "send"))
+    run["verify"], run["forced"] = state, state["state"] != "passed"
+
+
+def say_where(run: dict, name: str) -> None:
+    """The first lines of a call that sends: where the output goes, and whether the run is forced."""
+    announce(run["dir"] / name, "dir")
+    if run["forced"]:
+        print(f"forced: {verify_text(run['verify'])}; what is sent is stored as forced and is no evidence", flush=True)
 
 
 def replay_mode(entry: dict) -> str | None:
@@ -304,8 +335,13 @@ def listing(run: dict) -> int:
     print(f"run {manifest.get('run_id')}: {len(entries)} inference record(s); recording auth kind "
           f"{manifest.get('auth_kind')}; model asked {manifest.get('model') or 'not recorded'}; "
           f"extract format {run['index']['format_version']}")
-    problem = run_problem(run)
-    print("verify: " + (problem or f"passed on this extract (index sha256 {run['index_sha256'][:12]})"))
+    state = verify_state(run["dir"], run["index_sha256"])
+    problem = manifest_problem(run) or (verify_text(state) if state["state"] != "passed" else None)
+    print("verify: " + (f"passed on this extract (index sha256 {run['index_sha256'][:12]})" if state["state"] == "passed"
+                        else verify_text(state) + ("; --force sends anyway, marked as forced"
+                                                   if state["state"] in FORCEABLE else "")))
+    if manifest_problem(run):
+        print(f"manifest: {manifest_problem(run)}")
     print("record chain position kind class body_bytes model auth_kind complete attempts sendable")
     sendable = bool(entries) and problem is None
     for entry in entries:
@@ -339,9 +375,7 @@ def listing(run: dict) -> int:
 
 def plan(run: dict, args) -> list[int]:
     """The record numbers --verbatim sends, in order; Refusal if anything about the request is not allowed."""
-    problem = run_problem(run)
-    if problem:
-        raise Refusal(problem)
+    gate(run, args.force)
     if args.all:
         if args.mutation:
             raise Refusal("--mutation goes with --record, not with --all")
@@ -471,6 +505,7 @@ def send_one(run: dict, entry: dict, body: bytes, recorded_sha256: str, carried:
         "step": entry["step"], "chain": entry["chain"], "position": entry["position"], "kind": entry["kind"],
         "mutation": args.mutation, "adaptation": args.adapt, "adaptation_changes": changes,
         "recording_auth_kind": entry["auth_kind"], "index_sha256": run["index_sha256"],
+        "forced": run["forced"], "verify": run["verify"],
         "request": {"method": entry["method"], "url": url,
                     "headers": [*map(list, headers), [KEY_HEADER, "<redacted>"]],
                     "body_bytes": len(body), "body_sha256": sha256(body), "recorded_body_sha256": recorded_sha256},
@@ -522,7 +557,7 @@ def send(run: dict, records: list[int], args) -> int:
     except keyfile.KeyFileError as e:
         raise Refusal(str(e)) from None
 
-    announce(run["dir"] / VERBATIM_DIRS[0], "dir")
+    say_where(run, VERBATIM_DIRS[0])
     distinct = list(dict.fromkeys(records))
     how = f"adapted ({args.adapt})" if args.adapt else "strict"
     print(f"sending {len(records)} recorded request(s) as they are, with the API key, {how}"
@@ -548,9 +583,7 @@ def send(run: dict, records: list[int], args) -> int:
 
 def session_plan(run: dict, args) -> dict:
     """The script of the run; Refusal if the run cannot be replayed as a session the way it is asked."""
-    problem = run_problem(run)
-    if problem:
-        raise Refusal(problem)
+    gate(run, args.force)
     try:
         script = sessions.load_script(run["dir"], run["index"])
     except sessions.ScriptError as e:
@@ -589,6 +622,7 @@ def session_request(run: dict, folder: Path, n: int, place: dict, raw: bytes, fa
         "place": {"record": place["record"], "step": place["step"], "kind": place["kind"], "flow": entry["flow"]},
         "mutation": args.mutation, "adaptation": args.adapt, "adaptation_changes": changes,
         "recording_auth_kind": entry["auth_kind"], "index_sha256": run["index_sha256"],
+        "forced": run["forced"], "verify": run["verify"],
         "request": {"method": entry["method"], "url": args.base_url.rstrip("/") + entry["path"],
                     "headers": [*map(list, headers), [KEY_HEADER, "<redacted>"]],
                     "body_file": "request.body", "body_bytes": len(raw), "body_sha256": sha256(raw),
@@ -634,7 +668,7 @@ def run_session(run: dict, script: dict, args, key: str, budget: dict) -> str:
     folder.mkdir(parents=True)
     own = sessions.Session(script)
     summary = {"session": number, "run_id": run["manifest"].get("run_id"), "index_sha256": run["index_sha256"],
-               "mutation": args.mutation, "adaptation": args.adapt,
+               "mutation": args.mutation, "adaptation": args.adapt, "forced": run["forced"], "verify": run["verify"],
                "recording_auth_kind": run["manifest"].get("auth_kind"), "started_at": utc_now(), "ended_at": None,
                "outcome": None, "ended_by": None, "requests": [],
                "steps": [{"step": step, "outcome": "not reached", "decisions": []} for step in script["steps"]]}
@@ -718,7 +752,7 @@ def send_sessions(run: dict, script: dict, args) -> int:
         key = keyfile.read_key(args.key_file)
     except keyfile.KeyFileError as e:
         raise Refusal(str(e)) from None
-    announce(run["dir"] / AUTONOMOUS_DIRS[0], "dir")
+    say_where(run, AUTONOMOUS_DIRS[0])
     how = f"adapted ({args.adapt})" if args.adapt else "strict"
     what = (f"the first request damaged ({args.mutation})" if args.mutation
             else f"up to {len(script['places'])} request(s) over {len(script['steps'])} step(s)")
@@ -760,6 +794,9 @@ def main(argv=None) -> int:
                     help="send a deliberately damaged copy of the body: with --verbatim --record (check K), or "
                          "with --autonomous, which then sends the damaged first request of a session and nothing "
                          "else (check SK)")
+    ap.add_argument("--force", action="store_true",
+                    help="send although verify has a FAIL, has not been run or is out of date; overrides nothing "
+                         "else; what is sent is stored as forced and is no evidence")
     ap.add_argument("--key-file", type=Path, default=keyfile.DEFAULT_KEY_FILE, help="file holding the API key, mode 600")
     ap.add_argument("--base-url", default=API_BASE, help="where to send; anything but the default is for tests")
     ap.add_argument("--timeout", type=float, default=600.0, help="socket timeout in seconds")
@@ -784,7 +821,7 @@ def main(argv=None) -> int:
             return listing(run)
         return send(run, plan(run, args), args)
     except Refusal as e:
-        print(f"replay: refused: {e}", file=sys.stderr)
+        print(str(e) if isinstance(e, NotVerified) else f"replay: refused: {e}", file=sys.stderr)
         return 2
 
 

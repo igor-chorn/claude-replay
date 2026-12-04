@@ -81,7 +81,7 @@ def test_without_a_way_to_replay_it_lists_and_sends_nothing(setup):
     assert setup.server.requests == []
     lines = done.stdout.splitlines()
     assert lines[0] == ("run synthetic: 3 inference record(s); recording auth kind api_key; model asked not "
-                        "recorded; extract format 2")
+                        "recorded; extract format 3")
     assert lines[1].startswith("verify: passed on this extract (index sha256 ")
     sizes = [len(body) for body in setup.recorded]
     assert lines[2] == "record chain position kind class body_bytes model auth_kind complete attempts sendable"
@@ -110,7 +110,8 @@ def test_listing_says_when_nothing_can_be_sent(setup):
     (setup.run / "verify.json").unlink()
     done = setup.send(None)
     assert done.returncode == 2 and setup.server.requests == []
-    assert "verify: " in done.stdout and "verify.json not found: run tools/verify first" in done.stdout
+    assert done.stdout.splitlines()[1] == ("verify: verify has not been run on this recording; --force sends anyway, "
+                                           "marked as forced")
     assert done.stdout.splitlines()[-1] == "nothing sent; as it stands, nothing can be sent"
 
 
@@ -124,35 +125,98 @@ def refused(setup, done, complaint):
     assert KEY not in done.stdout + done.stderr
 
 
-def test_refuses_without_a_verify_result(setup):
+FORCE_HINT = " Run replay --force to send anyway.\n"
+NOT_RUN = "verify has not been run on this recording"
+FAILED = "verify failed on this recording (FAIL in T3.2, T3.3)"
+OUT_OF_DATE = "verify is out of date: it judged another extract/index.json than the one present"
+
+
+def not_verified(setup, done, why, hint=FORCE_HINT):
+    """Refused because of verify: one line, which names the way out."""
+    assert done.returncode == 2 and done.stdout == "" and done.stderr == f"cannot replay: {why}.{hint}", done.stderr
+    assert setup.server.requests == []
+    assert not (setup.run / "replay_verbatim").exists() and not (setup.run / "replay_autonomous").exists()
+
+
+def no_verify(setup):
     (setup.run / "verify.json").unlink()
-    for record in (1, "all"):
-        refused(setup, setup.send(record), "verify.json not found: run tools/verify first")
-    (setup.run / "verify.json").write_text("{not json")
-    refused(setup, setup.send(1), "verify.json is not readable: run tools/verify again")
+    return NOT_RUN, {"state": "missing"}
 
 
-def test_refuses_when_verify_has_a_fail(setup):
-    def fail_t3(result):
-        (row,) = [check for check in result["checks"] if check["id"] == "T3.2"]
-        row["status"] = "FAIL"
-
-    setup.edit_json("verify.json", fail_t3)
-    for record in (1, 2, "all"):
-        refused(setup, setup.send(record), "verify did not pass on this recording: FAIL in T3.2")
+def failed_verify(setup):
+    setup.edit_json("verify.json", lambda result: [check.update(status="FAIL") for check in result["checks"]
+                                                   if check["id"] in ("T3.2", "T3.3")])
+    return FAILED, {"state": "failed", "failed_rows": ["T3.2", "T3.3"]}
 
 
-def test_refuses_when_verify_judged_another_index(setup):
+def other_index(setup):
     # the index was rewritten after verify ran: same content, other bytes
     path = setup.run / "extract" / "index.json"
     path.write_text(json.dumps(json.loads(path.read_text())))
-    refused(setup, setup.send(1), "verify judged another extract/index.json than the one present")
+    return OUT_OF_DATE, {"state": "out of date"}
 
 
-def test_refuses_a_verify_result_that_names_no_index(setup):
+def no_index_named(setup):
     """A verify.json written before task 010."""
     setup.edit_json("verify.json", lambda result: result.pop("index_sha256"))
-    refused(setup, setup.send(1), "verify judged another extract/index.json than the one present")
+    return OUT_OF_DATE, {"state": "out of date"}
+
+
+UNVERIFIED = [no_verify, failed_verify, other_index, no_index_named]
+
+
+@pytest.mark.parametrize("spoil", UNVERIFIED)
+def test_refuses_without_a_passed_verify_and_names_the_way_out(setup, spoil):
+    why, _ = spoil(setup)
+    for record in (1, 2, "all"):
+        not_verified(setup, setup.send(record), why)
+
+
+def test_refuses_an_unreadable_verify_result_with_force_too(setup):
+    (setup.run / "verify.json").write_text("{not json")
+    for extra in ((), ("--force",)):
+        not_verified(setup, setup.send(1, None, *extra),
+                     f"{setup.run / 'verify.json'} is not readable: run tools/verify again", hint="\n")
+
+
+# ---- --force: the verify gate overridden, and nothing else --------------------------------
+
+@pytest.mark.parametrize("spoil", UNVERIFIED)
+def test_force_sends_although_verify_did_not_pass_and_marks_the_attempt(setup, spoil):
+    why, state = spoil(setup)
+    done = setup.send(3, None, "--force")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert setup.server.requests[0]["body"] == setup.recorded[2]
+    lines = done.stdout.splitlines()
+    assert lines[0] == f"created dir {setup.run / 'replay_verbatim'}"
+    assert lines[1] == f"forced: {why}; what is sent is stored as forced and is no evidence"
+    assert lines[2].startswith("sending 1 recorded request(s) as they are, ")
+    _, meta = setup.attempt(3, 1)
+    assert meta["forced"] is True and meta["verify"] == state
+
+
+def test_force_changes_nothing_where_verify_passed(setup):
+    done = setup.send(1, None, "--force")
+    assert done.returncode == 0 and done.stdout == one(setup, "record 1 attempt 1 (create): status 200\n")
+    _, meta = setup.attempt(1, 1)
+    assert meta["forced"] is False and meta["verify"] == {"state": "passed"}
+
+
+def test_force_overrides_the_verify_gate_only(setup):
+    no_verify(setup)
+    index = json.loads((setup.run / "extract" / "index.json").read_text())
+    body = setup.run / "extract" / index["inference"][0]["files"]["request"]
+    original = body.read_bytes()
+    body.write_bytes(original.replace(b"prompt 1", b"prompt X"))
+    refused(setup, setup.send(1, None, "--force"),
+            f"record 1: extract/{body.name} does not match the sha256 in index.json")
+    body.write_bytes(original)
+    setup.edit_json("manifest.json", lambda m: m.update(error="run is invalid: step 2 exit code 1"))
+    refused(setup, setup.send(1, None, "--force"), "the manifest records an error, the run is not valid")
+    setup.edit_json("manifest.json", lambda m: m.update(error=None))
+    refused(setup, setup.send(4, None, "--force"), "no record 4; the run has 3 inference record(s)")
+    setup.edit_json("extract/index.json", lambda index: index.update(format_version=4))
+    refused(setup, setup.send(1, None, "--force"), "has format_version 4, this tool reads 3")
 
 
 def test_refuses_a_body_file_that_is_not_the_one_in_the_index(setup):
@@ -167,10 +231,11 @@ def test_refuses_a_body_file_that_is_not_the_one_in_the_index(setup):
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (3, "has format_version 3, this tool reads 2\n"),
-    ("2", "has format_version '2', this tool reads 2\n"),
-    (1, "has format_version 1, this tool reads 2: run tools/extract again"),
-    (None, "has format_version None, this tool reads 2: run tools/extract again"),
+    (4, "has format_version 4, this tool reads 3\n"),
+    ("3", "has format_version '3', this tool reads 3\n"),
+    (2, "has format_version 2, this tool reads 3: run tools/extract again"),
+    (1, "has format_version 1, this tool reads 3: run tools/extract again"),
+    (None, "has format_version None, this tool reads 3: run tools/extract again"),
 ])
 def test_refuses_an_index_of_another_format(setup, version, complaint):
     def change(index):

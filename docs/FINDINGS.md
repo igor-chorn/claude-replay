@@ -1405,3 +1405,92 @@ logs/20261130T130734Z-A1-A5. "Request k / response k" is the inference call of s
   cache creation 7,966, cache read 197,948, output 1,429; cost by the CLI's count 0.0224,
   0.0322, 0.0392, 0.0458 and 0.0541 USD for the five steps, 0.1936 USD in all.
 - Affects: budget
+
+## F-099 — Rule R1 applies in three pairs of one recording, the sonnet recording of category C; with it that recording passes `verify`, and the builder gives back 85 of 85 recorded requests
+- Observed: 2026-12-04, offline, on all 21 recordings on disk (extract format 3)
+- Evidence: logs/20261204T105446Z-C1-C5/verify.json rows T2.4, T2.6, T2.8; verify.json of the other 20 recordings; the builder fed with the recorded answers and ids on each recording
+- Detail: R1 (a `tool_result` block sent with `cache_control` stands in the history of a
+  later `create` request without it) is counted once in each of the three `continue` ->
+  `create` pairs of steps 2->3, 3->4 and 4->5 of the sonnet recording: `R1 x1, R2 x1, R3
+  x1, R4 x1`. The recording now passes all 27 rows. In the other 20 recordings R1 is
+  counted nowhere, and every row and every rule count is what it was (the T1 row names
+  the new index, nothing else differs): there the cache marker is always on a
+  system-role message or on a prompt. The fourth marked `tool_result` block of the
+  sonnet recording, that of record 10, is never sent again. The offline check of F-080,
+  with the same rule in the builder: 85 of 85 recorded requests come back byte for byte
+  (75 as before, and the 10 of the sonnet recording).
+- Affects: T2 (R1), replay (the autonomous builder)
+
+## F-100 — Category C on sonnet as an autonomous session: 10 of 10 requests accepted, all five steps follow, the rule of F-083 holds in 9 of 9
+- Observed: 2026-12-04, replay with the API key (`--autonomous`), recording `claude-sonnet-5-5` (confirm), auth kind api_key
+- Evidence: logs/20261204T105446Z-C1-C5/replay_autonomous/01; compare_replay.json rows S1.1, S2.1, S3.*, SC
+- Detail: one session, 43 min after the recording: 5 `create` and 5 `continue` requests,
+  each status 200 with a complete stream, no `anthropic-thinking-prefix-mismatch`
+  header; before sending, no recorded id and no recorded answer in any body. First
+  request 19,084 input tokens, as recorded (2 / 5,558 / 13,524 in both). Later requests,
+  replay total against recorded total: +0, +44, +44, +58, +58, +62, +65, +67, +51, each
+  the difference in summed output tokens of the answers before it: 9 of 9, the five
+  `continue` requests and the four later `create` requests alike. S1, S2, SC PASS (10 of
+  10 places), S3 PASS x5, S4 SKIP (one session). Every step follows: `Bash` where the
+  recording called `Bash`, text where it ended; no divergence, no step ended early.
+  Tool input identical to the recorded one in 3 of 5 calls (steps 1–3; similarity of
+  the other two 0.81 and 0.83). The `continue` bodies have the recorded length to the
+  byte (2,560, 1,330, 1,084, 1,204, 1,238), with the cache marker on the `tool_result`
+  block as recorded. No answer has a thinking block. Against haiku (F-084): there all
+  three sessions on the key recording called `Bash` once more somewhere and 0 of 9
+  inputs were identical; here one session ran through.
+- Affects: S1–S4, SC, category gate (`confirm` item of C)
+
+## F-101 — Verbatim replay of later `create` records on sonnet: accepted with the recorded input total; the recorded tool in 5 of 5, the recorded input in 3 of 5
+- Observed: 2026-12-04, replay with the API key (`--verbatim --all`), recording `claude-sonnet-5-5` (confirm), 43 min old
+- Evidence: logs/20261204T105446Z-C1-C5/replay_verbatim/{001,003,005,007,009}/01; compare_replay.json rows D1, D2
+- Detail: records 1, 3, 5, 7 and 9, byte for byte as recorded; the later ones carry 2, 4, 6
+  and 8 recorded assistant messages, no thinking signature (the recording has none) and
+  3–6 server-made ids. D1 PASS in 5 of 5; D2 PASS in 5 of 5: 19,084, 20,131, 20,743,
+  20,978 and 21,267 input tokens, as recorded. Decision: `tool_use` with `Bash` in 5 of
+  5; input identical to the recorded one in 3 of 5 (records 1, 3, 9), similarity of the
+  other two 0.95 and 0.86. Cache creation / read: 0 / 19,082 (warm from the session a
+  minute before), 385 / 19,744, 610 / 20,129, 235 / 20,739, 289 / 20,974. D3 and D4 SKIP
+  (one attempt each).
+- Affects: D1, D2, D3 (verbatim rows; not counted for the gate)
+
+## F-102 — A recorded `continue` request is never accepted verbatim: 400 "already been continued" seconds after the recording, 404 "no thread state" from 10 minutes on
+- Observed: 2026-12-04, replay with the API key (`--verbatim`), auth kind api_key, models `claude-haiku-5-5` and `claude-sonnet-5-5`
+- Evidence: logs/20261204T113912Z-C4/replay_verbatim/{002,003,004}/{01,02}, logs/20261204T105446Z-C1-C5/replay_verbatim/{002,004,006,008,010}/01, and the five attempts of F-096; compare_replay.json rows D1c
+- Detail: 16 attempts on 13 `continue` records, each byte for byte as recorded; none
+  accepted. By age of the recorded request when the attempt left:
+  7, 9 and 10 s (new recording C4 on haiku, 3 records): HTTP 400, error type
+  `invalid_request_error`, message, verbatim: "The requested `previous_message_id` has
+  already been continued. Each response `id` may be continued at most once; continue
+  from the Thread's most recent response `id`." (body 333 bytes).
+  640, 643 and 643 s, that is 10 min 40 s (the same 3 records once more): HTTP 404,
+  `not_found_error`, "No thread state was found for the requested
+  `previous_message_id`. Replay the full conversation with `thread: {"type":
+  "create"}` to start a new Thread." (308 bytes).
+  43 min (sonnet recording, 5 records): the same 404. 23 h 46 min (haiku, 5 records,
+  F-096): the same 404.
+  Both answers have the keys `type`, `error` (`type`, `message`, `details`) and
+  `request_id`. So the server stops holding the thread state between 10 s and 10 min
+  40 s after the request; and while it holds it, a recorded `continue` request is
+  refused all the same, because the response it names was continued once already, by
+  that very request in the recorded session. That holds for the last `continue` record
+  of a step too. With no acceptance there is no input total, no decision and no cache
+  reading to set against the recording. The first record of the new recording, sent
+  10 s after it was made: status 200, 18,993 input tokens as recorded, cache 0 written
+  and 18,991 read. A session's own `continue` request, which names the session's own
+  last response, is accepted: 22 of 22 on haiku (F-087), 5 of 5 on sonnet (F-100).
+- Affects: D1c (a `continue` record cannot be looked at on its own at any age), replay (only the autonomous way sends a `continue` request that is accepted)
+
+## F-103 — Task 017: 27 replay requests and one recording; tokens and the CLI's cost
+- Observed: 2026-12-04, API key
+- Evidence: usage in logs/20261204T105446Z-C1-C5/replay_autonomous and replay_verbatim, logs/20261204T113912Z-C4/replay_verbatim, extract/*.response.message.json and steps/*/stdout.jsonl of the new recording
+- Detail: replay requests: 10 in one session on sonnet (all accepted; input 26, cache
+  creation 8,017, cache read 198,346, output 1,531); 10 verbatim on sonnet (5 accepted:
+  input 16, cache creation 1,519, cache read 100,668, output 573; 5 rejected, no
+  usage); 7 verbatim on the new haiku recording (1 accepted: input 2, cache creation 0,
+  cache read 18,991, output 315; 6 rejected). No 429, no 529, no repeat. The new
+  recording, C4 on haiku with the key, one step of four requests (one `create`, three
+  `continue`), three `Bash` calls, a thinking block in each of the four answers: input
+  8, cache creation 7,438, cache read 72,500, output 1,375; cost by the CLI's count
+  0.0023 USD. `verify`: 9 rows, all PASS.
+- Affects: budget

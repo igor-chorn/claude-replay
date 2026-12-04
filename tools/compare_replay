@@ -9,9 +9,11 @@ replay_autonomous/ and the attempts that tools/replay --verbatim stored under
 replay_verbatim/ (and what earlier versions stored under session/ and
 replay/). It never opens the dump and sends nothing. Like tools/replay it
 refuses an extract that tools/verify has not passed: verify.json must have no
-FAIL and name the index.json present. Its first line says where the result
-goes (created file or updated file logs/<run-id>/compare_replay.json), the
-second how many rows there are and how many failed, then the rows.
+FAIL and name the index.json present. The refusal is one line that names the
+way out, --force; a result made with --force says so in its second line, and
+every row of it is marked as forced. Its first line says where the result
+goes (created file or updated file logs/<run-id>/compare_replay.json), then
+how many rows there are and how many failed, then the rows.
 
 Rows for sessions (--autonomous: a run replayed as a session of its own):
 S1.<session>  every request of the session was accepted
@@ -33,9 +35,14 @@ record, which names a message of the recorded session: D1c, D2c, D3c and Kc,
 read the same way, counted apart; there is no D4c. Adapted attempts (a recording
 made under the subscription, sent with --adapt) get rows of their own, D1a,
 D2a, D3a, D4a, Ka and D1ca, D2ca, D3ca, and are never counted together with
-strict ones: they are no evidence for the strict claim. The counts line keeps
-sessions, adapted sessions, strict attempts, adapted attempts, continue
-attempts and adapted continue attempts apart. Exit code 1 if any row is FAIL.
+strict ones: they are no evidence for the strict claim. Sessions and attempts
+that tools/replay sent with --force get rows of their own as well, with an
+"f" at the end of the check name (S1f, D1f, D1cf, D1af, ...): they are no
+evidence at all. The counts line keeps sessions, adapted sessions, strict
+attempts, adapted attempts, continue attempts, adapted continue attempts and
+forced rows apart; a forced row is counted as forced only. D3 is decided by
+the stop reason, the block types and the names of the tools called; the tool
+input is compared and counted in the reason. Exit code 1 if any row is FAIL.
 Reasons hold counts, names and hashes only, never recorded text;
 compare_replay.json adds the numbers behind the rows.
 """
@@ -52,12 +59,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import session as sessions  # noqa: E402
 from announce import announce  # noqa: E402
 from extracted import (  # noqa: E402
-    AUTONOMOUS_DIRS, VERBATIM_DIRS, ExtractError, load_index, load_manifest, read_extract_file, verify_problem,
+    AUTONOMOUS_DIRS, FORCEABLE, VERBATIM_DIRS, ExtractError, load_index, load_manifest, not_verified,
+    read_extract_file, verify_state, verify_text,
 )
 from streams import SAYS_NOTHING, analyse_response, api_error, message_text, sha256  # noqa: E402
 
 INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted")
+COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted", "forced")
 # The API accepts a request whose text before an echoed thinking block was changed, and says so here (F-053).
 PREFIX_MISMATCH = "anthropic-thinking-prefix-mismatch"
 D3_MIN_ATTEMPTS = 2
@@ -81,6 +89,7 @@ def load_attempts(run_dir: Path) -> tuple[list[dict], list[str]]:
             changes = meta.get("adaptation_changes") or []
             entry = {"record": meta["record"], "attempt": meta["attempt"], "mutation": meta["mutation"],
                      "adaptation": meta.get("adaptation"), "adaptation_steps": [change["step"] for change in changes],
+                     "forced": bool(meta.get("forced")), "verify": meta.get("verify"),
                      "body_sha256": meta["request"]["body_sha256"], "status": None, "analysis": None,
                      "errors": [], "transport_error": meta.get("error"),
                      "age": meta.get("recording_age_seconds"), "header_names": set()}
@@ -122,7 +131,8 @@ def load_sessions(run_dir: Path) -> tuple[list[dict], list[str]]:
         try:
             summary = json.loads(path.read_text())
             one = {"session": summary["session"], "mutation": summary["mutation"],
-                   "adaptation": summary.get("adaptation"), "summary": summary, "requests": []}
+                   "adaptation": summary.get("adaptation"), "forced": bool(summary.get("forced")),
+                   "verify": summary.get("verify"), "summary": summary, "requests": []}
         except (ValueError, KeyError, TypeError):
             problems.append(f"{where}: session.json is not readable")
             continue
@@ -217,6 +227,15 @@ def adapted_text(attempt: dict) -> str:
     return f"; adapted: {attempt['adaptation']} ({', '.join(attempt['adaptation_steps']) or 'no step stored'})"
 
 
+def forced_text(sent: dict) -> str:
+    """For an attempt or a session that tools/replay sent with --force: that it is forced, and why."""
+    if not sent.get("forced"):
+        return ""
+    state = sent.get("verify")
+    why = verify_text(state) if isinstance(state, dict) and state.get("state") in FORCEABLE else "state of verify not stored"
+    return f"; forced, no evidence: sent although {why}"
+
+
 def check_d1(original: dict, attempt: dict) -> tuple[str, str]:
     """Sufficient: the API accepted the replayed request and answered with a complete stream."""
     if says_nothing(attempt):
@@ -247,40 +266,51 @@ def check_d2(original: dict, replayed: dict) -> tuple[str, str]:
 
 
 def decision(message: dict) -> dict:
+    """What decides D3: the stop reason, the block types apart from thinking, the tools called in order."""
     return {"stop_reason": message["stop_reason"],
             "block_types": sorted({b.get("type") for b in message["content"]} - {"thinking"}),
-            "tool_calls": [(b.get("name"), b.get("input")) for b in message["content"] if b.get("type") == "tool_use"]}
+            "tool_names": [b.get("name") for b in message["content"] if b.get("type") == "tool_use"]}
 
 
-def decision_text(found: dict, recorded: dict | None = None) -> str:
-    names = [name for name, _ in found["tool_calls"]]
-    calls = f"tool {', '.join(map(str, names))}" if names else "no tool call"
-    if recorded is not None and names and names == [name for name, _ in recorded["tool_calls"]] \
-            and found["tool_calls"] != recorded["tool_calls"]:
-        calls += " with other input"
+def tool_inputs(message: dict) -> list:
+    return [b.get("input") for b in message["content"] if b.get("type") == "tool_use"]
+
+
+def decision_text(found: dict) -> str:
+    calls = f"tool {', '.join(map(str, found['tool_names']))}" if found["tool_names"] else "no tool call"
     return f"stop_reason {found['stop_reason']}, block types {found['block_types']}, {calls}"
 
 
 def check_d3(original: dict, replays: list[tuple[int, dict]]) -> tuple[str, str, list[dict]]:
     """Sufficient: more than half of the complete replays decide as recorded (stop reason, block
-    types apart from thinking, tool calls). `replays` holds (attempt number, message)."""
+    types apart from thinking, names of the tools called in order). The tool input is compared and
+    counted, and does not decide. `replays` holds (attempt number, message)."""
     recorded = decision(original)
 
     def thinking(message):
         return any(b.get("type") == "thinking" for b in message["content"])
 
+    def same_input(message):
+        """Whether a replay that calls the recorded tools gives them the recorded input; None if it does not call them."""
+        if not recorded["tool_names"] or decision(message)["tool_names"] != recorded["tool_names"]:
+            return None
+        return tool_inputs(message) == tool_inputs(original)
+
     details = [{"attempt": number, "same_decision": decision(message) == recorded,
                 "stop_reason": message["stop_reason"], "block_types": decision(message)["block_types"],
-                "tool_names": [name for name, _ in decision(message)["tool_calls"]],
+                "tool_names": decision(message)["tool_names"], "identical_input": same_input(message),
                 "thinking_block": thinking(message), "text_characters": len(message_text(message))}
                for number, message in replays]
     if len(replays) < D3_MIN_ATTEMPTS:
         return "SKIP", f"{len(replays)} complete attempt(s), {D3_MIN_ATTEMPTS} needed", details
     same = sum(detail["same_decision"] for detail in details)
-    deviating = "; ".join(f"attempt {number} deviates: {decision_text(decision(message), recorded)}"
+    deviating = "; ".join(f"attempt {number} deviates: {decision_text(decision(message))}"
                           for number, message in replays if decision(message) != recorded)
+    calling = [detail for detail in details if detail["identical_input"] is not None]
+    inputs = (f"; tool input identical to the recorded one in {sum(d['identical_input'] for d in calling)} of "
+              f"{len(calling)} attempt(s) that call the recorded tools" if recorded["tool_names"] else "")
     reason = (f"{same} of {len(replays)} complete attempts reproduce the recorded decision "
-              f"({decision_text(recorded)})" + (f"; {deviating}" if deviating else "")
+              f"({decision_text(recorded)})" + (f"; {deviating}" if deviating else "") + inputs
               + f"; thinking block: original {'yes' if thinking(original) else 'no'}, replays "
               + ", ".join(f"{number}: {'yes' if thinking(message) else 'no'}" for number, message in replays))
     return ("PASS" if 2 * same > len(replays) else "FAIL"), reason, details
@@ -363,7 +393,8 @@ def check_k(original: dict, attempt: dict, undamaged: str = "the recorded reques
 
 def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str]) -> list[dict]:
     """The rows. Strict and adapted attempts of a record are judged apart, under ids with and without
-    "a"; the attempts of a continue record under ids with "c", and without a D4 row."""
+    "a"; the attempts of a continue record under ids with "c", and without a D4 row; attempts sent
+    with --force apart from all others, under ids with "f"."""
     entries = {entry["record"]: entry for entry in index["inference"]}
     rows = [{"id": f"replay.{n}", "status": "FAIL", "reason": problem, "record": None, "attempt": None,
              "adapted": False} for n, problem in enumerate(problems, start=1)]
@@ -372,19 +403,22 @@ def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str
         rows.append({"id": f"{check_id}.{attempt['record']}.{attempt['attempt']}", "status": result[0],
                      "reason": result[1], "record": attempt["record"], "attempt": attempt["attempt"],
                      "mutation": attempt["mutation"], "adapted": bool(attempt["adaptation"]),
+                     "forced": attempt["forced"],
                      "adaptation": attempt["adaptation"], "recording_age_seconds": attempt["age"],
                      "of_continue": entries.get(attempt["record"], {}).get("kind") == "continue"})
 
-    def record_row(check_id, number, adapted, result):
+    def record_row(check_id, number, adapted, forced, result):
         rows.append({"id": f"{check_id}.{number}", "status": result[0], "reason": result[1], "record": number,
-                     "attempt": None, "mutation": None, "adapted": adapted, "details": result[2],
+                     "attempt": None, "mutation": None, "adapted": adapted, "forced": forced, "details": result[2],
                      "of_continue": entries.get(number, {}).get("kind") == "continue"})
 
     for number in sorted({attempt["record"] for attempt in attempts}):
         original, why = load_original(run_dir, entries.get(number), number)
         is_continue = entries.get(number, {}).get("kind") == "continue"
-        for adapted, a in ((False, "c" * is_continue), (True, "c" * is_continue + "a")):
-            mine = [x for x in attempts if x["record"] == number and bool(x["adaptation"]) == adapted]
+        for adapted, forced in itertools.product((False, True), repeat=2):
+            a = "c" * is_continue + "a" * adapted + "f" * forced
+            mine = [x for x in attempts if x["record"] == number and bool(x["adaptation"]) == adapted
+                    and x["forced"] == forced]
             if original is None:
                 for attempt in mine:
                     row(f"K{a}.{attempt['mutation']}" if attempt["mutation"] else f"D1{a}", attempt, ("FAIL", why))
@@ -392,7 +426,8 @@ def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str
             complete = []
             for attempt in (x for x in mine if not x["mutation"]):
                 status, reason = check_d1(original, attempt)
-                row(f"D1{a}", attempt, (status, f"{reason}{adapted_text(attempt)}; {age_text(attempt)}"))
+                row(f"D1{a}", attempt, (status, f"{reason}{adapted_text(attempt)}{forced_text(attempt)}; "
+                                                f"{age_text(attempt)}"))
                 if status != "PASS":
                     row(f"D2{a}", attempt, ("SKIP", "no accepted, complete response (see D1)"))
                     continue
@@ -400,15 +435,15 @@ def compare(run_dir: Path, index: dict, attempts: list[dict], problems: list[str
                 complete.append((attempt["attempt"], replayed))
                 row(f"D2{a}", attempt, check_d2(original["message"], replayed))
             if any(not x["mutation"] for x in mine):
-                record_row(f"D3{a}", number, adapted, check_d3(original["message"], complete))
+                record_row(f"D3{a}", number, adapted, forced, check_d3(original["message"], complete))
                 if not is_continue:
-                    record_row(f"D4{a}", number, adapted, check_d4(original["message"], complete))
+                    record_row(f"D4{a}", number, adapted, forced, check_d4(original["message"], complete))
             for attempt in (x for x in mine if x["mutation"]):
                 status, reason = check_k(original, attempt)
                 if attempt["status"] is not None:
                     reason += f"; {mismatch_text(attempt)}"
                 row(f"K{a}.{attempt['mutation']}", attempt,
-                    (status, f"{reason}{adapted_text(attempt)}; {age_text(attempt)}"))
+                    (status, f"{reason}{adapted_text(attempt)}{forced_text(attempt)}; {age_text(attempt)}"))
     return rows
 
 
@@ -455,7 +490,8 @@ def check_s1(one: dict, outcomes: dict) -> tuple[str, str]:
             problems.append(f"{place_text(request)}: {'; '.join(found)}")
     steps = ", ".join(f"{step} {out['outcome']}" for step, out in outcomes.items())
     notes = (f"; {busy} request(s) answered with 429 or 529 left out" if busy else "") + f"; steps: {steps}" \
-        + (f"{adapted_text(requests[0])}; {age_text(requests[0])} at the first request" if requests else "")
+        + (f"{adapted_text(requests[0])}{forced_text(one)}; {age_text(requests[0])} at the first request"
+           if requests else forced_text(one))
     if problems:
         return "FAIL", "; ".join(problems) + notes
     if not judged:
@@ -587,10 +623,11 @@ def check_s3(step: int, sessions_outcomes: list[tuple[int, dict]]) -> tuple[str,
 
 
 def session_rows(run_dir: Path, index: dict, found: list[dict], problems: list[str]) -> list[dict]:
-    """The rows for the stored sessions. Strict and adapted sessions are judged apart."""
+    """The rows for the stored sessions. Strict and adapted sessions are judged apart, and sessions
+    sent with --force apart from all others (ids with "f")."""
     def row(row_id, status, reason, adapted, **more):
         return {"id": row_id, "status": status, "reason": reason, "record": None, "attempt": None,
-                "adapted": adapted, "of_session": True} | more
+                "adapted": adapted, "forced": False, "of_session": True} | more
 
     rows = [row(f"session.{n}", "FAIL", problem, False) for n, problem in enumerate(problems, start=1)]
     if not found:
@@ -600,8 +637,10 @@ def session_rows(run_dir: Path, index: dict, found: list[dict], problems: list[s
     except sessions.ScriptError as e:
         return rows + [row("session.script", "FAIL", f"the run cannot be read as a script: {e}", False)]
     places = {place["record"]: place for place in script["places"]}
-    for adapted, a in ((False, ""), (True, "a")):
-        mine = [one for one in found if bool(one["adaptation"]) == adapted]
+    for adapted, forced in itertools.product((False, True), repeat=2):
+        a = "a" * adapted + "f" * forced
+        group = len(rows)
+        mine = [one for one in found if bool(one["adaptation"]) == adapted and one["forced"] == forced]
         plain = [one for one in mine if not one["mutation"]]
         outcomes = {}
         for one in plain:
@@ -663,14 +702,20 @@ def session_rows(run_dir: Path, index: dict, found: list[dict], problems: list[s
             if request["status"] is not None:
                 reason += f"; {mismatch_text(request)}"
             rows.append(row(f"SK{a}.{one['session']}", status, f"mutation {one['mutation']}: {reason}"
-                            f"{adapted_text(request)}; {age_text(request)}", adapted, session=one["session"],
+                            f"{adapted_text(request)}{forced_text(one)}; {age_text(request)}", adapted,
+                            session=one["session"],
                             mutation=one["mutation"]))
+        for made in rows[group:]:
+            made["forced"] = forced
     return rows
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run_dir", type=Path)
+    ap.add_argument("--force", action="store_true",
+                    help="compare although verify has a FAIL, has not been run or is out of date; every row is "
+                         "then marked as forced and is no evidence")
     args = ap.parse_args(argv)
     run_dir = args.run_dir
     try:
@@ -679,9 +724,10 @@ def main(argv=None) -> int:
         print(f"compare_replay: {e}", file=sys.stderr)
         return 2
     # the original side of every comparison comes from this extract: it must be one that verify passed
-    untrusted = verify_problem(run_dir, index_sha256)
-    if untrusted:
-        print(f"compare_replay: refused: {untrusted}", file=sys.stderr)
+    state = verify_state(run_dir, index_sha256)
+    judged_forced = state["state"] != "passed"
+    if judged_forced and not (args.force and state["state"] in FORCEABLE):
+        print(not_verified(state, "compare_replay", "compare", "compare"), file=sys.stderr)
         return 2
     attempts, problems = load_attempts(run_dir)
     found, session_problems = load_sessions(run_dir)
@@ -690,18 +736,28 @@ def main(argv=None) -> int:
               f"{run_dir / VERBATIM_DIRS[0]}", file=sys.stderr)
         return 2
     rows = session_rows(run_dir, index, found, session_problems) + compare(run_dir, index, attempts, problems)
+    for r in rows:
+        # judged against an extract that verify does not stand behind: no row of this result is evidence
+        r["forced"] = bool(r.get("forced")) or judged_forced
 
     def summary(name):
-        of_session, of_continue = name.startswith("session"), name.startswith("continue")
-        mine = [r for r in rows if r.get("of_session", False) == of_session and r["adapted"] == name.endswith("adapted")
-                and (of_session or r.get("of_continue", False) == of_continue)]
+        if name == "forced":
+            mine = [r for r in rows if r["forced"]]
+        else:
+            of_session, of_continue = name.startswith("session"), name.startswith("continue")
+            mine = [r for r in rows if not r["forced"] and r.get("of_session", False) == of_session
+                    and r["adapted"] == name.endswith("adapted")
+                    and (of_session or r.get("of_continue", False) == of_continue)]
         return {"rows": len(mine), "failed": sum(r["status"] == "FAIL" for r in mine)}
 
     counts = {name: summary(name) for name in COUNTED}
     manifest = load_manifest(run_dir) or {}
     announce(run_dir / "compare_replay.json", "file")
+    if judged_forced:
+        print(f"forced: {verify_text(state)}; every row is marked as forced and is no evidence")
     (run_dir / "compare_replay.json").write_text(json.dumps(
-        {"run_id": manifest.get("run_id"), "index_sha256": index_sha256, **counts, "checks": rows}, indent=2) + "\n")
+        {"run_id": manifest.get("run_id"), "index_sha256": index_sha256, "judged_forced": judged_forced,
+         "verify": state, **counts, "checks": rows}, indent=2) + "\n")
     print("; ".join(f"{name.replace('_', ' ')}: {count['rows']} row(s), {count['failed']} FAIL"
                     for name, count in counts.items()))
     width = max(len(r["id"]) for r in rows)

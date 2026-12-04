@@ -18,7 +18,8 @@ from mitmproxy import io as mitm_io
 from mitmproxy.net import encoding
 
 from conversation import (  # noqa: F401
-    MISSING, R2_BLOCK_KEYS, parse_billing, r2_problem, rebuild_conversation, rebuild_edges, request_edges,
+    MISSING, R2_BLOCK_KEYS, parse_billing, r1_applies, r2_problem, rebuild_conversation, rebuild_edges,
+    request_edges,
 )
 from extracted import FORMAT_VERSION, REPLAYED_HEADERS, load_manifest  # noqa: F401
 from streams import (  # noqa: F401
@@ -391,7 +392,7 @@ def json_document(obj) -> bytes:
 
 
 def message_document(record: dict) -> bytes | None:
-    """The bytes of NNN.message.json: the assembled message and the hashes of what it came from."""
+    """The bytes of NNN.response.message.json: the assembled message and the hashes of what it came from."""
     if record["message"] is None:
         return None
     return json_document(record["message"] | {"flow": record["flow"], "derived_from": {
@@ -413,7 +414,7 @@ def index_entry(record: dict) -> dict:
         files["response_events"] = f"{stem}.response.events.jsonl"
     document = message_document(record)
     if document is not None:
-        files["message"] = f"{stem}.message.json"
+        files["message"] = f"{stem}.response.message.json"
     return {
         "flow": record["flow"],
         "flow_id": record["flow_obj"].id,
@@ -510,13 +511,15 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
     return [entry]
 
 
-# Rules R0 and R2-R7 of the allow-list in docs/PLAN.md. R2 is an equivalence.
+# Rules R0-R7 of the allow-list in docs/PLAN.md. R2 is an equivalence. R1 goes one way only: a
+# tool_result block loses its cache_control key when it comes back as history.
 # R0 and R3-R5 are checks: the value may change, but only to the value the log
 # predicts. R0 covers the first record of a chain, R3-R5 every following one.
 # R5, and the data_flow condition of R0, apply to a chain whose requests carry
 # data_flow (subscription login); a chain recorded with the API key has none (F-042).
 # R6 and R7 say what a whole request must be: R7 a create request, R6 a continue request.
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
+R1_PATH = re.compile(r"messages\[(\d+)\]\.content\[(\d+)\]\.cache_control")
 R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
 RULE_PATHS = {"R3": "system[0].text", "R4": "diagnostics.previous_message_id",
               "R5": "data_flow.previous_message_ids"}
@@ -840,6 +843,11 @@ def compare_pair(records: list[dict], position: int) -> dict:
         if "rule" in difference:
             continue
         difference["rule"] = None
+        r1 = R1_PATH.fullmatch(difference["path"])
+        if r1 and difference["kind"] == "removed" and int(r1[1]) < len(expected) and from_request[int(r1[1])] \
+                and r1_applies(expected[int(r1[1])]["content"][int(r1[2])], actual[int(r1[1])]["content"][int(r1[2])]):
+            difference["rule"] = "R1"
+            continue
         # R2 speaks of messages that a request carried, not of an assistant message assembled from a response
         r2 = R2_PATH.fullmatch(difference["path"])
         if r2 and int(r2[1]) < len(expected) and from_request[int(r2[1])] \

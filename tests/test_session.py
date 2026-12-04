@@ -8,7 +8,7 @@ import pytest
 
 from replay_setup import (  # noqa: F401
     BAD_REQUEST, BETA, KEY, LOOP, NEVER_PRINTED, ORIGINAL_TEXT, OWN_THINKING, RECORDED_CREDENTIAL, answer, api,
-    busy_reply, call, loop, oauth_loop, plain, replay, say, text_reply,
+    busy_reply, call, loop, marked_loop, oauth_loop, plain, replay, say, text_reply,
 )
 from synthetic import SESSION_ID, THINKING, billing_fields
 
@@ -178,6 +178,49 @@ def test_fed_with_the_recorded_answers_the_builder_rebuilds_every_recorded_reque
         own.record(n, place, body, tags, place["message"], f"req_test{n}")
     assert [(p["kind"], p["history"]) for p in script["places"]] == [
         ("create", 0), ("continue", 0), ("create", 6), ("continue", 0), ("continue", 0), ("create", 15)]
+
+
+def test_the_builder_follows_r1(marked_loop):
+    """A tool_result block that a continue request sent with the cache marker stands in the next
+    create request without it, in the recording and in what the builder puts together."""
+    setup = marked_loop
+    recorded = [json.loads(body) for body in setup.recorded]
+    assert [len(body["messages"]) for body in recorded if body["thread"]["type"] == "continue"] == [1, 1, 1]
+    assert all("cache_control" in body["messages"][0]["content"][-1]
+               for body in recorded if body["thread"]["type"] == "continue")
+    index, _ = load_index(setup.run)
+    script = session.load_script(setup.run, index)
+    own = session.Session(script)
+    own.session_id = SESSION_ID
+    own.prompt_ids = {place["prompt_id"]: place["prompt_id"] for place in script["places"]}
+    for n, place in enumerate(script["places"], start=1):
+        body, tags, _ = own.build(place)
+        assert session.serialise(body) == setup.recorded[n - 1]
+        own.follow(place, place["message"])
+        own.record(n, place, body, tags, place["message"], f"req_test{n}")
+
+    done = setup.session(answers(*FOLLOWING))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert outcomes(setup) == ["follows"] * 3
+    sent = setup.sent()
+    results = [block for body in sent if body["thread"]["type"] == "continue" for block in body["messages"][0]["content"]]
+    assert [("cache_control" in block) for block in results] == [True, False, True, True]
+    in_history = [block for message in sent[5]["messages"] if isinstance(message["content"], list)
+                  for block in message["content"] if block.get("type") == "tool_result"]
+    assert len(in_history) == 4 and not any("cache_control" in block for block in in_history)
+    assert {block["tool_use_id"] for block in in_history} == {f"toolu_own{n}" for n in (1, 2, 3, 4)}
+
+
+def test_a_marker_that_stays_on_a_tool_result_block_in_history_is_no_script(marked_loop):
+    """R1 goes one way: the builder reads only a recording that verify would pass."""
+    index, _ = load_index(marked_loop.run)
+    script = session.load_script(marked_loop.run, index)
+    later, earlier = script["places"][2], script["places"][1]
+    with_marker = earlier["request"]["messages"][0]
+    without = later["request"]["messages"][3]
+    assert session.same_message(with_marker, without) and not session.same_message(without, with_marker)
+    other_key = {"role": "user", "content": [block | {"citations": 1} for block in without["content"]]}
+    assert not session.same_message(other_key, without)
 
 
 # ---- a run with a tool loop --------------------------------------------------------
@@ -389,8 +432,33 @@ def test_autonomous_goes_with_neither_record_nor_all_nor_verbatim(plain):
 def test_no_session_without_a_passed_verify(plain):
     (plain.run / "verify.json").unlink()
     done = plain.session([])
-    assert done.returncode == 2 and "run tools/verify first" in done.stderr and plain.server.requests == []
+    assert done.returncode == 2 and plain.server.requests == []
+    assert done.stderr == ("cannot replay: verify has not been run on this recording. Run replay --force to send "
+                           "anyway.\n")
     assert not (plain.run / "replay_autonomous").exists() and done.stdout == ""
+
+
+def test_force_sends_a_session_although_verify_did_not_pass_and_marks_it(plain):
+    plain.edit_json("verify.json", lambda result: [check.update(status="FAIL") for check in result["checks"]
+                                                   if check["id"] == "T2.1"])
+    done = plain.session(answers((say("Own one."),), (say("Own two."),), (say("Own three."),)), "--force")
+    assert done.returncode == 0 and len(plain.server.requests) == 3
+    assert done.stdout.splitlines()[:2] == [
+        f"created dir {plain.run / 'replay_autonomous'}",
+        "forced: verify failed on this recording (FAIL in T2.1); what is sent is stored as forced and is no evidence"]
+    state = {"state": "failed", "failed_rows": ["T2.1"]}
+    summary = plain.session_json()
+    assert summary["forced"] is True and summary["verify"] == state
+    assert all(plain.request_json(1, n)[1]["forced"] is True and plain.request_json(1, n)[1]["verify"] == state
+               for n in (1, 2, 3))
+    # the check before sending is not what --force overrides: nothing recorded left with it either
+    assert all(plain.request_json(1, n)[1]["check"]["problems"] == [] for n in (1, 2, 3))
+
+
+def test_without_force_a_session_stores_that_it_is_not_forced(plain):
+    plain.session(answers((say("Own one."),), (say("Own two."),), (say("Own three."),)))
+    assert plain.session_json()["forced"] is False and plain.session_json()["verify"] == {"state": "passed"}
+    assert plain.request_json(1, 2)[1]["forced"] is False
 
 
 def test_a_changed_request_file_is_refused(plain):
@@ -523,7 +591,11 @@ def test_an_own_answer_that_says_what_the_recording_said_is_the_sessions_own(pla
     (lambda body, recorded: body["messages"].__setitem__(2, recorded["messages"][2]),
      "1 assistant message(s) that are not answers of this session"),
 ])
-def test_a_body_that_fails_the_check_is_stored_and_not_sent(plain, monkeypatch, capsys, plant, problem):
+@pytest.mark.parametrize("force", [(), ("--force",)])
+def test_a_body_that_fails_the_check_is_stored_and_not_sent(plain, monkeypatch, capsys, plant, problem, force):
+    """With --force too: the check before sending is not the verify gate."""
+    if force:
+        (plain.run / "verify.json").unlink()
     build = session.Session.build
 
     def leaky(self, place):
@@ -535,7 +607,7 @@ def test_a_body_that_fails_the_check_is_stored_and_not_sent(plain, monkeypatch, 
     monkeypatch.setattr(session.Session, "build", leaky)
     plain.server.reply, plain.server.replies = None, answers((say("Own one."),), (say("Own two."),))
     code = replay.main([str(plain.run), "--autonomous", "--key-file", str(plain.key_file), "--base-url", plain.base,
-                        "--attempts", "2"])
+                        "--attempts", "2", *force])
     assert code == 3 and len(plain.server.requests) == 1  # the leaking body never left; no second session
     out = capsys.readouterr().out
     assert f"session 1 request 2 (step 2, record 2, create): NOT SENT, the body failed the check against the " \

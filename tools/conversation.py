@@ -1,6 +1,6 @@
 """How Claude Code puts a conversation together from the requests and responses before it.
 
-Rules R2 and R7 of docs/PLAN.md as code, shared by the two sides that need them: tools/verify
+Rules R1, R2 and R7 of docs/PLAN.md as code, shared by the two sides that need them: tools/verify
 checks a recorded create request against the conversation rebuilt from the log, and
 tools/replay --autonomous builds its own create requests the same way from its own requests and
 responses. Nothing here reads the dump or imports mitmproxy.
@@ -27,6 +27,14 @@ def parse_billing(text) -> dict | None:
             return None
         fields[name] = value
     return fields
+
+
+def r1_applies(before, after) -> bool:
+    """R1: `before` is a tool_result block that was sent with a cache_control key, `after` the same
+    block as a later create request holds it in its history: without that key, otherwise equal."""
+    return (isinstance(before, dict) and isinstance(after, dict) and before.get("type") == "tool_result"
+            and "cache_control" in before and "cache_control" not in after
+            and {key: value for key, value in before.items() if key != "cache_control"} == after)
 
 
 def r2_problem(before, after) -> str | None:

@@ -369,3 +369,86 @@ def test_t4_sees_a_tool_result_changed_in_a_continue_request(tmp_path):
     rows, out = verify(run)
     assert failing(rows) == {"T4.2"}
     assert "1 tool result(s) differ in content from the CLI user event" in row(out, "T4.2")
+
+
+# ---- R1: a tool_result block loses its cache marker when it comes back as history ----------
+
+MARKER = {"type": "ephemeral"}
+
+
+def marked_results(run, flow_index, block=-1, key="cache_control", value=MARKER):
+    """Give a tool_result block of a continue request a key, as Claude Code sends the cache marker
+    on the last block of a request that ends with tool results (F-092)."""
+    change_request(run, flow_index, lambda body: body["messages"][0]["content"][block].update({key: value}))
+
+
+def row_and_differences(out, row_id):
+    """The line of a row and the lines of its uncovered differences, which follow it."""
+    lines = out.splitlines()
+    at = lines.index(row(out, row_id))
+    rest = [line for line in lines[at + 1:]]
+    return "\n".join([lines[at], *rest[:next((i for i, line in enumerate(rest) if not line.startswith(" ")), len(rest))]])
+
+
+def test_r1_covers_a_cache_marker_that_a_tool_result_block_had_when_it_was_sent(tmp_path):
+    run = loop_run(tmp_path)
+    marked_results(run, 1)   # results(1, 2): the marker on the second block
+    marked_results(run, 2)   # results(3)
+    marked_results(run, 4)   # results(4), step 2
+    rows, out = verify(run)
+    assert rows == ALL_PASS
+    # the create request of step 2 holds both blocks of step 1 without the marker, that of step 3 all three
+    assert "rules applied: R1 x2, R3 x1, R4 x1, R5 x1, R7 x1" in row(out, "T2.3")
+    assert "rules applied: R1 x1, R3 x1, R4 x1, R5 x1, R7 x1" in row(out, "T2.5")
+    assert "R1" not in row(out, "T2.1") and "R1" not in row(out, "T2.2") and "R1" not in row(out, "T2.4")
+
+
+def test_without_a_marker_r1_is_not_counted(tmp_path):
+    rows, out = verify(loop_run(tmp_path))
+    assert rows == ALL_PASS and "R1" not in out
+
+
+@pytest.mark.parametrize("change, path", [
+    # a marker that appears where none was sent
+    (lambda body: body["messages"][3]["content"][0].update(cache_control=MARKER),
+     "messages[3].content[0].cache_control: added"),
+    # the marker stays, with another value
+    (lambda body: body["messages"][6]["content"][0].update(cache_control={"type": "ephemeral", "ttl": "1h"}),
+     "messages[6].content[0].cache_control.ttl: added"),
+])
+def test_r1_goes_one_way_only(tmp_path, change, path):
+    run = loop_run(tmp_path)
+    marked_results(run, 2)
+    change_request(run, 3, change)
+    rows, out = verify(run)
+    found = row_and_differences(out, "T2.3")
+    assert "T2.3" in failing(rows) and "1 difference(s) not covered by a rule" in found
+    assert f"{path}, " in found and found.endswith("[no rule]")
+
+
+def test_r1_covers_no_other_key(tmp_path):
+    run = loop_run(tmp_path)
+    marked_results(run, 2, key="citations", value={"enabled": True})
+    rows, out = verify(run)
+    assert failing(rows) == {"T2.3"}
+    assert "messages[6].content[0].citations: removed" in out and "R1" not in row(out, "T2.3")
+
+
+def test_r1_covers_no_other_kind_of_block(tmp_path):
+    """A marker on one of two text blocks of a prompt is not R2 (one block only) and not R1."""
+    records = [dict(record) for record in LOOP]
+    records[0] = records[0] | {"new": [{"role": "user", "content": [text("first prompt"), text("more of it")]}, note()]}
+    run = chain_run(tmp_path, records, threads=True)
+    change_request(run, 0, lambda body: body["messages"][0]["content"][1].update(cache_control=MARKER))
+    rows, out = verify(run)
+    assert failing(rows) == {"T2.3"}
+    assert "messages[0].content[1].cache_control: removed" in out and "R1" not in row(out, "T2.3")
+
+
+def test_r1_needs_the_block_to_be_equal_otherwise(tmp_path):
+    run = loop_run(tmp_path)
+    marked_results(run, 2)
+    change_request(run, 3, lambda body: body["messages"][6]["content"][0].update(content="another result"))
+    rows, out = verify(run)
+    assert "T2.3" in failing(rows) and "R1" not in row(out, "T2.3")
+    assert "messages[6].content[0].cache_control: removed" in out and "messages[6].content[0].content: changed" in out

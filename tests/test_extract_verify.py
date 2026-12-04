@@ -71,7 +71,7 @@ def test_extract_writes_derived_files(tmp_path):
     events = [json.loads(line) for line in (out / "001.response.events.jsonl").read_text().splitlines()]
     assert [e["event"] for e in events] == [name for name, _ in good_events()]
 
-    message = json.loads((out / "001.message.json").read_text())
+    message = json.loads((out / "001.response.message.json").read_text())
     assert message["content"] == [{"type": "text", "text": "Hello"}] and message["complete"] is True
     assert message["usage"]["output_tokens"] == 5 and message["usage_message_start"]["output_tokens"] == 1
 
@@ -169,7 +169,7 @@ def test_verify_needs_extract_and_notices_a_stale_one(tmp_path):
     rows, out = statuses(run, expect_exit=1)
     assert rows["T1"] == "FAIL" and "extract index no longer matches the dump (dump_sha256)" in out
     assert "flow 1: extract no longer matches the dump (message_sha256, response_raw_bytes, response_raw_sha256, " \
-           "response_sse_sha256, file 001.response.sse, file 001.message.json)" in out
+           "response_sse_sha256, file 001.response.sse, file 001.response.message.json)" in out
     assert rows["T3.1"] == "FAIL"
 
 
@@ -186,7 +186,7 @@ def test_index_is_the_interface_for_the_later_stages(tmp_path):
     write_flows(run, [flow])
     assert run_tool("extract", run).returncode == 0
     path, index = index_of(run)
-    assert index["format_version"] == 2
+    assert index["format_version"] == 3
     assert index["dump_sha256"] == hashlib.sha256((run / "flows.mitm").read_bytes()).hexdigest()
     (entry,) = index["inference"]
     assert (entry["method"], entry["path"]) == ("POST", "/v1/messages?beta=true")
@@ -262,10 +262,10 @@ def test_t1_fails_when_an_index_field_is_not_what_the_dump_gives(tmp_path, field
 def test_t1_fails_on_changed_extract_files_and_chains(tmp_path):
     run = good_run(tmp_path)
     run_tool("extract", run)
-    message = run / "extract" / "001.message.json"
+    message = run / "extract" / "001.response.message.json"
     message.write_text(message.read_text().replace("Hello", "Hullo"))
     rows, out = statuses(run, expect_exit=1)
-    assert rows["T1"] == "FAIL" and "flow 1: extract no longer matches the dump (file 001.message.json)" in out
+    assert rows["T1"] == "FAIL" and "flow 1: extract no longer matches the dump (file 001.response.message.json)" in out
 
     run_tool("extract", run)
     (run / "extract" / "001.request.json").write_bytes(b"{}")
@@ -281,9 +281,10 @@ def test_t1_fails_on_changed_extract_files_and_chains(tmp_path):
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (None, "has format_version None, this tool reads 2: run tools/extract again"),
-    (1, "has format_version 1, this tool reads 2: run tools/extract again"),
-    (3, "has format_version 3, this tool reads 2\n"),
+    (None, "has format_version None, this tool reads 3: run tools/extract again"),
+    (1, "has format_version 1, this tool reads 3: run tools/extract again"),
+    (4, "has format_version 4, this tool reads 3\n"),
+    (2, "has format_version 2, this tool reads 3: run tools/extract again"),
 ])
 def test_t1_fails_on_an_index_of_another_format(tmp_path, version, complaint):
     run = good_run(tmp_path)

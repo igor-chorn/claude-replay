@@ -47,7 +47,7 @@ ERROR_BODY = json.dumps({"type": "error", "error": {"type": "invalid_request_err
                                                     "message": "messages.1: unexpected role"}}).encode()
 BAD_REQUEST = {"status": 400, "content_type": "application/json", "body": ERROR_BODY}
 MISMATCH = {"anthropic-thinking-prefix-mismatch": "position=3; detail=SENTINEL-HEADER-VALUE"}
-COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted")
+COUNTED = ("session", "session_adapted", "strict", "adapted", "continue", "continue_adapted", "forced")
 READ = {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/tmp/x"}}
 
 
@@ -150,7 +150,8 @@ def busy_reply(status=429, kind="rate_limit_error"):
 class Setup:
     """A run that was extracted and verified and then lost its dump: all that replay may rely on."""
 
-    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False, shaped=False):
+    def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False, shaped=False,
+                 marked_results=False):
         self.server = server
         self.base = f"http://127.0.0.1:{server.server_port}"
         self.run = chain_run(tmp_path, records, manifest_extra=NAMED | {"auth_kind": auth_kind}, threads=threads)
@@ -164,6 +165,10 @@ class Setup:
                     for message in body["messages"][:len(body["messages"]) - len(record["new"])]:
                         if message["role"] == "system" and isinstance(message["content"], list):
                             message["content"] = message["content"][0]["text"]
+                if marked_results and body.get("thread", {}).get("type") == "continue":
+                    # the request ends with tool results: the cache marker sits on the last of them (F-092)
+                    body["messages"] = body["messages"][:1]
+                    body["messages"][0]["content"][-1]["cache_control"] = {"type": "ephemeral"}
                 flow.request.content = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
             if auth_kind == "api_key":
                 del flow.request.headers["authorization"]
@@ -302,6 +307,18 @@ def plain(tmp_path, api):
 def loop(tmp_path, api):
     """Three steps with a tool loop of continue requests, recorded with the key."""
     return Setup(tmp_path, api, records=LOOP, threads=True, shaped=True)
+
+
+# the same loop as a model sends it that gets no system-role message after tool results
+BARE_LOOP = [record | {"new": record["new"][:1]} if "tool_result" in json.dumps(record["new"][0]) else record
+             for record in LOOP]
+
+
+@pytest.fixture
+def marked_loop(tmp_path, api):
+    """A tool loop whose continue requests hold the tool results alone, the cache marker on the last
+    tool_result block; the create request of the next step holds that block without the marker (R1)."""
+    return Setup(tmp_path, api, records=BARE_LOOP, threads=True, shaped=True, marked_results=True)
 
 
 @pytest.fixture
