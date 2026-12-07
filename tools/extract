@@ -114,7 +114,7 @@ def main(argv=None) -> int:
         print(f"flow {e['flow']}: step={e['step']} chain={e['chain']} position={e['position']} "
               f"record={e['record']} kind={e['kind']} class={e['chain_key']['request_class']} auth={e['auth_kind']} "
               f"model={e['request_model']} status={e['status']} "
-              f"request={e['request_bytes']}b response={e['response_raw_bytes']}b "
+              f"request={e['request_bytes']} B response={e['response_raw_bytes']} B"
               f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
         for error in e["errors"]:
             failed = True
