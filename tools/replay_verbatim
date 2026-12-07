@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Send recorded requests of a run to the Claude API as they are. Only sends; tools/compare_replay judges.
+
+    uv run tools/replay_verbatim logs/<run-id>                 every create record of the main chain, in order
+    uv run tools/replay_verbatim logs/<run-id> --record K      that one record, whatever its kind
+    uv run tools/replay_verbatim logs/<run-id> --attempts 3    the same selection three times
+    uv run tools/replay_verbatim logs/<run-id> --list          what would be sent; sends nothing
+
+This is the second way to replay, beside tools/replay_autonomous (docs/PLAN.md,
+"Replay rules"); only autonomous replays count for the category gate. Without
+--list the tool sends, and that costs money: before the first request it says
+how many it is about to make.
+
+Each record is an independent request and goes out as recorded. A later create
+request carries the recorded answers, thinking blocks and ids as history; for
+every request that carries recorded material the tool says how much, and
+stores the counts. A continue request names a message of the recorded session
+and is never accepted (F-102), so without --record only the create records of
+the main chain are sent and the tool says how many continue records it left
+out. --record K sends record K of the extract, a continue record too; that it
+is rejected is a result, not an error (exit code 0). One request per attempt,
+no retry. A batch stops at the first create record that is not answered with
+a complete 200, unless the answer is a 429 or 529.
+
+The first line printed says where the output goes: created dir <path>, or
+updated dir <path> if it was there. Whatever comes back is stored under
+logs/<run-id>/replay_verbatim/<record>/<attempt>/:
+    attempt.json    what was sent (without the key), the recorded material it carried, adaptation,
+                    status, response headers, times, and how old the recording was
+    response.body   the response body as received
+
+Works from the JSON side of the run only: manifest.json, extract/index.json,
+the request body files and verify.json. It never opens the dump. Nothing is
+sent unless tools/verify passed on the extract that is present (verify.json
+has no FAIL and names this index.json) and each body file has the sha256 that
+index.json holds for it. A refusal because of verify is one line that names
+the way out:
+    cannot replay: verify failed on this recording (FAIL in T2.4). Run replay_verbatim --force to send anyway.
+--force sends although verify failed, has not been run or is out of date, and
+overrides nothing else: not a body file with another sha256, not an unknown
+format. A line after the first then says that the run is forced and why;
+every attempt made this way stores forced: true and the state of verify at
+that moment. Forced results are no evidence.
+
+Every request goes out with the API key of --key-file and our own user-agent,
+whatever the recording was made with: to the recorded path and query, with the
+recorded anthropic-version, anthropic-beta and content-type. A recording made
+under the subscription is adapted without a flag: the OAuth value is dropped
+from anthropic-beta. The tool says so after its first line, what was applied
+is stored with the attempt, and tools/compare_replay judges such attempts in
+rows of their own.
+
+Record numbers are the ones tools/extract prints (record=K). Attempts stored
+by earlier versions under replay/ stay where they are; new ones are numbered
+after them. Exit codes: 0 sent and answered, a rejected continue record
+included; 1 a request was not answered with a complete 200; 2 refused, nothing
+sent.
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import keyfile  # noqa: E402
+import replaying  # noqa: E402
+import session as sessions  # noqa: E402
+from extracted import VERBATIM_DIRS, main_chains, read_extract_file  # noqa: E402
+from replaying import KEY_HEADER, Refusal  # noqa: E402
+
+TOOL = "replay_verbatim"
+
+
+def selection(run: dict, record: int | None) -> tuple[list[int], int]:
+    """The records one attempt sends, in order, and how many continue records of the main chain it
+    leaves out."""
+    if record is not None:
+        if record not in run["records"]:
+            raise Refusal(f"no record {record}; the run has {len(run['records'])} inference record(s)")
+        return [record], 0
+    chains = main_chains(run["index"])
+    if len(chains) != 1:
+        raise Refusal(f"without --record the create records of the main chain are sent: that needs exactly one main "
+                      f"chain, the run has {len(chains)}")
+    entries = [run["records"][number] for number in chains[0]["records"]]
+    for entry in entries:
+        if replaying.kind_problem(entry):
+            raise Refusal(replaying.kind_problem(entry))
+    creates = [entry["record"] for entry in entries if entry["kind"] == "create"]
+    if not creates:
+        raise Refusal("nothing to send: the main chain has no create record")
+    return creates, len(entries) - len(creates)
+
+
+def plan(run: dict, args) -> tuple[list[int], int]:
+    """The selection; Refusal if anything about it is not allowed."""
+    replaying.gate(run, args.force, TOOL)
+    records, left_out = selection(run, args.record)
+    for number in records:
+        entry = run["records"][number]
+        problem = replaying.kind_problem(entry) or replaying.record_problem(run, entry)
+        if problem:
+            raise Refusal(problem)
+    needed = len(records) * args.attempts
+    if needed > args.max_requests:
+        raise Refusal(f"{needed} request(s) needed ({len(records)} record(s) x {args.attempts} attempt(s)), "
+                      f"--max-requests allows {args.max_requests}")
+    return records, left_out
+
+
+def kinds_text(run: dict, records: list[int]) -> str:
+    kinds = [run["records"][number]["kind"] for number in records]
+    return ", ".join(f"{kinds.count(kind)} {kind}" for kind in dict.fromkeys(kinds))
+
+
+def what_text(run: dict, records: list[int], left_out: int, attempts: int) -> str:
+    """How many requests the call makes, and of what."""
+    return (f"{len(records) * attempts} request(s): record(s) {', '.join(map(str, records))} "
+            f"({kinds_text(run, records)}) as recorded x {attempts} attempt(s), with the API key, "
+            f"{replaying.how_sent(run)}"
+            + (f"; {left_out} continue record(s) of the main chain left out" if left_out else ""))
+
+
+def stored_attempts(run_dir: Path, number: int) -> dict:
+    """How many attempts of a record are stored, by kind."""
+    counts = {"strict": 0, "adapted": 0, "mutation": 0, "unreadable": 0}
+    for name in VERBATIM_DIRS:
+        for path in sorted((run_dir / name / f"{number:03d}").glob("*/attempt.json")):
+            try:
+                meta = json.loads(path.read_text())
+                kind = "mutation" if meta["mutation"] else "adapted" if meta.get("adaptation") else "strict"
+            except (ValueError, KeyError, TypeError):
+                kind = "unreadable"
+            counts[kind] += 1
+    return counts
+
+
+def listing(run: dict, records: list[int], left_out: int, attempts: int) -> int:
+    """Print what would be sent. Sends nothing, reads no key, writes nothing."""
+    replaying.say_what(run)
+    print(f"{replaying.RECORD_HEADER} attempts")
+    for number in records:
+        counts = stored_attempts(run["dir"], number)
+        stored = ", ".join(f"{kind} {n}" for kind, n in counts.items() if n) or "0"
+        print(replaying.record_line(run["records"][number], f"[{stored}]"))
+    print(f"would send {what_text(run, records, left_out, attempts)}")
+    print("nothing sent")
+    return 0
+
+
+def carried_text(carried: dict) -> str:
+    """What a verbatim request carries of recorded material, or "" if nothing."""
+    ids = carried["server_made_ids"]
+    if not (carried["assistant_messages"] or carried["thinking_signatures"] or sum(ids.values())
+            or carried["names_recorded_message"]):
+        return ""
+    by_kind = ", ".join(f"{count} {kind.replace('_', ' ')[:-1]}(s)" for kind, count in ids.items())
+    return (f"{carried['assistant_messages']} recorded assistant message(s), {carried['thinking_signatures']} "
+            f"thinking signature(s), {sum(ids.values())} server-made id(s) ({by_kind})"
+            + ("; it names a message of the recorded session" if carried["names_recorded_message"] else ""))
+
+
+def send_one(run: dict, entry: dict, body: bytes, carried: dict, base_url: str, key: str) -> tuple[str, str]:
+    """One attempt: store what goes out, send it, store what comes back.
+
+    Returns (outcome, line): "ok" for a complete 200, "busy" for a 429 or 529, "rejected" for a
+    continue record that the API answered with another status, "stop" for anything else.
+    """
+    number = entry["record"]
+    headers, adaptation, changes = replaying.request_headers(entry)
+    record_dir = run["dir"] / VERBATIM_DIRS[0] / f"{number:03d}"
+    attempt = 1 + max(replaying.numbered(run["dir"], VERBATIM_DIRS, f"{number:03d}"), default=0)
+    out = record_dir / f"{attempt:02d}"
+    out.mkdir(parents=True)
+    meta = {
+        "record": number, "attempt": attempt, "flow": entry["flow"], "flow_id": entry["flow_id"],
+        "step": entry["step"], "chain": entry["chain"], "position": entry["position"], "kind": entry["kind"],
+        "mutation": None, "adaptation": adaptation, "adaptation_changes": changes,
+        "recording_auth_kind": entry["auth_kind"], "index_sha256": run["index_sha256"],
+        "forced": run["forced"], "verify": run["verify"],
+        "request": {"method": entry["method"], "url": base_url.rstrip("/") + entry["path"],
+                    "headers": [*map(list, headers), [KEY_HEADER, "<redacted>"]],
+                    "body_bytes": len(body), "body_sha256": entry["request_sha256"],
+                    "recorded_body_sha256": entry["request_sha256"]},
+        "recorded_material": carried,
+        "sent_at": replaying.utc_now(), "recording_age_seconds": round(time.time() - entry["request_timestamp"]),
+        "response": None, "error": None,
+    }
+    # on disk before the request leaves: an attempt that cost money is never without a trace
+    (out / "attempt.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    notes = [entry["kind"]] + ([f"adapted {adaptation}"] if adaptation else [])
+    label = f"record {number} attempt {attempt} ({', '.join(notes)})"
+    if carried_text(carried):
+        print(f"{label} carries {carried_text(carried)}", flush=True)
+    result = replaying.post(base_url, entry["method"], entry["path"], [*headers, (KEY_HEADER, key)], body)
+    replaying.store_response(out / "attempt.json", meta, result)
+
+    leaks = keyfile.files_containing(key, run["dir"] / VERBATIM_DIRS[0])
+    if leaks:
+        return "stop", f"{label}: the API key is in {', '.join(leaks)}"
+    outcome, line = replaying.outcome_of(result, label)
+    answered = result["response"] is not None and not result["error"]
+    if outcome == "stop" and entry["kind"] == "continue" and answered and result["response"]["status"] != 200:
+        return "rejected", f"{line}; a rejected continue record is a result, not an error"
+    return outcome, line
+
+
+def send(run: dict, records: list[int], left_out: int, args) -> int:
+    try:
+        recorded = sessions.recorded_material(run["dir"], run["index"])
+    except sessions.ScriptError as e:
+        raise Refusal(str(e)) from None
+    bodies = {}
+    for number in records:
+        body = read_extract_file(run["dir"], run["records"][number], "request", "request_sha256")
+        bodies[number] = (body, sessions.carried(body, recorded))
+    key = replaying.read_key(args.key_file)
+
+    replaying.say_where(run, VERBATIM_DIRS[0])
+    print(f"sending {what_text(run, records, left_out, args.attempts)}", flush=True)
+    batch = records * args.attempts
+    sent, rejected, all_ok = 0, 0, True
+    for number in batch:
+        outcome, line = send_one(run, run["records"][number], *bodies[number], args.base_url, key)
+        sent += 1
+        print(line, flush=True)
+        rejected += outcome == "rejected"
+        all_ok = all_ok and outcome in ("ok", "rejected")
+        if outcome == "stop":
+            break
+    left = len(batch) - sent
+    print(f"sent {sent} of {len(batch)} request(s)" + (f"; {rejected} continue record(s) rejected" if rejected else "")
+          + (f"; stopped, {left} not sent" if left else ""))
+    return 0 if all_ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    replaying.add_options(ap, "repeat the selection N times (default 1)")
+    ap.add_argument("--record", type=int, metavar="K",
+                    help="send this one record, as tools/extract numbers it, whatever its kind; without it, every "
+                         "create record of the main chain")
+    args = replaying.parse(ap, argv)
+
+    def work() -> int:
+        run = replaying.load_run(args.run_dir)
+        records, left_out = plan(run, args)
+        if args.list:
+            return listing(run, records, left_out, args.attempts)
+        return send(run, records, left_out, args)
+
+    return replaying.run_tool(TOOL, work)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -33,7 +33,7 @@ def statuses(run, expect_exit):
 
 
 def rewrite_cli(run, change):
-    path = run / "steps" / "01" / "stdout.jsonl"
+    path = run / "cli_output" / "01" / "stdout.jsonl"
     events = change([json.loads(line) for line in path.read_text().splitlines()])
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
 
@@ -58,7 +58,50 @@ def test_extract_and_verify_say_first_where_they_write(tmp_path):
         assert done.returncode == 2 and done.stdout == ""
 
 
+# ---- cli_output/, and steps/ in recordings made before 2026-12-07 ---------
+
+def test_the_cli_output_is_read_from_steps_in_an_older_recording(tmp_path):
+    run = good_run(tmp_path)
+    assert run_tool("extract", run).returncode == 0
+    new, _ = statuses(run, expect_exit=0)
+    (run / "cli_output").rename(run / "steps")
+    assert run_tool("extract", run).returncode == 0
+    old, _ = statuses(run, expect_exit=0)
+    assert old == new and {"P2.1", "T3.1"} <= set(old)
+    # without either, the steps have no CLI output to agree with
+    (run / "steps").rename(run / "elsewhere")
+    assert statuses(run, expect_exit=1)[0]["P2.1"] == "FAIL"
+
+
+def test_a_run_that_holds_both_cli_output_and_steps_is_an_error(tmp_path):
+    run = good_run(tmp_path)
+    assert run_tool("extract", run).returncode == 0 and run_tool("verify", run).returncode == 0
+    kept = {path: path.read_bytes() for path in (run / "extract" / "index.json", run / "verify.json")}
+    (run / "steps").mkdir()
+    for tool in ("extract", "verify", "inventory"):
+        done = run_tool(tool, run)
+        assert done.returncode == 2 and done.stdout == ""
+        assert done.stderr == (f"{tool}: {run} holds both cli_output/ and steps/: the CLI output of a run is in one "
+                               f"of them\n")
+    assert all(path.read_bytes() == content for path, content in kept.items())
+
+
 # ---- extract -------------------------------------------------------------
+
+def test_the_line_per_flow_is_pinned(tmp_path):
+    run = good_run(tmp_path)
+    done = run_tool("extract", run)
+    (entry,) = json.loads((run / "extract" / "index.json").read_text())["inference"]
+    request, response = len(read_flows(run)[0].request.raw_content), len(gzip.compress(good_stream()))
+    assert done.stdout.splitlines()[1:] == [
+        f"1 inference flow(s) -> {run / 'extract'}",
+        f"flow 1: step=1 chain=c1 position=1 record=1 kind=create class=main auth=oauth model=claude-test status=200 "
+        f"request={request} B response={response} B (gzip) complete=True stop_reason=end_turn"]
+    assert (entry["request_bytes"], entry["response_raw_bytes"]) == (request, response)
+    # a response that came uncompressed
+    plain = good_run(tmp_path / "plain", content_encoding=None)
+    line = run_tool("extract", plain).stdout.splitlines()[2]
+    assert f" response={len(good_stream())} B (identity) complete=True " in line
 
 def test_extract_writes_derived_files(tmp_path):
     run = good_run(tmp_path)
@@ -68,8 +111,12 @@ def test_extract_writes_derived_files(tmp_path):
     (flow,) = read_flows(run)
     assert (out / "001.request.json").read_bytes() == flow.request.raw_content
     assert (out / "001.response.sse").read_bytes() == good_stream()
-    events = [json.loads(line) for line in (out / "001.response.events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (out / "001.response.sse.jsonl").read_text().splitlines()]
     assert [e["event"] for e in events] == [name for name, _ in good_events()]
+    # the three files of a response belong together by name
+    assert sorted(p.name for p in out.iterdir()) == [
+        "001.request.json", "001.request.meta.json", "001.response.message.json", "001.response.sse",
+        "001.response.sse.jsonl", "index.json"]
 
     message = json.loads((out / "001.response.message.json").read_text())
     assert message["content"] == [{"type": "text", "text": "Hello"}] and message["complete"] is True
@@ -179,14 +226,14 @@ def index_of(run):
 
 
 def test_index_is_the_interface_for_the_later_stages(tmp_path):
-    """format_version, and per record everything replay and compare_replay need without the dump."""
+    """format_version, and per record everything the replay tools and compare_replay need without the dump."""
     run = good_run(tmp_path)
     (flow,) = read_flows(run)
     flow.request.headers["anthropic-beta"] = "beta-one-2026-01-01,beta-two-2026-02-02"
     write_flows(run, [flow])
     assert run_tool("extract", run).returncode == 0
     path, index = index_of(run)
-    assert index["format_version"] == 3
+    assert index["format_version"] == 4
     assert index["dump_sha256"] == hashlib.sha256((run / "flows.mitm").read_bytes()).hexdigest()
     (entry,) = index["inference"]
     assert (entry["method"], entry["path"]) == ("POST", "/v1/messages?beta=true")
@@ -281,10 +328,10 @@ def test_t1_fails_on_changed_extract_files_and_chains(tmp_path):
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (None, "has format_version None, this tool reads 3: run tools/extract again"),
-    (1, "has format_version 1, this tool reads 3: run tools/extract again"),
-    (4, "has format_version 4, this tool reads 3\n"),
-    (2, "has format_version 2, this tool reads 3: run tools/extract again"),
+    (None, "has format_version None, this tool reads 4: run tools/extract again"),
+    (1, "has format_version 1, this tool reads 4: run tools/extract again"),
+    (5, "has format_version 5, this tool reads 4\n"),
+    (3, "has format_version 3, this tool reads 4: run tools/extract again"),
 ])
 def test_t1_fails_on_an_index_of_another_format(tmp_path, version, complaint):
     run = good_run(tmp_path)

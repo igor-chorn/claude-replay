@@ -13,14 +13,14 @@ line: created dir <path>, or updated dir <path> if it was there:
     NNN.request.json             request body, byte-for-byte as in the dump
     NNN.request.meta.json        method, path, header names, safe header values
     NNN.response.sse             response stream, decompressed
-    NNN.response.events.jsonl    the events of the stream, one per line
+    NNN.response.sse.jsonl       the events of that stream, one per line
     NNN.response.message.json    assistant message assembled from the events
 
 NNN is the number of the flow in the dump, the same as in tools/inventory.
 The record number counts inference flows only, in the order their requests
-started; it is what tools/replay takes as --record.
+started; it is what tools/replay_verbatim takes as --record.
 Everything here is derived from flows.mitm and carries the sha256 of the raw
-bytes it came from. From here on these files are the interface: tools/replay
+bytes it came from. From here on these files are the interface: the replay tools
 and tools/compare_replay read them and never the dump (tools/verify checks
 that they agree with it). Exit code 1 if any flow could not be processed in full.
 """
@@ -33,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from announce import announce  # noqa: E402
+from extracted import RunDirError, cli_output_dir  # noqa: E402
 from rundata import (  # noqa: E402
     CREDENTIAL_HEADERS, SAFE_HEADER_VALUES, analyse_run, build_index, message_document, sha256,
 )
@@ -104,6 +105,11 @@ def main(argv=None) -> int:
     if not (args.run_dir / "flows.mitm").is_file():
         print(f"extract: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
         return 2
+    try:
+        cli_output_dir(args.run_dir)
+    except RunDirError as e:
+        print(f"extract: {e}", file=sys.stderr)
+        return 2
     announce(args.run_dir / "extract", "dir")
     entries, chain_errors, out = extract(args.run_dir)
     print(f"{len(entries)} inference flow(s) -> {out}")
@@ -114,7 +120,7 @@ def main(argv=None) -> int:
         print(f"flow {e['flow']}: step={e['step']} chain={e['chain']} position={e['position']} "
               f"record={e['record']} kind={e['kind']} class={e['chain_key']['request_class']} auth={e['auth_kind']} "
               f"model={e['request_model']} status={e['status']} "
-              f"request={e['request_bytes']} B response={e['response_raw_bytes']} B"
+              f"request={e['request_bytes']} B response={e['response_raw_bytes']} B "
               f"({e['response_encoding'] or 'identity'}) complete={e['complete']} stop_reason={e['stop_reason']}")
         for error in e["errors"]:
             failed = True

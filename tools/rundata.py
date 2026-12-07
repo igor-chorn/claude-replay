@@ -21,7 +21,7 @@ from conversation import (  # noqa: F401
     MISSING, R2_BLOCK_KEYS, parse_billing, r1_applies, r2_problem, rebuild_conversation, rebuild_edges,
     request_edges,
 )
-from extracted import FORMAT_VERSION, REPLAYED_HEADERS, load_manifest  # noqa: F401
+from extracted import FORMAT_VERSION, REPLAYED_HEADERS, RunDirError, cli_output_dir, load_manifest  # noqa: F401
 from streams import (  # noqa: F401
     KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, StreamError, analyse_response, assemble, content_sha256,
     gunzip, message_text, parse_sse, sha256,
@@ -161,7 +161,8 @@ def read_cli(run_dir: Path, problems: list[str]) -> dict:
     """
     cli = {"types": collections.Counter(), "messages": {}, "results": [], "steps": {}}
     empty = {"messages": {}, "results": [], "session_ids": set(), "tool_results": []}
-    for path in sorted(run_dir.glob("steps/*/stdout.jsonl")):
+    folder = cli_output_dir(run_dir)
+    for path in sorted(folder.glob("*/stdout.jsonl")) if folder else []:
         step = path.parent.name
         per_step = cli["steps"].setdefault(int(step), copy.deepcopy(empty))
         for n, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
@@ -411,7 +412,7 @@ def index_entry(record: dict) -> dict:
     if record["is_stream"]:
         files["response_sse"] = f"{stem}.response.sse"
     if record["events"] is not None:
-        files["response_events"] = f"{stem}.response.events.jsonl"
+        files["response_events"] = f"{stem}.response.sse.jsonl"
     document = message_document(record)
     if document is not None:
         files["message"] = f"{stem}.response.message.json"

@@ -1,6 +1,6 @@
 """Inference responses without mitmproxy: hashes, SSE parsing, strict gzip, message assembly.
 
-Used by tools/rundata.py for recorded responses and by tools/replay and
+Used by tools/rundata.py for recorded responses and by the replay tools and
 tools/compare_replay for replayed ones; those two must not depend on mitmproxy.
 """
 

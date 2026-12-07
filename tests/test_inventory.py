@@ -186,12 +186,12 @@ def first_lines(done):
 
 
 def test_first_lines_state_auth_and_model(tmp_path):
-    asked = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
+    asked = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev-model"}
     done = inventory(make_run(tmp_path / "a", good_stream(), manifest_extra=asked))
     assert done.returncode == 0, done.stdout
     assert first_lines(done) == [
         "auth: subscription (from the traffic: oauth x1); asked: subscription",
-        "model asked: claude-test (dev)",
+        "model asked: claude-test (dev-model)",
         "model seen: requests claude-test x1; responses claude-test x1",
     ]
 
@@ -228,6 +228,7 @@ def test_old_manifests_still_load(tmp_path):
                                      "model asked: no manifest"]
 
 
+# the role as a manifest written before 2026-12-07 spells it
 ASKED = NAMED | {"auth_requested": "subscription", "model": "claude-test", "model_role": "dev"}
 
 
@@ -235,7 +236,7 @@ def test_main_request_with_another_model_is_a_problem(tmp_path):
     asked = ASKED | {"model": "claude-other-1-0", "model_role": "confirm"}
     done = inventory(make_run(tmp_path, good_stream(), manifest_extra=asked))
     assert done.returncode == 1
-    assert first_lines(done)[1:] == ["model asked: claude-other-1-0 (confirm)",
+    assert first_lines(done)[1:] == ["model asked: claude-other-1-0 (confirm-model)",
                                      "model seen: requests claude-test x1; responses claude-test x1"]
     assert "! flow 1: main request names model claude-test, asked claude-other-1-0" in done.stdout
     assert "! flow 1: response to a main request names model claude-test, neither claude-other-1-0 nor that id " \
@@ -280,7 +281,7 @@ def test_other_request_classes_are_listed_not_flagged(tmp_path):
     done = inventory(make_run(tmp_path, good_stream(), extra_flows=extra, manifest_extra=ASKED))
     assert done.stdout.splitlines()[:5] == [
         "auth: subscription (from the traffic: oauth x4); asked: subscription",
-        "model asked: claude-test (dev)",
+        "model asked: claude-test (dev-model)",
         "model seen: requests claude-test x1; responses claude-test x1",
         "model seen, class - (listed, not checked): requests claude-x-2-0 x1; responses claude-x-2-0-20990101 x1",
         "model seen, class title (listed, not checked): requests claude-small-1-0 x2; responses "

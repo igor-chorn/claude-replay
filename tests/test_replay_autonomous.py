@@ -1,4 +1,4 @@
-"""tools/replay --autonomous: a run replayed as a session of its own, against a local fake API that
+"""tools/replay_autonomous: a run replayed as a session of its own, against a local fake API that
 answers by a script of its own."""
 
 import json
@@ -7,12 +7,13 @@ import re
 import pytest
 
 from replay_setup import (  # noqa: F401
-    BAD_REQUEST, BETA, KEY, LOOP, NEVER_PRINTED, ORIGINAL_TEXT, OWN_THINKING, RECORDED_CREDENTIAL, answer, api,
-    busy_reply, call, loop, marked_loop, oauth_loop, plain, replay, say, text_reply,
+    BAD_REQUEST, BETA, KEY, LOOP, NEVER_PRINTED, ORIGINAL_TEXT, OWN_THINKING, PLAIN, RECORDED_CREDENTIAL, Setup, answer,
+    api, as_program, busy_reply, call, loop, marked_loop, oauth_loop, plain, replay_autonomous, replaying, say,
+    text_reply,
 )
 from synthetic import SESSION_ID, THINKING, billing_fields
 
-session = replay.sessions
+session = replay_autonomous.sessions
 from extracted import load_index  # noqa: E402  (tools/ is on the path once a tool is loaded)
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -115,8 +116,8 @@ def test_what_a_session_stores(plain):
         "identical_inputs": 0, "recorded_stop_reason": "end_turn", "replay_stop_reason": "end_turn"}]
     folder, meta = plain.request_json(1, 3)
     body = (folder / "request.body").read_bytes()
-    assert body == plain.server.requests[2]["body"] and meta["request"]["body_sha256"] == replay.sha256(body)
-    assert meta["request"]["recorded_body_sha256"] == replay.sha256(plain.recorded[2])
+    assert body == plain.server.requests[2]["body"] and meta["request"]["body_sha256"] == replaying.sha256(body)
+    assert meta["request"]["recorded_body_sha256"] == replaying.sha256(plain.recorded[2])
     assert meta["request"]["undamaged_body_sha256"] == meta["request"]["body_sha256"]
     assert meta["place"] == {"record": 3, "step": 3, "kind": "create", "flow": 3} and meta["sent"] is True
     assert ["x-api-key", "<redacted>"] in meta["request"]["headers"]
@@ -159,8 +160,8 @@ def test_every_session_has_ids_of_its_own(plain):
     assert plain.session_json(2)["session"] == 2 and outcomes(plain, 2) == ["follows"] * 3
     assert done.stdout.splitlines()[:2] == [
         f"created dir {plain.run / 'replay_autonomous'}",
-        "sending 2 session(s) with the API key, strict: up to 3 request(s) over 3 step(s) per session; at most 20 "
-        "request(s) in all"]
+        "sending up to 6 request(s): 2 session(s), each up to 3 request(s) over 3 step(s), with the API key, "
+        "strict; at most 200 request(s) in all, repeats included"]
 
 
 def test_fed_with_the_recorded_answers_the_builder_rebuilds_every_recorded_request(loop):
@@ -280,7 +281,7 @@ def test_recorded_results_answer_the_servers_own_tool_calls(loop):
 
 
 def test_subscription_shape_data_flow_and_edges_carry_own_ids(oauth_loop):
-    oauth_loop.session(answers(*FOLLOWING), "--adapt", "oauth-to-key")
+    oauth_loop.session(answers(*FOLLOWING))
     bodies = oauth_loop.sent()
     own_session = ids_of(bodies[0])[0]
 
@@ -420,21 +421,12 @@ def test_max_requests_covers_the_whole_call_repeats_included(plain):
 
 # ---- what a session is refused for --------------------------------------------------
 
-def test_autonomous_goes_with_neither_record_nor_all_nor_verbatim(plain):
-    for extra, complaint in ((["--record", "1"], "--record and --all belong to --verbatim"),
-                             (["--all"], "--record and --all belong to --verbatim"),
-                             (["--verbatim", "--all"], "--autonomous and --verbatim are two ways to replay")):
-        done = plain.session([], *extra)
-        assert done.returncode == 2 and complaint in done.stderr and done.stdout == ""
-    assert plain.server.requests == [] and not (plain.run / "replay_autonomous").exists()
-
-
 def test_no_session_without_a_passed_verify(plain):
     (plain.run / "verify.json").unlink()
     done = plain.session([])
     assert done.returncode == 2 and plain.server.requests == []
-    assert done.stderr == ("cannot replay: verify has not been run on this recording. Run replay --force to send "
-                           "anyway.\n")
+    assert done.stderr == ("cannot replay: verify has not been run on this recording. Run replay_autonomous --force "
+                           "to send anyway.\n")
     assert not (plain.run / "replay_autonomous").exists() and done.stdout == ""
 
 
@@ -469,29 +461,49 @@ def test_a_changed_request_file_is_refused(plain):
     assert plain.server.requests == []
 
 
-def test_a_subscription_recording_needs_adapt(oauth_loop):
-    done = oauth_loop.session([])
-    assert done.returncode == 2 and "with --adapt oauth-to-key" in done.stderr and oauth_loop.server.requests == []
-    done = oauth_loop.session(answers(*FOLLOWING), "--adapt", "oauth-to-key")
+ADAPTED = ("adapted: the recording was made under the subscription (auth kind oauth), every request goes out with "
+           "the API key and the value oauth-2025-04-20 is dropped from anthropic-beta (oauth-to-key); the results "
+           "are judged in rows of their own")
+
+
+def test_a_subscription_recording_is_adapted_without_a_flag_and_the_first_lines_say_so(oauth_loop):
+    done = oauth_loop.session(answers(*FOLLOWING))
     assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.splitlines()[:3] == [
+        f"created dir {oauth_loop.run / 'replay_autonomous'}", ADAPTED,
+        "sending up to 6 request(s): 1 session(s), each up to 6 request(s) over 3 step(s), with the API key, adapted "
+        "(oauth-to-key); at most 200 request(s) in all, repeats included"]
     assert len(oauth_loop.server.requests) == 6
     nothing_recorded(oauth_loop)  # also: anthropic-beta without the oauth value, the key, no token
     summary = oauth_loop.session_json()
     assert summary["adaptation"] == "oauth-to-key" and summary["recording_auth_kind"] == "oauth"
+    assert oauth_loop.request_json(1, 2)[1]["adaptation"] == "oauth-to-key"
     assert oauth_loop.request_json(1, 2)[1]["adaptation_changes"] == [
         {"step": "drop-oauth-beta", "header": "anthropic-beta", "removed_value": "oauth-2025-04-20", "removed": 1}]
-    assert "adapted oauth-to-key" in done.stdout
+    assert "session 1 request 2 (step 1, record 2, continue, adapted oauth-to-key): status 200" in done.stdout
 
 
-def test_adapt_is_refused_for_a_key_recording(plain):
-    done = plain.session([], "--adapt", "oauth-to-key")
-    assert done.returncode == 2 and "replayed as recorded" in done.stderr
+def test_a_key_recording_is_sent_strict_and_says_how_many_requests_it_is_about_to_make(plain):
+    done = plain.session(answers((say("Own one."),), (say("Own two."),), (say("Own three."),)), "--attempts", "2")
+    assert done.stdout.splitlines()[:2] == [
+        f"created dir {plain.run / 'replay_autonomous'}",
+        "sending up to 6 request(s): 2 session(s), each up to 3 request(s) over 3 step(s), with the API key, strict; "
+        "at most 200 request(s) in all, repeats included"]
+    assert "adapted" not in done.stdout and plain.session_json()["adaptation"] is None
+
+
+def test_the_tool_runs_as_a_program(plain):
+    plain.server.reply, plain.server.replies = None, answers((say("Own one."),), (say("Own two."),), (say("Own three."),))
+    done = as_program("replay_autonomous", [str(plain.run), "--key-file", str(plain.key_file), "--base-url", plain.base])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.splitlines()[-1] == "session 1: completed; steps: 1 follows, 2 follows, 3 follows; 3 request(s)"
+    assert len(plain.server.requests) == 3
 
 
 # ---- the damaged first request (check SK) ---------------------------------------------
 
-def test_a_mutation_damages_the_first_request_and_sends_nothing_else(plain):
-    done = plain.session(answers((say("Own one."),)), "--mutation", "halve-system-message")
+def test_damaged_sends_the_first_request_damaged_and_nothing_else(plain):
+    done = plain.session(answers((say("Own one."),)), "--damaged")
     assert done.returncode == 0, done.stdout + done.stderr
     (body,) = plain.sent()
     nothing_recorded(plain)
@@ -503,20 +515,40 @@ def test_a_mutation_damages_the_first_request_and_sends_nothing_else(plain):
     _, meta = plain.request_json(1, 1)
     assert meta["mutation"] == "halve-system-message"
     assert meta["request"]["undamaged_body_sha256"] != meta["request"]["body_sha256"]
-    assert "session 1 request 1 (step 1, record 1, create, mutation halve-system-message): status 200" in done.stdout
-    assert "sending 1 session(s) with the API key, strict: the first request damaged (halve-system-message)" in done.stdout
+    assert "session 1 request 1 (step 1, record 1, create, damaged, halve-system-message): status 200" in done.stdout
+    assert done.stdout.splitlines()[1] == (
+        "sending up to 1 request(s): 1 session(s), each the first request damaged (halve-system-message) and nothing "
+        "after it, with the API key, strict; at most 200 request(s) in all, repeats included")
+
+
+def test_a_damaged_body_keeps_non_ascii_text_and_stays_valid_json(plain):
+    body = json.loads(plain.recorded[0])
+    body["messages"][0]["content"] = "Привет — 你好"
+    damaged = json.loads(json.dumps(body))
+    replaying.halve_system_message(damaged)
+    sent = session.serialise(damaged)
+    assert "Привет — 你好".encode() in sent and json.loads(sent)["messages"][0] == body["messages"][0]
+    assert json.loads(sent)["messages"][1] != body["messages"][1]
+
+
+def test_damaged_sessions_are_one_request_each(plain):
+    done = plain.session(answers((say("Own one."),), (say("Own one."),)), "--damaged", "--attempts", "2")
+    assert done.returncode == 0 and len(plain.server.requests) == 2
+    assert [plain.session_json(n)["outcome"] for n in (1, 2)] == ["damaged request sent"] * 2
+    assert plain.server.requests[0]["body"] != plain.server.requests[1]["body"]  # each session has its own ids
 
 
 def test_a_rejected_damaged_request_is_a_result(plain):
-    done = plain.session([BAD_REQUEST], "--mutation", "halve-system-message")
+    done = plain.session([BAD_REQUEST], "--damaged")
     assert done.returncode == 0 and plain.session_json()["outcome"] == "damaged request sent"
 
 
-def test_a_mutation_that_does_not_apply_to_the_first_request_is_refused(plain):
-    done = plain.session([], "--mutation", "drop-last-exchange")
-    assert done.returncode == 2 and plain.server.requests == []
-    assert "--mutation drop-last-exchange does not apply to the first request of the session: the request has no " \
-           "assistant message" in done.stderr
+def test_damaged_is_refused_where_the_damage_does_not_apply(tmp_path, api):
+    bare = Setup(tmp_path, api, records=[record | {"new": record["new"][:1]} for record in PLAIN], shaped=True)
+    done = bare.session([], "--damaged")
+    assert done.returncode == 2 and bare.server.requests == [] and not (bare.run / "replay_autonomous").exists()
+    assert done.stderr == ("replay_autonomous: refused: --damaged does not apply to the first request of the session: "
+                           "the request has no system-role message\n")
 
 
 # ---- no recorded model output and no recorded id may leave ------------------------------
@@ -606,8 +638,8 @@ def test_a_body_that_fails_the_check_is_stored_and_not_sent(plain, monkeypatch, 
 
     monkeypatch.setattr(session.Session, "build", leaky)
     plain.server.reply, plain.server.replies = None, answers((say("Own one."),), (say("Own two."),))
-    code = replay.main([str(plain.run), "--autonomous", "--key-file", str(plain.key_file), "--base-url", plain.base,
-                        "--attempts", "2", *force])
+    code = replay_autonomous.main([str(plain.run), "--key-file", str(plain.key_file), "--base-url", plain.base,
+                                   "--attempts", "2", *force])
     assert code == 3 and len(plain.server.requests) == 1  # the leaking body never left; no second session
     out = capsys.readouterr().out
     assert f"session 1 request 2 (step 2, record 2, create): NOT SENT, the body failed the check against the " \
@@ -626,33 +658,78 @@ def test_a_request_that_cannot_be_built_is_not_sent(plain, monkeypatch, capsys):
 
     monkeypatch.setattr(session.Session, "record", no_request_id)
     plain.server.reply, plain.server.replies = None, answers((say("Own one."),))
-    code = replay.main([str(plain.run), "--autonomous", "--key-file", str(plain.key_file), "--base-url", plain.base])
+    code = replay_autonomous.main([str(plain.run), "--key-file", str(plain.key_file), "--base-url", plain.base])
     assert code == 3 and len(plain.server.requests) == 1
     assert "the request for record 2 could not be built: record 2 names a previous request, the session has no " \
            "request-id header of a previous response" in capsys.readouterr().out
     assert plain.session_json()["outcome"] == "not sent"
 
 
-# ---- the listing -----------------------------------------------------------------
+# ---- --list: what would be sent; sends nothing --------------------------------------------
 
-def test_the_listing_says_what_a_session_would_send(loop):
+LISTED = "record step chain position kind class body_bytes model auth_kind"
+
+
+def test_list_says_what_a_session_would_send_and_sends_nothing(loop):
     loop.session(answers(*FOLLOWING))
     loop.server.requests.clear()
-    done = loop.send(None)
+    stored = sorted(str(path) for path in loop.run.rglob("*"))
+    loop.key_file.unlink()   # the listing needs no key
+    done = loop.listing("replay_autonomous", "--attempts", "2")
     assert done.returncode == 0 and loop.server.requests == []
-    assert "--autonomous would make up to 6 request(s) per session: 3 step(s) of the main chain; 1 session(s) stored" \
-        in done.stdout
-    assert ("--verbatim --all would make 6 request(s) per attempt: record(s) 1, 2, 3, 4, 5, 6 of the main chain "
-            "(3 create, 3 continue)") in done.stdout
+    assert sorted(str(path) for path in loop.run.rglob("*")) == stored
+    lines = done.stdout.splitlines()
+    assert lines[0] == ("run synthetic: 6 inference record(s); recording auth kind api_key; model asked not "
+                        "recorded; extract format 4")
+    assert lines[1].startswith("verify: passed on this extract (index sha256 ") and lines[2] == LISTED
+    sizes = [len(body) for body in loop.recorded]
+    kinds = ["create", "continue", "create", "continue", "continue", "create"]
+    assert lines[3:9] == [f"     {n} {step} c1 {n} {kind} main {size} claude-test api_key"
+                          for n, (step, kind, size) in enumerate(zip((1, 1, 2, 2, 2, 3), kinds, sizes), start=1)]
+    assert lines[9:] == [
+        "1 session(s) stored",
+        "would send up to 12 request(s): 2 session(s), each up to 6 request(s) over 3 step(s), with the API key, "
+        "strict", "nothing sent"]
+    quiet(done)
+
+
+def test_list_of_a_damaged_session(plain):
+    done = plain.listing("replay_autonomous", "--damaged")
+    assert done.stdout.splitlines()[2:] == [
+        LISTED, f"     1 1 c1 1 create main {len(plain.recorded[0])} claude-test api_key", "0 session(s) stored",
+        "would send up to 1 request(s): 1 session(s), each the first request damaged (halve-system-message) and "
+        "nothing after it, with the API key, strict", "nothing sent"]
+    assert plain.server.requests == [] and not (plain.run / "replay_autonomous").exists()
+
+
+def test_list_of_a_subscription_recording_names_the_adaptation(oauth_loop):
+    done = oauth_loop.listing("replay_autonomous")
+    assert done.returncode == 0 and done.stdout.splitlines()[2] == ADAPTED
+    assert done.stdout.splitlines()[-2].endswith("with the API key, adapted (oauth-to-key)")
+    assert oauth_loop.server.requests == [] and not (oauth_loop.run / "replay_autonomous").exists()
+
+
+def test_list_is_refused_where_sending_is(plain):
+    (plain.run / "verify.json").unlink()
+    done = plain.listing("replay_autonomous")
+    assert done.returncode == 2 and done.stdout == ""
+    assert done.stderr == ("cannot replay: verify has not been run on this recording. Run replay_autonomous --force "
+                           "to send anyway.\n")
+    done = plain.listing("replay_autonomous", "--force")
+    assert done.returncode == 0 and done.stdout.splitlines()[1] == (
+        "forced: verify has not been run on this recording; what is sent is stored as forced and is no evidence")
+    refused = plain.listing("replay_autonomous", "--force", "--attempts", "67")
+    assert refused.returncode == 2
+    assert "up to 201 request(s) needed (3 per session x 67 session(s)), --max-requests allows 200" in refused.stderr
 
 
 def test_sessions_are_numbered_after_those_an_earlier_version_stored(plain):
     texts = [(say(f"Own {n}."),) for n in (1, 2, 3)]
     assert plain.session(answers(*texts)).returncode == 0
-    (plain.run / "replay_autonomous").rename(plain.run / "session")   # where tools/replay wrote before 2026-12-04
+    (plain.run / "replay_autonomous").rename(plain.run / "session")   # where sessions went before 2026-12-04
     done = plain.session(answers(*texts))
     assert done.returncode == 0 and done.stdout.splitlines()[0] == f"created dir {plain.run / 'replay_autonomous'}"
     assert sorted(str(p.relative_to(plain.run)) for p in plain.run.glob("*/*/session.json")) == [
         "replay_autonomous/02/session.json", "session/01/session.json"]
     assert plain.session_json(2)["session"] == 2
-    assert "2 session(s) stored" in plain.send(None).stdout
+    assert "2 session(s) stored" in plain.listing("replay_autonomous").stdout

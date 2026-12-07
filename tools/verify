@@ -17,7 +17,7 @@ FAIL or SKIP with a one-line reason; a failing T2 row is followed by one line
 per difference that no allow-list rule covers. The same goes to
 logs/<run-id>/verify.json (the first line printed says so: created file <path>,
 or updated file <path>), together with the sha256 of the extract/index.json
-that T1 compared with the dump: tools/replay sends only from an extract that
+that T1 compared with the dump: the replay tools send only from an extract that
 this result names and that has no FAIL. Exit code 1 if any row is FAIL.
 Reasons hold counts, names, JSON paths and hashes only, never recorded text.
 """
@@ -32,7 +32,7 @@ from mitmproxy import http
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from announce import announce  # noqa: E402
-from extracted import ExtractError, load_index, load_manifest  # noqa: E402
+from extracted import ExtractError, RunDirError, load_index, load_manifest  # noqa: E402
 from rundata import (  # noqa: E402
     CLEAN_REMOVES, USAGE_FIELDS, analyse_run, build_index, chain_start_problems, compare_pair, data_flow_count,
     flow_class, message_text, read_proxy_log, sanitize_path, sha256, tool_results, usage_numbers,
@@ -364,10 +364,14 @@ def main(argv=None) -> int:
     if not (args.run_dir / "flows.mitm").is_file():
         print(f"verify: {args.run_dir / 'flows.mitm'} not found", file=sys.stderr)
         return 2
-    checks, index_sha256 = verify(args.run_dir)
+    try:
+        checks, index_sha256 = verify(args.run_dir)
+    except RunDirError as e:
+        print(f"verify: {e}", file=sys.stderr)
+        return 2
     manifest = load_manifest(args.run_dir) or {}
     announce(args.run_dir / "verify.json", "file")
-    # index_sha256 ties this result to one extract: tools/replay sends only from that very index.json
+    # index_sha256 ties this result to one extract: the replay tools send only from that very index.json
     (args.run_dir / "verify.json").write_text(json.dumps(
         {"run_id": manifest.get("run_id"), "profile": manifest.get("profile"), "index_sha256": index_sha256,
          "checks": checks}, indent=2) + "\n")

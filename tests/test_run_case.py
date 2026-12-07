@@ -49,7 +49,8 @@ body = conn.getresponse().read()
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-fake-1"}}))
 print(json.dumps({{"type": "result", "subtype": "success", "result": str(len(body))}}))
 '''
-DEV, CONFIRM = "claude-testdev-1-0", "claude-testconfirm-2-0"
+DEV, CONFIRM, TOP = "claude-testdev-1-0", "claude-testconfirm-2-0", "claude-testtop-3-0"
+MODELS = f'dev-model = "{DEV}"\nconfirm-model = "{CONFIRM}"\ntop-model = "{TOP}"\n'
 CASES = '''\
 [category]
 id = "T"
@@ -84,7 +85,7 @@ class Setup:
         self.fixtures_dir = tmp_path / "fixtures"
         self.fixtures_dir.mkdir()
         self.models_file = tmp_path / "models.toml"
-        self.models_file.write_text(f'dev = "{DEV}"\nconfirm = "{CONFIRM}"\n')
+        self.models_file.write_text(MODELS)
 
     def run_case(self, *args, scratch_root=None, auth="subscription"):
         """run_case with --auth subscription unless the arguments name another or auth is None."""
@@ -103,7 +104,7 @@ class Setup:
         return run, json.loads((run / "manifest.json").read_text())
 
     def seen_by_claude(self, run):
-        return [json.loads(p.read_text()) for p in sorted(run.glob("steps/*/stderr.txt"))]
+        return [json.loads(p.read_text()) for p in sorted(run.glob("cli_output/*/stderr.txt"))]
 
 
 def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
@@ -145,11 +146,11 @@ def test_scenario_runs_its_cases_in_one_session(tmp_path, confdir, sse_server):
     assert "--resume" not in first["argv"]
     assert second["argv"][-2:] == ["--resume", "sess-fake-1"]
 
-    stdout = (run / "steps" / "01" / "stdout.jsonl").read_text().splitlines()
+    stdout = (run / "cli_output" / "01" / "stdout.jsonl").read_text().splitlines()
     assert json.loads(stdout[-1])["result"] == str(len(b"".join(SSE_EVENTS)))
     assert manifest["scratch_entries_left"] == 0 and not (tmp_path / "scratch" / run.name).exists()
-    assert sorted(p.name for p in run.iterdir()) == ["flows.mitm", "manifest.json", "mitmdump.log", "scratch",
-                                                     "steps"]
+    assert sorted(p.name for p in run.iterdir()) == ["cli_output", "flows.mitm", "manifest.json", "mitmdump.log",
+                                                     "scratch"]
     # no fixture: the scratch directory starts empty, and the fake leaves nothing in it
     assert [json.loads((run / "scratch" / f"{n:02d}.json").read_text()) for n in (0, 1, 2)] == [
         {"after": "start", "files": [], "other": []}, {"after": "step 1", "files": [], "other": []},
@@ -176,9 +177,9 @@ def test_case_name_gives_one_invocation(tmp_path, confdir, sse_server):
     profiles = load_tool("run_case").PROFILES
     assert manifest["profile"] == "clean" and manifest["profile_flags"] == profiles["clean"]["flags"]
     assert manifest["profile_env"] == profiles["clean"]["env"]
-    # the model is named in every invocation, the default being the dev role of models.toml
+    # the model is named in every invocation, the default being the role dev-model of models.toml
     assert seen["argv"][5:] == [*profiles["clean"]["flags"], "--model", DEV]
-    assert (manifest["model"], manifest["model_role"]) == (DEV, "dev")
+    assert (manifest["model"], manifest["model_role"]) == (DEV, "dev-model")
     assert set(profiles["clean"]["env"]) <= set(seen["env"])
 
 
@@ -328,7 +329,7 @@ def test_subscription_run_that_used_a_key_is_invalid(tmp_path, confdir, sse_serv
 
 def test_auth_has_no_default(tmp_path, confdir):
     setup = Setup(tmp_path, confdir)
-    for args in (["T1"], ["T1-T2", "--model", "confirm"], ["--prompt", "x"]):
+    for args in (["T1"], ["T1-T2", "--model", "confirm-model"], ["--prompt", "x"]):
         done = setup.run_case(*args, auth=None)
         assert done.returncode == 2, done.stderr
         assert "--auth is required, there is no default" in done.stderr
@@ -338,11 +339,11 @@ def test_auth_has_no_default(tmp_path, confdir):
 
 def test_model_roles_resolve_and_reach_every_step(tmp_path, confdir, sse_server):
     setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
-    done = setup.run_case("T1-T2", "--model", "confirm")
+    done = setup.run_case("T1-T2", "--model", "confirm-model")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert f"model: {CONFIRM} (confirm)" in done.stdout
+    assert f"model: {CONFIRM} (confirm-model)" in done.stdout
     run, manifest = setup.only_run()
-    assert (manifest["model"], manifest["model_role"]) == (CONFIRM, "confirm")
+    assert (manifest["model"], manifest["model_role"]) == (CONFIRM, "confirm-model")
     first, second = setup.seen_by_claude(run)
     for step in (first, second):
         at = step["argv"].index("--model")
@@ -358,23 +359,46 @@ def test_model_must_be_a_role_or_a_full_id(tmp_path, confdir):
     for alias in ("haiku", "sonnet", "opus", "claude-haiku", "Claude-Haiku-5-5", "sonnet[1m]", ""):
         done = setup.run_case("T1", "--model", alias)
         assert done.returncode == 2, alias
-        assert f"--model {alias}: neither a role of models.toml (dev, confirm) nor a full model id" in done.stderr
+        assert (f"--model {alias}: neither a role of models.toml (dev-model, confirm-model, top-model) nor a full "
+                f"model id") in done.stderr
     assert not setup.logs.exists() and not (tmp_path / "scratch").exists()
 
     run_case = load_tool("run_case")
-    models = {"dev": DEV, "confirm": CONFIRM}
-    assert run_case.resolve_model("dev", models) == (DEV, "dev")
-    assert run_case.resolve_model("confirm", models) == (CONFIRM, "confirm")
+    models = run_case.load_models(setup.models_file)
+    assert models == {"dev-model": DEV, "confirm-model": CONFIRM, "top-model": TOP}
+    for role, model in models.items():
+        assert run_case.resolve_model(role, models) == (model, role)
+    assert run_case.DEFAULT_MODEL_ROLE == "dev-model"
     for full in ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-3-5-sonnet-20241022"):
         assert run_case.resolve_model(full, models) == (full, None)
 
 
-def test_models_file_must_hold_two_full_ids(tmp_path, confdir):
+def test_the_roles_dev_and_confirm_are_refused_and_the_new_ones_named(tmp_path, confdir):
+    setup = Setup(tmp_path, confdir)
+    for old, new in (("dev", "dev-model"), ("confirm", "confirm-model")):
+        done = setup.run_case("T1", "--model", old)
+        assert done.returncode == 2
+        assert (f"run_case: --model {old}: the roles are called dev-model, confirm-model, top-model now; {old} is "
+                f"{new}\n") == done.stderr
+    assert not setup.logs.exists() and not (tmp_path / "scratch").exists()
+
+
+def test_the_top_model_is_taken_only_when_named(tmp_path, confdir, sse_server):
+    setup = Setup(tmp_path, confdir, f"http://127.0.0.1:{sse_server.server_port}")
+    done = setup.run_case("T1", "--model", "top-model")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"model: {TOP} (top-model)" in done.stdout
+    _, manifest = setup.only_run()
+    assert (manifest["model"], manifest["model_role"]) == (TOP, "top-model")
+
+
+def test_models_file_must_hold_three_full_ids(tmp_path, confdir):
     setup = Setup(tmp_path, confdir)
     for text, complaint in [
-        ('dev = "haiku"\nconfirm = "claude-sonnet-5-5"\n', "dev: must be a full model id, got 'haiku'"),
-        ('dev = "claude-haiku-5-5"\n', "confirm: must be a full model id, got None"),
-        ("dev = [", "models.toml: "),
+        (MODELS.replace(DEV, "haiku"), "dev-model: must be a full model id, got 'haiku'"),
+        (MODELS.replace("confirm-model", "confirm"), "confirm-model: must be a full model id, got None"),
+        (f'dev-model = "{DEV}"\nconfirm-model = "{CONFIRM}"\n', "top-model: must be a full model id, got None"),
+        ("dev-model = [", "models.toml: "),
     ]:
         setup.models_file.write_text(text)
         for args in (["T1"], ["--list"]):
@@ -393,8 +417,8 @@ def test_list_prints_the_real_cases_file_and_models():
                  "  fixture: C", "  claude args: --allowedTools "):
         assert name in done.stdout
     models = tomllib.loads((REPO / "models.toml").read_text())
-    assert f"Models (models.toml)\n  dev      {models['dev']}  (default)\n  confirm  {models['confirm']}\n" \
-        in done.stdout
+    assert (f"Models (models.toml)\n  dev-model      {models['dev-model']}  (default)\n"
+            f"  confirm-model  {models['confirm-model']}\n  top-model      {models['top-model']}\n") in done.stdout
 
 
 # ---- fixture, claude_args, scratch listings, step limit ---------------------------

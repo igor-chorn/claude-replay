@@ -99,7 +99,7 @@ NAMED = {"category": "A", "scenario": None, "cases": ["A1"], "prompts": ["Say he
 def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log=ROUTINE_LOG, manifest_extra=NAMED):
     """A run directory whose inference response body is `stream`, stored as given."""
     run = tmp_path / "run"
-    (run / "steps" / "01").mkdir(parents=True)
+    (run / "cli_output" / "01").mkdir(parents=True)
     request = {
         "model": "claude-test", "max_tokens": 100, "stream": True,
         "metadata": {"user_id": USER_ID},
@@ -130,7 +130,7 @@ def make_run(tmp_path, stream: bytes, extra_flows=(), content_encoding=None, log
         {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
          "result": "Hello", "usage": USAGE_FINAL},
     ]
-    (run / "steps" / "01" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in cli))
+    (run / "cli_output" / "01" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in cli))
     (run / "manifest.json").write_text(json.dumps({
         "run_id": "synthetic", "auth_kind": "oauth", **manifest_extra,
         "steps": [step_window(1)], "claude_env_names": ["HOME", "PATH"],
@@ -295,8 +295,8 @@ def chain_run(tmp_path, records=TWO_STEPS, markers=False, manifest_extra=None, t
         events = [{"type": "system", "subtype": "init", "session_id": "SENTINEL-SESSION"}, *step["assistant"],
                   {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
                    "result": step["text"], "usage": usage}]
-        (run / "steps" / f"{n:02d}").mkdir(parents=True)
-        (run / "steps" / f"{n:02d}" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        (run / "cli_output" / f"{n:02d}").mkdir(parents=True)
+        (run / "cli_output" / f"{n:02d}" / "stdout.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     (run / "manifest.json").write_text(json.dumps({
         "run_id": "synthetic", "auth_kind": "oauth", "profile": "clean", **(manifest_extra or NAMED),
         "steps": [step_window(n) for n in sorted(cli)], "claude_env_names": ["HOME", "PATH"],

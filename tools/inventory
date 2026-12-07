@@ -25,8 +25,10 @@ from mitmproxy import http
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rundata import (  # noqa: E402
     KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, MUST_COMPLETE, SAFE_HEADER_VALUES, USAGE_FIELDS, UUID_RE,
-    auth_kind_of, classify, decompress, load_flows, parse_sse, read_cli, read_proxy_log, sanitize_path, usage_numbers,
+    RunDirError, auth_kind_of, classify, cli_output_dir, decompress, load_flows, parse_sse, read_cli, read_proxy_log,
+    sanitize_path, usage_numbers,
 )
+from extracted import model_role  # noqa: E402
 
 # auth kind in the traffic -> the --auth value of tools/run_case that gives it
 AUTH_NAMES = {"oauth": "subscription", "api_key": "key"}
@@ -139,7 +141,7 @@ def auth_and_model(manifest: dict | None, inference: list[dict], problems: list[
     else:
         # "auth": manifests of tasks 007-009; none at all before that
         asked_auth = manifest.get("auth_requested", manifest.get("auth")) or "not recorded"
-        asked_model, role = manifest.get("model") or "not recorded", manifest.get("model_role")
+        asked_model, role = manifest.get("model") or "not recorded", model_role(manifest)
         if asked_auth in AUTH_NAMES.values() and asked_auth != seen_auth:
             problems.append(f"auth asked {asked_auth}, the traffic shows {seen_auth}")
     lines = [f"auth: {seen_auth} (from the traffic: {fmt_counter(kinds)}); asked: {asked_auth}",
@@ -176,6 +178,11 @@ def main(argv=None) -> int:
     flows_path = run_dir / "flows.mitm"
     if not flows_path.is_file():
         print(f"inventory: {flows_path} not found", file=sys.stderr)
+        return 2
+    try:
+        cli_output_dir(run_dir)
+    except RunDirError as e:
+        print(f"inventory: {e}", file=sys.stderr)
         return 2
 
     problems: list[str] = []

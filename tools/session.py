@@ -3,14 +3,15 @@
 An autonomous replay is a session of its own. It sends nothing that the model or the server
 produced in the recorded session: its history is made of its own answers and its ids are its
 own. From the recording it takes what the client supplied and, as the one exception, the content
-of tool results. This module holds what tools/replay --autonomous and tools/compare_replay share:
+of tool results. This module holds what tools/replay_autonomous and tools/compare_replay share:
 
     load_script     the main chain of a verified extract as a script: one place per record
     Session.build   the request to send at a place, from the session's own requests and responses
     leak_check      nothing recorded that the model or the server made is in a body
     decide, after   the replay's answer against the recorded one, and what the script says next
     step_outcomes   follows / ended early / diverged / not reached / stopped, per step
-    carried         what a recorded request, sent as it is by --verbatim, holds of recorded material
+    carried         what a recorded request that tools/replay_verbatim sends as it is holds of
+                    recorded material
 
 It reads the JSON side of a run only and never imports mitmproxy.
 """
@@ -115,7 +116,7 @@ def load_script(run_dir: Path, index: dict) -> dict:
     client added in that record, ("answer", record) for the answer to it."""
     chains = main_chains(index)
     if len(chains) != 1:
-        raise ScriptError(f"a session replay needs exactly one main chain, the run has {len(chains)}")
+        raise ScriptError(f"an autonomous replay needs exactly one main chain, the run has {len(chains)}")
     entries = {entry["record"]: entry for entry in index["inference"]}
     places, since = [], []
     for number in chains[0]["records"]:
@@ -234,7 +235,7 @@ def _set_billing_field(text: str, name: str, value: str) -> str:
 
 
 class Session:
-    """One session replay: the ids it made, and the requests it sent with the answers it got."""
+    """One autonomous session: the ids it made, and the requests it sent with the answers it got."""
 
     def __init__(self, script: dict):
         self.script = script
@@ -438,7 +439,7 @@ def leak_check(raw: bytes, recorded: dict, answered: list[dict]) -> dict:
 
 def carried(raw: bytes, recorded: dict) -> dict:
     """What a recorded request holds of the model's and the server's making, for a request that
-    tools/replay --verbatim sends as it is. Counts only."""
+    tools/replay_verbatim sends as it is. Counts only."""
     check = leak_check(raw, recorded, [])
     found = check["recorded_ids_found"]
     try:

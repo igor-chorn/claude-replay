@@ -8,10 +8,8 @@ from replay_setup import (  # noqa: F401
     BAD_REQUEST, MISMATCH, ORIGINAL_TEXT, OTHER_TOTAL, OWN_THINKING, answer, api, busy_reply, call, loop, oauth_loop,
     plain, say, statuses, text_reply,
 )
-from test_session import FOLLOWING, answers
+from test_replay_autonomous import FOLLOWING, answers
 
-ADAPT = ("--adapt", "oauth-to-key")
-MUTATION = ("--mutation", "halve-system-message")
 NO_FORCED = "; forced: 0 row(s), 0 FAIL"
 NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL" + NO_FORCED
 NO_ATTEMPTS = "; strict: 0 row(s), 0 FAIL; adapted: 0 row(s), 0 FAIL" + NO_CONTINUE
@@ -250,7 +248,7 @@ def test_s4_fails_when_the_recorded_answer_is_unlike_the_replays(plain):
     ([busy_reply(), text_reply(usage=OTHER_TOTAL)], "PASS", "accepted, total input tokens differ"),
 ])
 def test_sk_judges_the_damaged_first_request(plain, replies, status, reason):
-    plain.session(replies, *MUTATION)
+    plain.session(replies, "--damaged")
     done, rows = plain.check()
     assert statuses(rows) == [("SK.1", status)] and reason in rows[0][2]
     assert done.stdout.splitlines()[1] == (f"session: 1 row(s), {int(status == 'FAIL')} FAIL; session adapted: 0 "
@@ -259,7 +257,7 @@ def test_sk_judges_the_damaged_first_request(plain, replies, status, reason):
 
 def test_a_damaged_session_is_no_evidence_for_s1_to_s4(plain):
     plain.session(as_recorded())
-    plain.session([text_reply(usage=OTHER_TOTAL)], *MUTATION)
+    plain.session([text_reply(usage=OTHER_TOTAL)], "--damaged")
     done, rows = plain.check()
     assert [row_id for row_id, _ in statuses(rows)] == ["S1.1", "S2.1", "S3.1", "S3.2", "S3.3", "S4.1", "S4.2", "S4.3",
                                                         "SC", "SK.2"]
@@ -269,8 +267,8 @@ def test_a_damaged_session_is_no_evidence_for_s1_to_s4(plain):
 
 
 def test_adapted_sessions_get_rows_of_their_own(oauth_loop):
-    oauth_loop.session(answers(*FOLLOWING), *ADAPT)
-    oauth_loop.session([BAD_REQUEST], *ADAPT, *MUTATION)
+    oauth_loop.session(answers(*FOLLOWING))
+    oauth_loop.session([BAD_REQUEST], "--damaged")
     done, rows = oauth_loop.check()
     assert done.returncode == 0, done.stdout
     assert [row_id for row_id, _ in statuses(rows)] == ["S1a.1", "S2a.1", "S3a.1", "S3a.2", "S3a.3", "S4a.1", "S4a.2",
@@ -296,7 +294,7 @@ def test_session_rows_are_counted_apart_from_the_rows_of_single_records(plain):
 
 
 def test_sessions_and_attempts_an_earlier_version_stored_are_still_read(plain):
-    """Before 2026-12-04 tools/replay wrote to session/ and replay/; new ones are added beside them."""
+    """Before 2026-12-04 sessions and attempts went to session/ and replay/; new ones are added beside them."""
     assert plain.send(1, text_reply()).returncode == 0
     plain.session(as_recorded())
     (plain.run / "replay_autonomous").rename(plain.run / "session")

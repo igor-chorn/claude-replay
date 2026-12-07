@@ -9,23 +9,47 @@ from pathlib import Path
 
 from streams import sha256
 
-# 3: the assembled answer is NNN.response.message.json (it was NNN.message.json)
-FORMAT_VERSION = 3
+# 4: the events of a stream are in NNN.response.sse.jsonl (it was NNN.response.events.jsonl)
+FORMAT_VERSION = 4
 # The only recorded headers a replay carries (docs/PLAN.md, "Replay rules").
 REPLAYED_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
-# Where tools/replay stores what it sent: --autonomous and --verbatim. The second name of each pair
-# is the one it used before 2026-12-04; such directories are still read, never written.
+# Where tools/replay_autonomous and tools/replay_verbatim store what they sent. The second name of
+# each pair is the one in use before 2026-12-04; such directories are still read, never written.
 AUTONOMOUS_DIRS = ("replay_autonomous", "session")
 VERBATIM_DIRS = ("replay_verbatim", "replay")
+# Where tools/run_case stores what claude -p printed in each step; "steps" in recordings made
+# before 2026-12-07, still read, never written.
+CLI_OUTPUT_DIRS = ("cli_output", "steps")
+# model_role of a manifest written before 2026-12-07 -> the role it names now
+OLD_MODEL_ROLES = {"dev": "dev-model", "confirm": "confirm-model"}
 
 
 class ExtractError(Exception):
     pass
 
 
+class RunDirError(Exception):
+    pass
+
+
 def load_manifest(run_dir: Path) -> dict | None:
     path = run_dir / "manifest.json"
     return json.loads(path.read_text()) if path.is_file() else None
+
+
+def model_role(manifest: dict | None) -> str | None:
+    """The model role a manifest names, in today's spelling."""
+    role = (manifest or {}).get("model_role")
+    return OLD_MODEL_ROLES.get(role, role)
+
+
+def cli_output_dir(run_dir: Path) -> Path | None:
+    """The directory that holds the CLI output of the steps, None if the run has none."""
+    found = [run_dir / name for name in CLI_OUTPUT_DIRS if (run_dir / name).is_dir()]
+    if len(found) > 1:
+        raise RunDirError(f"{run_dir} holds both {CLI_OUTPUT_DIRS[0]}/ and {CLI_OUTPUT_DIRS[1]}/: the CLI output "
+                          f"of a run is in one of them")
+    return found[0] if found else None
 
 
 def load_index(run_dir: Path) -> tuple[dict, str]:
@@ -47,7 +71,7 @@ def load_index(run_dir: Path) -> tuple[dict, str]:
     return index, sha256(raw)
 
 
-# what --force of tools/replay and tools/compare_replay overrides: these states of verify, nothing else
+# what --force of the replay tools and tools/compare_replay overrides: these states of verify, nothing else
 FORCEABLE = ("missing", "failed", "out of date")
 
 

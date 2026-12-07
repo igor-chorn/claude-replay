@@ -1,12 +1,16 @@
-"""A verified synthetic run without its dump, and a local fake API: the stage of tools/replay
-and tools/compare_replay."""
+"""A verified synthetic run without its dump, and a local fake API: the stage of
+tools/replay_autonomous, tools/replay_verbatim and tools/compare_replay."""
 
+import contextlib
 import copy
+import hashlib
 import http.server
+import io
 import json
 import subprocess
 import sys
 import threading
+import types
 
 import pytest
 
@@ -16,8 +20,13 @@ from synthetic import (
     write_flows,
 )
 
-replay = load_tool("replay")
+replay_autonomous = load_tool("replay_autonomous")
+replay_verbatim = load_tool("replay_verbatim")
+replaying = replay_verbatim.replaying
 compare_replay = load_tool("compare_replay")
+# the two waits are constants of the tools; in process the tests do not sit them out
+replaying.BUSY_WAIT, replaying.TIMEOUT = 0.0, 10.0
+REPLAY_TOOLS = {"replay_autonomous": replay_autonomous, "replay_verbatim": replay_verbatim}
 extract = load_tool("extract")
 verify = load_tool("verify")
 
@@ -61,7 +70,7 @@ def say(text) -> dict:
     return {"type": "text", "text": text}
 
 
-# three steps without tools, and three steps with a tool loop: what a session replay follows as a script
+# three steps without tools, and three steps with a tool loop: what an autonomous replay follows as a script
 PLAIN = [
     {"step": 1, "new": [user("prompt 1"), marked("note 1")], "blocks": [say("Recorded answer one.")]},
     {"step": 2, "new": [user("prompt 2"), marked("note 2")], "blocks": [THINKING, say("Recorded answer two.")]},
@@ -147,8 +156,24 @@ def busy_reply(status=429, kind="rate_limit_error"):
     return {"status": status, "content_type": "application/json", "body": body}
 
 
+def in_process(tool: str, arguments: list[str]):
+    """A replay tool run in this process: what a subprocess would give back, without its start-up."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = REPLAY_TOOLS[tool].main(arguments)
+        except SystemExit as stop:
+            code = stop.code
+    return types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
+
+def as_program(tool: str, arguments: list[str]):
+    """A tool as the user runs it. The waits are the real ones here: not for a busy API."""
+    return subprocess.run([sys.executable, str(TOOLS / tool), *arguments], capture_output=True, text=True, timeout=60)
+
+
 class Setup:
-    """A run that was extracted and verified and then lost its dump: all that replay may rely on."""
+    """A run that was extracted and verified and then lost its dump: all that a replay tool may rely on."""
 
     def __init__(self, tmp_path, server, records=RECORDS, auth_kind="api_key", threads=False, shaped=False,
                  marked_results=False):
@@ -198,35 +223,48 @@ class Setup:
         """Give record 3 another recorded answer, in the dump and in the CLI output, so that verify
         still passes. The index changes, so this comes after the attempts are stored."""
         self.flows[2].response.raw_content = stream(blocks, stop_reason=stop_reason, message_id="msg_test3")
-        path = self.run / "steps" / "03" / "stdout.jsonl"
+        path = self.run / "cli_output" / "03" / "stdout.jsonl"
         events = [json.loads(line) for line in path.read_text().splitlines()]
         events[-1]["result"] = "".join(block["text"] for block in blocks if block["type"] == "text")
         path.write_text("".join(json.dumps(event) + "\n" for event in events))
         assert self.prepare() == 0
 
-    def arguments(self, record, extra, base=None):
-        what = ([] if record is None else ["--verbatim", "--all"] if record == "all"
-                else ["--verbatim", "--record", str(record)])
-        return [str(self.run), *what, "--key-file", str(self.key_file), "--base-url", base or self.base,
-                "--timeout", "10", *extra]
+    def arguments(self, record, extra=(), base=None):
+        """Options of tools/replay_verbatim; record is a number, or "all" for a call without --record."""
+        what = [] if record == "all" else ["--record", str(record)]
+        return [str(self.run), *what, "--key-file", str(self.key_file), "--base-url", base or self.base, *extra]
 
     def send(self, record, reply=None, *extra, base=None, replies=()):
-        """tools/replay as a subprocess; record is a number, "all", or None for the listing."""
+        """tools/replay_verbatim; record is a number, or "all" for every create record of the main chain."""
         self.server.reply, self.server.replies = reply or text_reply(), list(replies)
-        return subprocess.run([sys.executable, str(TOOLS / "replay"), *self.arguments(record, extra, base)],
-                              capture_output=True, text=True, timeout=60)
+        return in_process("replay_verbatim", self.arguments(record, extra, base))
 
     def store(self, record, reply=None, *extra, base=None):
-        """tools/replay --verbatim in-process, for an attempt that only has to be on disk."""
-        self.server.reply, self.server.replies = reply or text_reply(), []
-        return replay.main(self.arguments(record, extra, base))
+        """An attempt that only has to be on disk. Returns the exit code."""
+        return self.send(record, reply, *extra, base=base).returncode
+
+    def store_damaged(self, record, reply=None, name="halve-system-message", base=None):
+        """A damaged verbatim attempt as stored before 2026-12-07: a damaged body, sent and answered.
+        Such attempts are no longer made; tools/compare_replay still judges them (K)."""
+        code = self.store(record, reply, base=base)
+        number = max(int(path.name) for path in (self.run / "replay_verbatim" / f"{record:03d}").iterdir())
+        folder, meta = self.attempt(record, number)
+        damaged = self.recorded[record - 1] + b" "
+        (folder / "request.body").write_bytes(damaged)
+        self.edit_attempt(record, number, mutation=name, request=meta["request"] | {
+            "body_bytes": len(damaged), "body_sha256": hashlib.sha256(damaged).hexdigest()})
+        return code
+
+    def listing(self, tool, *extra):
+        """--list of a replay tool, which needs no key."""
+        self.server.reply, self.server.replies = text_reply(), []
+        return in_process(tool, [str(self.run), "--list", "--base-url", self.base, *extra])
 
     def session(self, replies, *extra, base=None):
-        """tools/replay --autonomous as a subprocess, the fake API answering with `replies` in order."""
+        """tools/replay_autonomous, the fake API answering with `replies` in order."""
         self.server.reply, self.server.replies = None, list(replies)
-        return subprocess.run([sys.executable, str(TOOLS / "replay"), str(self.run), "--autonomous", "--key-file",
-                               str(self.key_file), "--base-url", base or self.base, "--timeout", "10",
-                               "--busy-wait", "0", *extra], capture_output=True, text=True, timeout=60)
+        return in_process("replay_autonomous", [str(self.run), "--key-file", str(self.key_file), "--base-url",
+                                                base or self.base, *extra])
 
     def sent(self) -> list[dict]:
         """The bodies the fake API received, parsed."""
@@ -328,7 +366,7 @@ def oauth_loop(tmp_path, api):
 
 @pytest.fixture
 def single(tmp_path, api):
-    """A run of one record: the first of its chain and the last, so a mutation applies to it."""
+    """A run of one record: the first of its chain and the last."""
     return Setup(tmp_path, api, records=RECORDS[:1])
 
 

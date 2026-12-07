@@ -4,10 +4,10 @@
     uv run tools/compare_replay logs/<run-id>        offline, free, repeatable
 
 Reads extract/index.json, the recorded requests and assembled messages under
-extract/, the sessions that tools/replay --autonomous stored under
-replay_autonomous/ and the attempts that tools/replay --verbatim stored under
+extract/, the sessions that tools/replay_autonomous stored under
+replay_autonomous/ and the attempts that tools/replay_verbatim stored under
 replay_verbatim/ (and what earlier versions stored under session/ and
-replay/). It never opens the dump and sends nothing. Like tools/replay it
+replay/). It never opens the dump and sends nothing. Like the replay tools it
 refuses an extract that tools/verify has not passed: verify.json must have no
 FAIL and name the index.json present. The refusal is one line that names the
 way out, --force; a result made with --force says so in its second line, and
@@ -15,7 +15,7 @@ every row of it is marked as forced. Its first line says where the result
 goes (created file or updated file logs/<run-id>/compare_replay.json), then
 how many rows there are and how many failed, then the rows.
 
-Rows for sessions (--autonomous: a run replayed as a session of its own):
+Rows for sessions (tools/replay_autonomous: a run replayed as a session of its own):
 S1.<session>  every request of the session was accepted
 S2.<session>  every request has the input total the recording predicts: the first the recorded
               total, a later one the recorded total at its place of the script, plus the output
@@ -25,18 +25,20 @@ S3.<step>     more than half of the sessions that reached the step follow the sc
 S4.<step>     the final text answer of the step, replays against recording, measured as in D4
 SC            coverage: every place of the script was sent in at least one session
 SK.<session>  a session whose first request went out damaged: rejected, or counted differently
-Sessions sent with --adapt get rows of their own: S1a, S2a, S3a, S4a, SCa, SKa.
+Sessions of a recording made under the subscription, which are sent adapted,
+get rows of their own: S1a, S2a, S3a, S4a, SCa, SKa.
 
-Rows for attempts (--verbatim: recorded requests sent as they are). For a
-create record: D1.<record>.<attempt> and D2.<record>.<attempt> for every
+Rows for attempts (tools/replay_verbatim: recorded requests sent as they are).
+For a create record: D1.<record>.<attempt> and D2.<record>.<attempt> for every
 unmutated attempt, D3.<record> and D4.<record> once per record,
-K.<mutation>.<record>.<attempt> for every mutation attempt. For a continue
+K.<mutation>.<record>.<attempt> for every mutation attempt (damaged verbatim
+requests are no longer sent; the stored ones are still judged). For a continue
 record, which names a message of the recorded session: D1c, D2c, D3c and Kc,
 read the same way, counted apart; there is no D4c. Adapted attempts (a recording
-made under the subscription, sent with --adapt) get rows of their own, D1a,
+made under the subscription, sent adapted) get rows of their own, D1a,
 D2a, D3a, D4a, Ka and D1ca, D2ca, D3ca, and are never counted together with
 strict ones: they are no evidence for the strict claim. Sessions and attempts
-that tools/replay sent with --force get rows of their own as well, with an
+that a replay tool sent with --force get rows of their own as well, with an
 "f" at the end of the check name (S1f, D1f, D1cf, D1af, ...): they are no
 evidence at all. The counts line keeps sessions, adapted sessions, strict
 attempts, adapted attempts, continue attempts, adapted continue attempts and
@@ -74,8 +76,8 @@ D4_MIN_TEXTS = 3
 
 
 def stored_files(run_dir: Path, names: tuple[str, str], pattern: str) -> list[Path]:
-    """The files of that pattern under the directory tools/replay writes now and under the one it
-    wrote before 2026-12-04, the older first."""
+    """The files of that pattern under the directory a replay tool writes now and under the one
+    written before 2026-12-04, the older first."""
     return [path for name in reversed(names) for path in sorted((run_dir / name).glob(pattern))]
 
 
@@ -228,7 +230,7 @@ def adapted_text(attempt: dict) -> str:
 
 
 def forced_text(sent: dict) -> str:
-    """For an attempt or a session that tools/replay sent with --force: that it is forced, and why."""
+    """For an attempt or a session that a replay tool sent with --force: that it is forced, and why."""
     if not sent.get("forced"):
         return ""
     state = sent.get("verify")

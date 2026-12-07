@@ -3,23 +3,24 @@
 
     uv run tools/run_case --auth subscription A1      a case: one prompt, one session
     uv run tools/run_case --auth key A1-A5            a scenario: several cases in one session
-    uv run tools/run_case --auth key --model confirm A1-A5
+    uv run tools/run_case --auth key --model confirm-model A1-A5
     uv run tools/run_case --list                      what is defined in cases/*.toml and models.toml
     uv run tools/run_case --auth key --prompt "..."   ad-hoc run, not evidence; repeat for one session
     uv run tools/run_case --auth subscription --profile as-is A1   the machine's own configuration (see PROFILES)
 
 Every recording names its auth and its model. --auth has no default:
 subscription is the login claude already has, key is the owner's API key.
---model is a role of models.toml (dev, the default, or confirm) or a full
-model id; the id goes to every step as --model, so nothing depends on Claude
-Code's default model. An alias such as haiku is refused.
+--model is a role of models.toml (dev-model, the default, confirm-model or
+top-model) or a full model id; the id goes to every step as --model, so
+nothing depends on Claude Code's default model. An alias such as haiku is
+refused. top-model is never taken unless it is named.
 
 Prompt texts come from cases/<category>.toml. Each case is one `claude -p`
 invocation (a step): the first starts a fresh session, the following ones
 resume it. The first line printed is `created dir <logs-dir>/<run-id>`, the
 last one names the run directory again. Leaves logs/<run-id>/ with:
     manifest.json  flows.mitm  mitmdump.log
-    steps/NN/stdout.jsonl  steps/NN/stderr.txt
+    cli_output/NN/stdout.jsonl  cli_output/NN/stderr.txt   what claude -p printed in step NN
     scratch/00.json  scratch/NN.json   the files of the scratch directory (path, size)
                                        before the first step and after step NN
 
@@ -65,6 +66,7 @@ REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 from announce import announce  # noqa: E402
 import cases as cases_lib  # noqa: E402
+from extracted import CLI_OUTPUT_DIRS, OLD_MODEL_ROLES  # noqa: E402
 import keyfile  # noqa: E402
 
 KEY_VARIABLE = "ANTHROPIC_API_KEY"
@@ -74,7 +76,8 @@ AUTH_CHOICES = """\
 --auth is required, there is no default. Choose how the recording authenticates:
   --auth subscription   the login claude already has on this machine
   --auth key            the owner's API key, read from --key-file (costs API credits)"""
-MODEL_ROLES = ("dev", "confirm")
+MODEL_ROLES = ("dev-model", "confirm-model", "top-model")
+DEFAULT_MODEL_ROLE = "dev-model"
 # claude flags that this tool sets itself, or that would change what it controls (prompt, output
 # format, session, model, profile): a category may not put them into claude_args
 RESERVED_FLAGS = frozenset({
@@ -125,6 +128,9 @@ def resolve_model(value: str, models: dict) -> tuple[str, str | None]:
         return models[value], value
     if is_full_model_id(value):
         return value, None
+    if value in OLD_MODEL_ROLES:
+        raise ModelError(f"--model {value}: the roles are called {', '.join(MODEL_ROLES)} now; "
+                         f"{value} is {OLD_MODEL_ROLES[value]}")
     raise ModelError(f"--model {value}: neither a role of models.toml ({', '.join(MODEL_ROLES)}) nor a full model "
                      f"id; an alias can come to mean another model and is refused")
 
@@ -297,8 +303,9 @@ def main() -> int:
                          "of --key-file")
     ap.add_argument("--key-file", type=Path, default=keyfile.DEFAULT_KEY_FILE,
                     help="file holding the API key, mode 600; used with --auth key only")
-    ap.add_argument("--model", default="dev", metavar="dev|confirm|ID",
-                    help="a role of models.toml (default dev) or a full model id; passed to every step as --model")
+    ap.add_argument("--model", default=DEFAULT_MODEL_ROLE, metavar="dev-model|confirm-model|top-model|ID",
+                    help=f"a role of models.toml (default {DEFAULT_MODEL_ROLE}) or a full model id; passed to every "
+                         f"step as --model")
     ap.add_argument("--models-file", type=Path, default=REPO / "models.toml")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs-dir", type=Path, default=REPO / "logs")
@@ -324,7 +331,7 @@ def main() -> int:
             print(cases_lib.listing(catalog))
             print(f"Models ({args.models_file.name})")
             for role in MODEL_ROLES:
-                print(f"  {role:<8} {models[role]}" + ("  (default)" if role == "dev" else ""))
+                print(f"  {role:<14} {models[role]}" + ("  (default)" if role == DEFAULT_MODEL_ROLE else ""))
             return 0
         if args.auth is None:
             print(f"run_case: {AUTH_CHOICES}", file=sys.stderr)
@@ -385,7 +392,7 @@ def main() -> int:
         print(f"run_case: {scratch} would inherit instruction files: {', '.join(leaks)}", file=sys.stderr)
         return 2
     announce(args.logs_dir / run_id, "dir")
-    for d in (scratch, run_dir / "steps", run_dir / "scratch"):
+    for d in (scratch, run_dir / CLI_OUTPUT_DIRS[0], run_dir / "scratch"):
         d.mkdir(parents=True, exist_ok=False)
     if fixture:
         make_fixture(fixture, scratch)
@@ -461,7 +468,7 @@ def main() -> int:
                 flags += ["--resume", session_id]
             argv = [str(TOOLS / "viamitm"), "-p", str(args.port), "-c", str(ca), "--",
                     claude, "-p", prompt, *flags, *claude_args]
-            step_dir = run_dir / "steps" / f"{n:02d}"
+            step_dir = run_dir / CLI_OUTPUT_DIRS[0] / f"{n:02d}"
             step_dir.mkdir()
             step = {"n": n, "case": case_id, "prompt": prompt, "argv": argv, "started_at": utc_now()}
             manifest["steps"].append(step)

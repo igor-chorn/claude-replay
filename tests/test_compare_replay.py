@@ -1,4 +1,4 @@
-"""tools/compare_replay on attempts stored by tools/replay --verbatim: the D and K rows, strict and
+"""tools/compare_replay on attempts stored by tools/replay_verbatim: the D and K rows, strict and
 adapted, and the rows of continue records."""
 
 import json
@@ -13,14 +13,14 @@ from replay_setup import (  # noqa: F401
     api, busy_reply, compare_replay, oauth_setup, setup, statuses, stream, text_reply, tool_reply,
 )
 
-ADAPT = ("--adapt", "oauth-to-key")
 NO_SESSION = "session: 0 row(s), 0 FAIL; session adapted: 0 row(s), 0 FAIL; "
 NO_FORCED = "; forced: 0 row(s), 0 FAIL"
 NO_CONTINUE = "; continue: 0 row(s), 0 FAIL; continue adapted: 0 row(s), 0 FAIL" + NO_FORCED
 
 
-def no_listener(setup, record, *extra):
-    return setup.store(record, None, *extra, base=f"http://127.0.0.1:{free_port()}")
+def no_listener(setup, record, damaged=False):
+    store = setup.store_damaged if damaged else setup.store
+    return store(record, None, base=f"http://127.0.0.1:{free_port()}")
 
 
 def run_tool(setup):
@@ -54,9 +54,9 @@ def test_without_attempts_it_judges_nothing(setup):
 
 def test_needs_an_extract_of_the_known_format(setup):
     setup.store(3)
-    setup.edit_json("extract/index.json", lambda index: index.update(format_version=4))
+    setup.edit_json("extract/index.json", lambda index: index.update(format_version=3))
     done = run_tool(setup)
-    assert done.returncode == 2 and "has format_version 4, this tool reads 3" in done.stderr
+    assert done.returncode == 2 and "has format_version 3, this tool reads 4: run tools/extract again" in done.stderr
     (setup.run / "extract" / "index.json").unlink()
     done = run_tool(setup)
     assert done.returncode == 2 and "index.json not found: run tools/extract first" in done.stderr
@@ -65,7 +65,7 @@ def test_needs_an_extract_of_the_known_format(setup):
 
 def test_fails_when_the_recorded_message_is_not_the_one_in_the_index(setup):
     setup.store(3)
-    setup.store(3, None, "--mutation", "halve-system-message")
+    setup.store_damaged(3)
     message = setup.run / "extract" / "003.response.message.json"
     message.write_text(message.read_text().replace("sieve", "sleeve"))
     done, rows = setup.check()
@@ -141,7 +141,7 @@ def test_an_unreadable_attempt_is_a_failing_row(setup):
 def test_rows_carry_the_age_of_the_recording(setup):
     setup.store(3)
     setup.edit_attempt(3, 1, recording_age_seconds=4000)
-    setup.store(3, None, "--mutation", "halve-system-message")
+    setup.store_damaged(3)
     setup.edit_attempt(3, 2, recording_age_seconds=86461)
     done, rows = setup.check()
     assert rows[0][2].endswith("; recording 4000 s old (1 h 06 min)")
@@ -155,7 +155,7 @@ def test_rows_carry_the_age_of_the_recording(setup):
 def test_rate_limit_and_overload_say_nothing(setup, status, kind):
     busy = busy_reply(status, kind)
     assert setup.store(3, busy) == 1
-    setup.store(3, busy, "--mutation", "halve-system-message")
+    setup.store_damaged(3, busy)
     done, rows = setup.check()
     assert done.returncode == 0
     assert statuses(rows) == [("D1.3.1", "SKIP"), ("D2.3.1", "SKIP"), ("D3.3", "SKIP"), ("D4.3", "SKIP"),
@@ -411,13 +411,13 @@ ABSENT = "anthropic-thinking-prefix-mismatch header absent; recording "
 PRESENT = "anthropic-thinking-prefix-mismatch header present; recording "
 
 
-def test_k_rows_for_mutation_attempts(setup):
-    mutation = ("--mutation", "halve-system-message")
-    setup.store(3, BAD_REQUEST, *mutation)
-    setup.store(3, text_reply(usage=OTHER_TOTAL), *mutation)
-    setup.store(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT), *mutation)
-    setup.store(3, text_reply(complete=False, extra=[OVERLOADED]), "--mutation", "drop-last-exchange")
-    setup.store(3, text_reply(complete=False), "--mutation", "drop-last-exchange")
+def test_k_rows_for_the_mutation_attempts_of_earlier_runs(setup):
+    """Damaged verbatim requests are no longer sent; the stored ones are still judged."""
+    setup.store_damaged(3, BAD_REQUEST)
+    setup.store_damaged(3, text_reply(usage=OTHER_TOTAL))
+    setup.store_damaged(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT))
+    setup.store_damaged(3, text_reply(complete=False, extra=[OVERLOADED]), "drop-last-exchange")
+    setup.store_damaged(3, text_reply(complete=False), "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 1
     assert statuses(rows) == [("K.halve-system-message.3.1", "PASS"), ("K.halve-system-message.3.2", "PASS"),
@@ -434,9 +434,8 @@ def test_k_rows_for_mutation_attempts(setup):
 
 def test_k_row_says_whether_the_prefix_mismatch_header_came(setup):
     """The header is reported on a K row and changes nothing about its result."""
-    mutation = ("--mutation", "halve-system-message")
-    setup.store(3, text_reply(usage=OTHER_TOTAL) | {"headers": MISMATCH}, *mutation)
-    setup.store(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT) | {"headers": MISMATCH}, *mutation)
+    setup.store_damaged(3, text_reply(usage=OTHER_TOTAL) | {"headers": MISMATCH})
+    setup.store_damaged(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT) | {"headers": MISMATCH})
     done, rows = setup.check()
     assert statuses(rows) == [("K.halve-system-message.3.1", "PASS"), ("K.halve-system-message.3.2", "FAIL")]
     assert rows[0][2].startswith("accepted, total input tokens differ: original 33, damaged 32; " + PRESENT)
@@ -444,10 +443,10 @@ def test_k_row_says_whether_the_prefix_mismatch_header_came(setup):
 
 
 def test_k_needs_a_damaged_body_and_a_response(setup):
-    setup.store(3, None, "--mutation", "halve-system-message")
+    setup.store_damaged(3)
     _, meta = setup.attempt(3, 1)
     setup.edit_attempt(3, 1, request=meta["request"] | {"body_sha256": meta["request"]["recorded_body_sha256"]})
-    no_listener(setup, 3, "--mutation", "halve-system-message")
+    no_listener(setup, 3, damaged=True)
     _, rows = setup.check()
     assert statuses(rows) == [("K.halve-system-message.3.1", "FAIL"), ("K.halve-system-message.3.2", "SKIP")]
     assert "the body sent equals the recorded request body" in rows[0][2]
@@ -456,7 +455,7 @@ def test_k_needs_a_damaged_body_and_a_response(setup):
 
 def test_plain_and_mutation_attempts_of_one_record(setup):
     setup.store(3)
-    setup.store(3, text_reply(usage=OTHER_TOTAL), "--mutation", "drop-last-exchange")
+    setup.store_damaged(3, text_reply(usage=OTHER_TOTAL), "drop-last-exchange")
     setup.store(3)
     done, rows = setup.check()
     assert done.returncode == 0
@@ -472,9 +471,9 @@ ADAPTED_NOTE = "; adapted: oauth-to-key (drop-oauth-beta); recording "
 def test_adapted_attempts_get_a_rows(oauth_setup):
     setup = oauth_setup
     for _ in range(3):
-        assert setup.store(3, None, *ADAPT) == 0
-    setup.store(2, text_reply("Second answer."), *ADAPT)
-    setup.store(3, text_reply(usage=OTHER_TOTAL), *ADAPT, "--mutation", "drop-last-exchange")
+        assert setup.store(3) == 0
+    setup.store(2, text_reply("Second answer."))
+    setup.store_damaged(3, text_reply(usage=OTHER_TOTAL), "drop-last-exchange")
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
     assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 13 row(s), 0 FAIL" + NO_CONTINUE
@@ -493,7 +492,7 @@ def test_adapted_attempts_get_a_rows(oauth_setup):
 
 def test_a_failing_adapted_row_is_fail_and_is_counted_apart(oauth_setup):
     setup = oauth_setup
-    setup.store(3, BAD_REQUEST, *ADAPT)
+    setup.store(3, BAD_REQUEST)
     done, rows = setup.check()
     assert done.returncode == 1
     assert done.stdout.splitlines()[1] == NO_SESSION + "strict: 0 row(s), 0 FAIL; adapted: 4 row(s), 1 FAIL" + NO_CONTINUE
@@ -513,7 +512,7 @@ def test_strict_and_adapted_attempts_of_one_record_are_kept_apart(setup):
     setup.store(3, tool_reply(READ))
     setup.store(3)
     setup.store(3, tool_reply(READ))
-    setup.store(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT), "--mutation", "halve-system-message")
+    setup.store_damaged(3, text_reply(usage=SAME_TOTAL_OTHER_SPLIT))
     for attempt in (2, 4, 5):
         as_adapted(setup, 3, attempt)
     done, rows = setup.check()
@@ -622,7 +621,7 @@ def test_attempts_of_a_continue_record_get_c_rows_counted_apart(tmp_path, api):
 
 def test_adapted_attempts_of_a_continue_record_get_ca_rows(tmp_path, api):
     setup = Setup(tmp_path, api, records=THREAD_RECORDS, threads=True, auth_kind="oauth")
-    setup.store(2, text_reply("Hello there."), *ADAPT)
+    setup.store(2, text_reply("Hello there."))
     done, rows = setup.check()
     assert done.returncode == 0, done.stdout
     assert statuses(rows) == [("D1ca.2.1", "PASS"), ("D2ca.2.1", "PASS"), ("D3ca.2", "SKIP")]
@@ -639,7 +638,7 @@ def test_an_attempt_number_stored_twice_is_a_failing_row(setup):
     assert rows[0] == ["replay.1", "FAIL", "replay_verbatim/003/01: attempt 1 of record 3 is stored twice"]
 
 
-# ---- --force: judged without a passed verify, and what tools/replay sent with --force ----------
+# ---- --force: judged without a passed verify, and what a replay tool sent with --force ---------
 
 def test_compare_with_force_judges_and_marks_every_row(setup):
     setup.store(3)

@@ -1,6 +1,5 @@
-"""tools/replay against a local fake API server: what it refuses, what it sends, what it stores."""
+"""tools/replay_verbatim against a local fake API server: what it refuses, what it sends, what it stores."""
 
-import copy
 import hashlib
 import json
 import subprocess
@@ -12,17 +11,25 @@ import pytest
 from conftest import TOOLS, free_port
 from replay_setup import (  # noqa: F401
     BAD_REQUEST, BETA, ERROR_BODY, KEY, OAUTH_BETA, RECORDED_CREDENTIAL, RECORDS, SYSTEM_TEXT, THREAD_RECORDS, Setup,
-    api, busy_reply, oauth_setup, replay, setup, single, text_reply,
+    api, as_program, busy_reply, oauth_setup, replaying, setup, single, text_reply,
 )
 
 SENT = "sent 1 of 1 request(s)\n"
-ARGPARSE_VERBATIM = "--verbatim needs one of --record K and --all"
+ADAPTED = ("adapted: the recording was made under the subscription (auth kind oauth), every request goes out with "
+           "the API key and the value oauth-2025-04-20 is dropped from anthropic-beta (oauth-to-key); the results "
+           "are judged in rows of their own\n")
 
 
-def sending(setup, records="1", kinds="1 create", requests=1, attempts=1, how="strict", made="created") -> str:
-    return (f"{made} dir {setup.run / 'replay_verbatim'}\n"
-            f"sending {requests} recorded request(s) as they are, with the API key, {how}: record(s) {records} "
-            f"({kinds}) x {attempts} attempt(s)\n")
+def what(records="1", kinds="1 create", requests=1, attempts=1, how="strict", left_out=0) -> str:
+    return (f"{requests} request(s): record(s) {records} ({kinds}) as recorded x {attempts} attempt(s), with the API "
+            f"key, {how}" + (f"; {left_out} continue record(s) of the main chain left out" if left_out else "") + "\n")
+
+
+def sending(setup, records="1", kinds="1 create", requests=1, attempts=1, how="strict", made="created",
+            left_out=0) -> str:
+    """The first lines: where the output goes, what an adapted recording gets, how many requests are about to be made."""
+    return (f"{made} dir {setup.run / 'replay_verbatim'}\n" + (ADAPTED if how != "strict" else "")
+            + "sending " + what(records, kinds, requests, attempts, how, left_out))
 
 
 def one(setup, line) -> str:
@@ -50,82 +57,106 @@ print("EXIT", code, "MITMPROXY", loaded)
 """
 
 
-@pytest.mark.parametrize("tool, record, code", [("replay", None, 0), ("replay", 1, 0), ("compare_replay", None, 0)])
-def test_no_mitmproxy_is_imported(setup, tool, record, code):
+@pytest.mark.parametrize("tool, extra", [
+    ("replay_verbatim", ["--record", "1"]), ("replay_verbatim", ["--list"]), ("replay_autonomous", ["--list"]),
+    ("compare_replay", None),
+])
+def test_no_mitmproxy_is_imported(setup, tool, extra):
     if tool == "compare_replay":
         assert setup.store(2) == 0
         argv = [tool, str(setup.run)]
     else:
         setup.server.reply = text_reply()
-        argv = [tool, *setup.arguments(record, ())]
+        argv = [tool, *setup.arguments("all", extra)]
     done = subprocess.run([sys.executable, "-c", IMPORTS.format(argv=argv, tool=str(TOOLS / tool))],
                           capture_output=True, text=True, timeout=60)
-    assert done.stdout.splitlines()[-1] == f"EXIT {code} MITMPROXY []", done.stdout + done.stderr
+    assert done.stdout.splitlines()[-1] == "EXIT 0 MITMPROXY []", done.stdout + done.stderr
 
 
-@pytest.mark.parametrize("tool", ["replay", "compare_replay"])
+@pytest.mark.parametrize("tool", ["replay_autonomous", "replay_verbatim", "replaying.py", "compare_replay"])
 def test_sources_name_neither_the_dump_nor_mitmproxy(tool):
     source = (TOOLS / tool).read_text()
     assert "flows.mitm" not in source and "mitmproxy" not in source and "rundata" not in source
 
 
-# ---- the listing: sends nothing -------------------------------------------------------
+def test_the_tool_runs_as_a_program(setup):
+    setup.server.reply = text_reply()
+    done = as_program("replay_verbatim", setup.arguments(1))
+    assert done.returncode == 0 and done.stdout == one(setup, "record 1 attempt 1 (create): status 200\n")
+    assert setup.server.requests[0]["body"] == setup.recorded[0]
 
-def test_without_a_way_to_replay_it_lists_and_sends_nothing(setup):
+
+# ---- --list: what would be sent; sends nothing ------------------------------------------
+
+LISTED = "record step chain position kind class body_bytes model auth_kind attempts"
+
+
+def test_list_prints_what_would_be_sent_and_sends_nothing(setup):
     setup.store(3)
-    setup.store(3, None, "--mutation", "halve-system-message")
+    setup.store_damaged(3)
     setup.server.requests.clear()
+    stored = sorted(str(path) for path in setup.run.rglob("*"))
     setup.key_file.unlink()   # the listing needs no key
-    done = setup.send(None)
+    done = setup.listing("replay_verbatim")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert setup.server.requests == []
+    assert setup.server.requests == [] and sorted(str(path) for path in setup.run.rglob("*")) == stored
     lines = done.stdout.splitlines()
+    # no "created dir" line: nothing is written
     assert lines[0] == ("run synthetic: 3 inference record(s); recording auth kind api_key; model asked not "
-                        "recorded; extract format 3")
+                        "recorded; extract format 4")
     assert lines[1].startswith("verify: passed on this extract (index sha256 ")
     sizes = [len(body) for body in setup.recorded]
-    assert lines[2] == "record chain position kind class body_bytes model auth_kind complete attempts sendable"
-    assert lines[3:6] == [
-        f"     1 c1 1 create main {sizes[0]} claude-test api_key yes [0] strict",
-        f"     2 c1 2 create main {sizes[1]} claude-test api_key yes [0] strict",
-        f"     3 c1 3 create main {sizes[2]} claude-test api_key yes [strict 1, mutation 1] strict"]
-    assert lines[6:] == ["--verbatim --all would make 3 request(s) per attempt: record(s) 1, 2, 3 of the main chain "
-                         "(3 create)",
-                         "--autonomous would make up to 3 request(s) per session: 3 step(s) of the main chain; "
-                         "0 session(s) stored", "nothing sent"]
+    assert lines[2:] == [
+        LISTED,
+        f"     1 1 c1 1 create main {sizes[0]} claude-test api_key [0]",
+        f"     2 2 c1 2 create main {sizes[1]} claude-test api_key [0]",
+        f"     3 3 c1 3 create main {sizes[2]} claude-test api_key [strict 1, mutation 1]",
+        "would send " + what("1, 2, 3", "3 create", requests=3).rstrip(),
+        "nothing sent"]
     for text in (SYSTEM_TEXT, "prompt 3", RECORDED_CREDENTIAL):
         assert text not in done.stdout
 
 
-def test_listing_of_a_subscription_recording_names_the_adaptation(oauth_setup):
-    done = oauth_setup.send(None)
+def test_list_takes_the_options_of_the_call_into_account(setup):
+    done = setup.listing("replay_verbatim", "--record", "2", "--attempts", "3")
+    assert done.returncode == 0 and setup.server.requests == []
+    assert done.stdout.splitlines()[2:] == [
+        LISTED, f"     2 2 c1 2 create main {len(setup.recorded[1])} claude-test api_key [0]",
+        "would send " + what("2", requests=3, attempts=3).rstrip(), "nothing sent"]
+    refused(setup, setup.listing("replay_verbatim", "--attempts", "3", "--max-requests", "8"),
+            "9 request(s) needed (3 record(s) x 3 attempt(s)), --max-requests allows 8")
+
+
+def test_list_of_a_subscription_recording_names_the_adaptation(oauth_setup):
+    done = oauth_setup.listing("replay_verbatim")
     assert done.returncode == 0, done.stdout + done.stderr
     lines = done.stdout.splitlines()
-    assert "recording auth kind oauth" in lines[0]
-    assert all(line.endswith("oauth yes [0] adapted (--adapt oauth-to-key)") for line in lines[3:6])
+    assert "recording auth kind oauth" in lines[0] and lines[2] + "\n" == ADAPTED
+    assert all(line.endswith(" oauth [0]") for line in lines[4:7])
+    assert lines[7] == "would send " + what("1, 2, 3", "3 create", requests=3, how="adapted (oauth-to-key)").rstrip()
     assert oauth_setup.server.requests == []
 
 
-def test_listing_says_when_nothing_can_be_sent(setup):
+def test_list_is_refused_where_sending_is_and_forced_where_sending_is(setup):
     (setup.run / "verify.json").unlink()
-    done = setup.send(None)
-    assert done.returncode == 2 and setup.server.requests == []
-    assert done.stdout.splitlines()[1] == ("verify: verify has not been run on this recording; --force sends anyway, "
-                                           "marked as forced")
-    assert done.stdout.splitlines()[-1] == "nothing sent; as it stands, nothing can be sent"
+    not_verified(setup, setup.listing("replay_verbatim"), NOT_RUN)
+    done = setup.listing("replay_verbatim", "--force")
+    assert done.returncode == 0 and setup.server.requests == []
+    assert done.stdout.splitlines()[1] == f"forced: {NOT_RUN}; what is sent is stored as forced and is no evidence"
+    assert done.stdout.splitlines()[-1] == "nothing sent" and not (setup.run / "replay_verbatim").exists()
 
 
 # ---- refusals: nothing leaves, nothing is stored ---------------------------------------
 
 def refused(setup, done, complaint):
     assert done.returncode == 2 and complaint in done.stderr, done.stdout + done.stderr
-    assert done.stderr.startswith("replay: refused: ") and done.stdout == ""
+    assert done.stderr.startswith("replay_verbatim: refused: ") and done.stdout == ""
     assert setup.server.requests == []
     assert not (setup.run / "replay_verbatim").exists() and not (setup.run / "replay").exists()
     assert KEY not in done.stdout + done.stderr
 
 
-FORCE_HINT = " Run replay --force to send anyway.\n"
+FORCE_HINT = " Run replay_verbatim --force to send anyway.\n"
 NOT_RUN = "verify has not been run on this recording"
 FAILED = "verify failed on this recording (FAIL in T3.2, T3.3)"
 OUT_OF_DATE = "verify is out of date: it judged another extract/index.json than the one present"
@@ -190,7 +221,7 @@ def test_force_sends_although_verify_did_not_pass_and_marks_the_attempt(setup, s
     lines = done.stdout.splitlines()
     assert lines[0] == f"created dir {setup.run / 'replay_verbatim'}"
     assert lines[1] == f"forced: {why}; what is sent is stored as forced and is no evidence"
-    assert lines[2].startswith("sending 1 recorded request(s) as they are, ")
+    assert lines[2] == "sending " + what("3").rstrip()
     _, meta = setup.attempt(3, 1)
     assert meta["forced"] is True and meta["verify"] == state
 
@@ -215,8 +246,8 @@ def test_force_overrides_the_verify_gate_only(setup):
     refused(setup, setup.send(1, None, "--force"), "the manifest records an error, the run is not valid")
     setup.edit_json("manifest.json", lambda m: m.update(error=None))
     refused(setup, setup.send(4, None, "--force"), "no record 4; the run has 3 inference record(s)")
-    setup.edit_json("extract/index.json", lambda index: index.update(format_version=4))
-    refused(setup, setup.send(1, None, "--force"), "has format_version 4, this tool reads 3")
+    setup.edit_json("extract/index.json", lambda index: index.update(format_version=5))
+    refused(setup, setup.send(1, None, "--force"), "has format_version 5, this tool reads 4")
 
 
 def test_refuses_a_body_file_that_is_not_the_one_in_the_index(setup):
@@ -231,11 +262,11 @@ def test_refuses_a_body_file_that_is_not_the_one_in_the_index(setup):
 
 
 @pytest.mark.parametrize("version, complaint", [
-    (4, "has format_version 4, this tool reads 3\n"),
-    ("3", "has format_version '3', this tool reads 3\n"),
-    (2, "has format_version 2, this tool reads 3: run tools/extract again"),
-    (1, "has format_version 1, this tool reads 3: run tools/extract again"),
-    (None, "has format_version None, this tool reads 3: run tools/extract again"),
+    (5, "has format_version 5, this tool reads 4\n"),
+    ("4", "has format_version '4', this tool reads 4\n"),
+    (3, "has format_version 3, this tool reads 4: run tools/extract again"),
+    (1, "has format_version 1, this tool reads 4: run tools/extract again"),
+    (None, "has format_version None, this tool reads 4: run tools/extract again"),
 ])
 def test_refuses_an_index_of_another_format(setup, version, complaint):
     def change(index):
@@ -245,8 +276,8 @@ def test_refuses_an_index_of_another_format(setup, version, complaint):
             index["format_version"] = version
 
     setup.edit_json("extract/index.json", change)
-    for record in (1, None):
-        refused(setup, setup.send(record), complaint)
+    refused(setup, setup.send(1), complaint)
+    refused(setup, setup.listing("replay_verbatim"), complaint)
 
 
 def test_refuses_without_manifest_or_extract(setup):
@@ -274,9 +305,8 @@ def test_refuses_an_unknown_auth_kind(tmp_path, api):
     for flow in setup.flows:
         flow.request.headers["x-api-key"] = RECORDED_CREDENTIAL   # ... and an API key as well
     assert setup.prepare() == 0
-    for extra in ((), ("--adapt", "oauth-to-key")):
-        refused(setup, setup.send(1, None, *extra),
-                "record 1 was recorded with auth kind 'unknown': neither the API key nor the subscription")
+    refused(setup, setup.send(1),
+            "record 1 was recorded with auth kind 'unknown': neither the API key nor the subscription")
 
 
 def test_refuses_a_bad_key_file(setup):
@@ -289,49 +319,11 @@ def test_refuses_a_bad_key_file(setup):
     refused(setup, setup.send(1), "is missing or cannot be read")
 
 
-def test_refuses_an_unknown_record_and_an_inapplicable_mutation(setup):
+def test_refuses_an_unknown_record(setup):
     refused(setup, setup.send(4), "no record 4; the run has 3 inference record(s)")
-    refused(setup, setup.send(1, None, "--mutation", "halve-system-message"),
-            "--mutation applies to the last record of the main chain only (record 3), not to record 1")
-    refused(setup, setup.send("all", None, "--mutation", "drop-last-exchange"),
-            "--mutation goes with --record, not with --all")
 
 
-def test_refuses_a_mutation_that_does_not_apply(tmp_path, api):
-    plain = [record | {"new": [m for m in record["new"] if m["role"] != "system"]} for record in RECORDS[:1]]
-    setup = Setup(tmp_path, api, records=plain)
-    refused(setup, setup.send(1, None, "--mutation", "halve-system-message"),
-            "--mutation halve-system-message does not apply to record 1: the request has no system-role message")
-    refused(setup, setup.send(1, None, "--mutation", "drop-last-exchange"),
-            "--mutation drop-last-exchange does not apply to record 1: the request has no assistant message")
-
-
-# ---- two ways to replay; --record and --all belong to --verbatim ---------------------------
-
-def run_replay(setup, *arguments):
-    setup.server.reply, setup.server.replies = text_reply(), []
-    return subprocess.run([sys.executable, str(TOOLS / "replay"), str(setup.run), "--key-file", str(setup.key_file),
-                           "--base-url", setup.base, "--timeout", "10", *arguments],
-                          capture_output=True, text=True, timeout=60)
-
-
-@pytest.mark.parametrize("arguments, complaint", [
-    (("--record", "1"), "--record and --all belong to --verbatim"),
-    (("--all",), "--record and --all belong to --verbatim"),
-    (("--autonomous", "--record", "1"), "--record and --all belong to --verbatim"),
-    (("--autonomous", "--verbatim", "--all"), "--autonomous and --verbatim are two ways to replay: give one of them"),
-    (("--verbatim",), ARGPARSE_VERBATIM),
-    (("--verbatim", "--all", "--record", "1"), ARGPARSE_VERBATIM),
-    (("--session",), "unrecognized arguments: --session"),
-])
-def test_the_two_ways_are_chosen_by_a_flag_and_never_mixed(setup, arguments, complaint):
-    done = run_replay(setup, *arguments)
-    assert done.returncode == 2 and complaint in done.stderr and done.stdout == ""
-    assert setup.server.requests == []
-    assert not (setup.run / "replay_verbatim").exists() and not (setup.run / "replay_autonomous").exists()
-
-
-# ---- --verbatim: any record, as it is, and what it carries -----------------------------------
+# ---- any record, as it is, and what it carries ------------------------------------------------
 
 def test_a_later_create_record_is_sent_as_recorded_and_says_what_it_carries(setup):
     done = setup.send(3)
@@ -354,7 +346,7 @@ def test_a_later_create_record_is_sent_as_recorded_and_says_what_it_carries(setu
 
 
 def test_a_later_record_of_a_subscription_recording_is_sent_adapted(oauth_setup):
-    done = oauth_setup.send(2, None, "--adapt", "oauth-to-key")
+    done = oauth_setup.send(2)
     assert done.returncode == 0, done.stdout + done.stderr
     assert oauth_setup.server.requests[0]["body"] == oauth_setup.recorded[1]
     assert "record 2 attempt 1 (create, adapted oauth-to-key): status 200" in done.stdout
@@ -365,15 +357,23 @@ def threads(tmp_path, api):
     return Setup(tmp_path, api, records=THREAD_RECORDS, threads=True)
 
 
-def test_a_continue_record_is_sent_as_recorded_and_names_a_recorded_message(threads):
+def test_without_record_only_the_create_records_go_out_and_the_rest_is_counted(threads):
     setup = threads
-    done = setup.send(None)
+    done = setup.listing("replay_verbatim")
+    assert [line.split()[4] for line in done.stdout.splitlines()[3:5]] == ["create", "create"]
+    assert done.stdout.splitlines()[5:] == [
+        "would send " + what("1, 3", "2 create", requests=2, left_out=1).rstrip(), "nothing sent"]
+    done = setup.send("all")
     assert done.returncode == 0, done.stdout + done.stderr
+    assert sent_bodies(setup) == [1, 3]
     lines = done.stdout.splitlines()
-    assert [line.split()[3] for line in lines[3:6]] == ["create", "continue", "create"]
-    assert all(line.endswith("api_key yes [0] strict") for line in lines[3:6])
-    assert lines[6] == ("--verbatim --all would make 3 request(s) per attempt: record(s) 1, 2, 3 of the main chain "
-                        "(2 create, 1 continue)")
+    assert lines[:2] == sending(setup, "1, 3", "2 create", requests=2, left_out=1).splitlines()
+    assert lines[-1] == "sent 2 of 2 request(s)"
+    assert sorted(p.name for p in (setup.run / "replay_verbatim").iterdir()) == ["001", "003"]
+
+
+def test_a_continue_record_is_sent_when_it_is_named(threads):
+    setup = threads
     done = setup.send(2)
     assert done.returncode == 0, done.stdout + done.stderr
     (request,) = setup.server.requests
@@ -389,25 +389,23 @@ def test_a_continue_record_is_sent_as_recorded_and_names_a_recorded_message(thre
     assert meta["kind"] == "continue" and meta["recorded_material"]["names_recorded_message"] is True
 
 
-def test_a_rejected_continue_record_does_not_stop_the_batch(threads):
+def test_a_rejected_continue_record_is_a_result_and_not_an_error(threads):
     setup = threads
-    done = setup.send("all", None, replies=[text_reply(), BAD_REQUEST])
+    done = setup.send(2, None, "--attempts", "2", replies=[BAD_REQUEST, BAD_REQUEST])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert sent_bodies(setup) == [1, 2, 3]
+    assert sent_bodies(setup) == [2, 2]
     lines = done.stdout.splitlines()
-    assert lines[1] == ("sending 3 recorded request(s) as they are, with the API key, strict: record(s) 1, 2, 3 "
-                        "(2 create, 1 continue) x 1 attempt(s)")
+    assert lines[1] == "sending " + what("2", "1 continue", requests=2, attempts=2).rstrip()
     assert ("record 2 attempt 1 (continue): status 400, error invalid_request_error: messages.1: unexpected role; "
-            "a rejected continue record is a result, the batch goes on") in lines
-    assert lines[-2:] == ["record 3 attempt 1 (create): status 200",
-                          "sent 3 of 3 request(s); 1 continue record(s) rejected"]
+            "a rejected continue record is a result, not an error") in lines
+    assert lines[-1] == "sent 2 of 2 request(s); 2 continue record(s) rejected"
     assert setup.attempt(2, 1)[1]["response"]["status"] == 400
 
 
 def test_a_continue_record_that_gets_no_whole_answer_stops_the_batch(threads):
     setup = threads
-    done = setup.send("all", None, replies=[text_reply(), text_reply() | {"cut": True}])
-    assert done.returncode == 1 and sent_bodies(setup) == [1, 2]
+    done = setup.send(2, None, "--attempts", "3", replies=[text_reply(), text_reply() | {"cut": True}])
+    assert done.returncode == 1 and sent_bodies(setup) == [2, 2]
     assert done.stdout.splitlines()[-1] == "sent 2 of 3 request(s); stopped, 1 not sent"
 
 
@@ -417,7 +415,7 @@ def test_a_rejected_create_record_stops_the_batch(threads):
     assert done.returncode == 1 and sent_bodies(setup) == [1]
     assert done.stdout.splitlines()[-2:] == [
         "record 1 attempt 1 (create): status 400, error invalid_request_error: messages.1: unexpected role",
-        "sent 1 of 3 request(s); stopped, 2 not sent"]
+        "sent 1 of 2 request(s); stopped, 1 not sent"]
 
 
 def test_a_record_whose_kind_the_extract_does_not_say_is_refused(setup):
@@ -434,13 +432,13 @@ def test_a_record_whose_kind_the_extract_does_not_say_is_refused(setup):
 
 def test_attempts_are_numbered_after_those_an_earlier_version_stored(setup):
     assert setup.send(1).returncode == 0
-    (setup.run / "replay_verbatim").rename(setup.run / "replay")   # where tools/replay wrote before 2026-12-04
+    (setup.run / "replay_verbatim").rename(setup.run / "replay")   # where attempts went before 2026-12-04
     done = setup.send(1)
     assert done.returncode == 0 and done.stdout.startswith(f"created dir {setup.run / 'replay_verbatim'}\n")
     assert "record 1 attempt 2 (create): status 200" in done.stdout
     assert sorted(str(p.relative_to(setup.run)) for p in setup.run.glob("replay*/*/*")) == [
         "replay/001/01", "replay_verbatim/001/02"]
-    assert " [strict 2] strict" in setup.send(None).stdout.splitlines()[3]
+    assert setup.listing("replay_verbatim").stdout.splitlines()[3].endswith(" api_key [strict 2]")
 
 
 # ---- one request: what reaches the API --------------------------------------------------
@@ -459,7 +457,7 @@ def test_posts_the_recorded_body_with_three_recorded_headers(setup):
                             "host", "content-length"}
     assert headers["anthropic-version"] == "2023-06-01" and headers["anthropic-beta"] == BETA
     assert headers["content-type"] == "application/json"
-    assert headers["user-agent"] == replay.user_agent() and headers["user-agent"].startswith("claude-replay/0.")
+    assert headers["user-agent"] == replaying.user_agent() and headers["user-agent"].startswith("claude-replay/0.")
     # the key of the key file, never the credential seen in the recording
     assert headers["x-api-key"] == KEY
 
@@ -473,7 +471,7 @@ def test_posts_the_recorded_body_with_three_recorded_headers(setup):
     assert meta["request"]["body_sha256"] == meta["request"]["recorded_body_sha256"] \
         == hashlib.sha256(setup.recorded[0]).hexdigest()
     assert meta["request"]["headers"] == [["content-type", "application/json"], ["anthropic-version", "2023-06-01"],
-                                          ["anthropic-beta", BETA], ["user-agent", replay.user_agent()],
+                                          ["anthropic-beta", BETA], ["user-agent", replaying.user_agent()],
                                           ["x-api-key", "<redacted>"]]
     assert meta["response"]["status"] == 200 and meta["error"] is None
     assert ["request-id", "req_replay"] in meta["response"]["headers"]
@@ -530,13 +528,13 @@ def test_keeps_what_arrived_before_the_connection_broke(setup):
     assert meta["error"]["type"] == "IncompleteRead" and meta["response"]["status"] == 200
 
 
-# ---- --all, --attempts, --max-requests ------------------------------------------------
+# ---- without --record, --attempts, --max-requests ---------------------------------------
 
 def sent_bodies(setup):
     return [setup.recorded.index(request["body"]) + 1 for request in setup.server.requests]
 
 
-def test_all_sends_every_record_of_the_main_chain_in_order(setup):
+def test_without_record_every_create_record_of_the_main_chain_goes_out_in_order(setup):
     done = setup.send("all")
     assert done.returncode == 0, done.stdout + done.stderr
     assert sent_bodies(setup) == [1, 2, 3]
@@ -549,16 +547,13 @@ def test_all_sends_every_record_of_the_main_chain_in_order(setup):
         == ["001/01", "002/01", "003/01"]
 
 
-def test_all_of_a_run_of_one_record(single):
+def test_a_run_of_one_record(single):
     done = single.send("all")
     assert done.returncode == 0 and done.stdout == one(single, "record 1 attempt 1 (create): status 200\n")
-    assert single.send(None).stdout.splitlines()[-3:] == [
-        "--verbatim --all would make 1 request(s) per attempt: record(s) 1 of the main chain (1 create)",
-        "--autonomous would make up to 1 request(s) per session: 1 step(s) of the main chain; 0 session(s) stored",
-        "nothing sent"]
+    assert single.listing("replay_verbatim").stdout.splitlines()[-2:] == ["would send " + what().rstrip(), "nothing sent"]
 
 
-def test_all_leaves_out_records_of_other_chains(setup):
+def test_records_of_other_chains_go_out_only_when_named(setup):
     # a request of another class in step 2: a chain of its own, not part of the conversation
     aside = setup.flows[1].copy()
     aside.request.headers["x-claude-code-request-class"] = "aux"
@@ -566,14 +561,13 @@ def test_all_leaves_out_records_of_other_chains(setup):
     aside.request.timestamp_start = setup.flows[1].request.timestamp_start + 1
     setup.flows.insert(2, aside)
     setup.prepare()
-    # this synthetic aside is no valid chain start, so verify fails; replay only reads its result
+    # this synthetic aside is no valid chain start, so verify fails; the tool only reads its result
     setup.edit_json("verify.json", lambda result: [check.update(status="PASS") for check in result["checks"]])
 
-    done = setup.send(None)
-    assert ("--verbatim --all would make 3 request(s) per attempt: record(s) 1, 2, 4 of the main chain (3 create)"
-            in done.stdout)
-    assert done.stdout.splitlines()[5].startswith("     3 c2 1 create aux ")
-    assert done.stdout.splitlines()[5].endswith(" strict")
+    done = setup.listing("replay_verbatim")
+    assert "would send " + what("1, 2, 4", "3 create", requests=3).rstrip() in done.stdout
+    assert " aux " not in done.stdout
+    assert setup.listing("replay_verbatim", "--record", "3").stdout.splitlines()[3].startswith("     3 2 c2 1 create aux ")
     done = setup.send("all")
     assert done.returncode == 0, done.stdout + done.stderr
     assert sent_bodies(setup) == [1, 2, 3]   # the main chain; the aside was not sent
@@ -597,9 +591,9 @@ def test_attempts_repeats_the_selection(setup):
 
 
 def test_max_requests_refuses_a_larger_selection(setup):
-    # the default is 20
-    refused(setup, setup.send("all", None, "--attempts", "7"),
-            "21 request(s) needed (3 record(s) x 7 attempt(s)), --max-requests allows 20")
+    # the default is 200: a guard against a mistake
+    refused(setup, setup.send("all", None, "--attempts", "67"),
+            "201 request(s) needed (3 record(s) x 67 attempt(s)), --max-requests allows 200")
     refused(setup, setup.send(1, None, "--attempts", "2", "--max-requests", "1"),
             "2 request(s) needed (1 record(s) x 2 attempt(s)), --max-requests allows 1")
     done = setup.send(1, None, "--attempts", "2", "--max-requests", "2")
@@ -643,22 +637,9 @@ ADAPTED_STEP = {"step": "drop-oauth-beta", "header": "anthropic-beta", "removed_
                 "removed": 1}
 
 
-def test_a_subscription_recording_is_refused_without_adapt(oauth_setup):
-    for record in (1, "all"):
-        refused(oauth_setup, oauth_setup.send(record),
-                "record 1 was recorded under the subscription login (auth kind oauth): it is replayed only in "
-                "adapted form, with --adapt oauth-to-key")
-
-
-def test_adapt_is_refused_for_a_key_recording(setup):
-    for record in (1, "all"):
-        refused(setup, setup.send(record, None, "--adapt", "oauth-to-key"),
-                "--adapt oauth-to-key is for a recording made under the subscription login")
-
-
-def test_adapted_replay_drops_the_oauth_beta_and_nothing_else(oauth_setup):
+def test_a_subscription_recording_is_adapted_without_a_flag_and_the_first_lines_say_so(oauth_setup):
     setup = oauth_setup
-    done = setup.send(1, None, "--adapt", "oauth-to-key")
+    done = setup.send(1)
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout == (sending(setup, how="adapted (oauth-to-key)")
                            + "record 1 attempt 1 (create, adapted oauth-to-key): status 200\n" + SENT)
@@ -688,159 +669,29 @@ def test_adapted_replay_drops_the_oauth_beta_and_nothing_else(oauth_setup):
             assert KEY.encode() not in path.read_bytes(), path
 
 
-def test_adapted_batch_and_adapted_mutation(tmp_path, api):
-    setup = Setup(tmp_path, api, records=RECORDS[:1], auth_kind="oauth")
-    done = setup.send("all", None, "--adapt", "oauth-to-key", "--attempts", "2")
-    assert done.returncode == 0 and sent_bodies(setup) == [1, 1]
+def test_an_adapted_batch(oauth_setup):
+    setup = oauth_setup
+    done = setup.send("all", None, "--attempts", "2")
+    assert done.returncode == 0 and sent_bodies(setup) == [1, 2, 3, 1, 2, 3]
     assert all(dict(request["headers"])["anthropic-beta"] == BETA for request in setup.server.requests)
-    done = setup.send(1, None, "--adapt", "oauth-to-key", "--mutation", "halve-system-message")
-    assert done.returncode == 0
-    assert "record 1 attempt 3 (create, mutation halve-system-message, adapted oauth-to-key): status 200" in done.stdout
-    _, meta = setup.attempt(1, 3)
-    assert (meta["mutation"], meta["adaptation"]) == ("halve-system-message", "oauth-to-key")
-    assert setup.server.requests[-1]["body"] == replay.mutate(setup.recorded[0], "halve-system-message")
+    assert done.stdout.splitlines()[:3] == sending(setup, "1, 2, 3", "3 create", requests=6, attempts=2,
+                                                   how="adapted (oauth-to-key)").splitlines()
+    assert all(setup.attempt(record, n)[1]["adaptation"] == "oauth-to-key" for record in (1, 2, 3) for n in (1, 2))
 
 
-def test_adaptation_is_an_ordered_list_of_named_steps():
-    assert list(replay.ADAPTATIONS) == ["oauth-to-key"]
-    assert replay.ADAPTATIONS["oauth-to-key"]["for"] == "oauth"
-    assert [name for name, _ in replay.ADAPTATIONS["oauth-to-key"]["steps"]] == ["drop-oauth-beta"]
-
-    def adapted(*values):
-        headers = [("content-type", "application/json"), *(("anthropic-beta", value) for value in values)]
-        return replay.adapt(headers, "oauth-to-key")
-
-    headers, changes = adapted("a-1, oauth-2025-04-20 ,b-2")
-    assert headers == [("content-type", "application/json"), ("anthropic-beta", "a-1,b-2")]
-    assert changes == [ADAPTED_STEP]
-    # a header line that held nothing else is not sent empty
-    headers, changes = adapted("oauth-2025-04-20", "c-3")
-    assert headers == [("content-type", "application/json"), ("anthropic-beta", "c-3")] and changes == [ADAPTED_STEP]
-    # nothing to remove: sent as recorded, and the attempt says so
-    headers, changes = adapted("a-1,oauth-2025-04-200")
-    assert headers[1] == ("anthropic-beta", "a-1,oauth-2025-04-200") and changes == [ADAPTED_STEP | {"removed": 0}]
+def test_a_key_recording_is_sent_as_recorded(setup):
+    done = setup.send(1)
+    assert "adapted" not in done.stdout and dict(setup.server.requests[0]["headers"])["anthropic-beta"] == BETA
+    assert setup.attempt(1, 1)[1]["adaptation"] is None
 
 
-# ---- mutations -----------------------------------------------------------------------
-
-def rest(body: dict) -> dict:
-    return {key: value for key, value in body.items() if key != "messages"}
-
-
-def test_drop_last_exchange_removes_an_adjacent_prompt_and_answer(setup):
-    """A fable-shaped end: the last answer follows its prompt directly. Two messages go, as before."""
-    original = json.loads(setup.recorded[2])
-    mutated = json.loads(replay.mutate(setup.recorded[2], "drop-last-exchange"))
-    roles = [m["role"] for m in original["messages"]]
-    assert roles == ["user", "system", "assistant", "user", "assistant", "user"]
-    assert mutated["messages"] == original["messages"][:3] + original["messages"][5:]
-    assert mutated["messages"][-1] == original["messages"][-1]
-    assert rest(mutated) == rest(original)
-
-
-def test_drop_last_exchange_removes_what_stands_between_prompt_and_answer(setup):
-    """A haiku-shaped conversation: a system-role message after every prompt (F-058). Three messages go."""
-    original = json.loads(setup.recorded[2])
-    turn = [{"role": "user", "content": "prompt {n}"}, {"role": "system", "content": [{"type": "text", "text": "note"}]},
-            {"role": "assistant", "content": [{"type": "text", "text": "answer {n}"}]}]
-    messages = []
-    for n in (1, 2, 3):
-        messages += json.loads(json.dumps(turn).replace("{n}", str(n)))
-    original["messages"] = messages + [{"role": "user", "content": "prompt 4"}, {"role": "system", "content": "note"}]
-    assert [m["role"][0] for m in original["messages"]] == list("usausausaus")
-    raw = replay.mutate(json.dumps(original).encode(), "drop-last-exchange")
-    mutated = json.loads(raw)
-    # the third prompt, its system-role message and its answer are gone; the final prompt and what follows stay
-    assert mutated["messages"] == original["messages"][:6] + original["messages"][9:]
-    assert [m["role"][0] for m in mutated["messages"]] == list("usausaus")
-    assert rest(mutated) == rest(original)
-
-
-def test_drop_last_exchange_on_the_first_exchange_and_on_a_trailing_answer(setup):
-    # record 2: user, system, assistant, user — the nearest user message is the very first one
-    original = json.loads(setup.recorded[1])
-    assert [m["role"] for m in original["messages"]] == ["user", "system", "assistant", "user"]
-    mutated = json.loads(replay.mutate(setup.recorded[1], "drop-last-exchange"))
-    assert mutated["messages"] == original["messages"][3:] and rest(mutated) == rest(original)
-    # nothing after the answer: it is removed all the same
-    original["messages"] = original["messages"][:3]
-    mutated = json.loads(replay.mutate(json.dumps(original).encode(), "drop-last-exchange"))
-    assert mutated["messages"] == [] and rest(mutated) == rest(original)
-
-
-def test_drop_last_exchange_refuses_only_without_an_answer_or_a_prompt_before_it(setup):
-    body = json.loads(setup.recorded[2])
-
-    def mutate(messages):
-        return replay.mutate(json.dumps(body | {"messages": messages}).encode(), "drop-last-exchange")
-
-    answer = {"role": "assistant", "content": "a"}
-    with pytest.raises(replay.MutationError, match="the request has no assistant message$"):
-        mutate([{"role": "user", "content": "p"}, {"role": "system", "content": "s"}])
-    with pytest.raises(replay.MutationError, match="no user message before the last assistant message"):
-        mutate([{"role": "system", "content": "s"}, answer, {"role": "user", "content": "p"}])
-    with pytest.raises(replay.MutationError, match="the request has no messages list"):
-        replay.mutate(json.dumps({k: v for k, v in body.items() if k != "messages"}).encode(), "drop-last-exchange")
-    # the last answer decides, not an earlier one
-    earlier = [{"role": "user", "content": "p"}, answer, {"role": "system", "content": "s"}, answer]
-    assert json.loads(mutate(earlier))["messages"] == []
-
-
-def test_halve_system_message_takes_the_first_of_several(setup):
-    original = json.loads(setup.recorded[2])
-    original["messages"].insert(4, {"role": "system", "content": "a second system-role message"})
-    mutated = json.loads(replay.mutate(json.dumps(original).encode(), "halve-system-message"))
-    expected = copy.deepcopy(original)
-    expected["messages"][1]["content"] = SYSTEM_TEXT[:len(SYSTEM_TEXT) // 2]
-    assert mutated == expected
-
-
-@pytest.mark.parametrize("as_block", [False, True])
-def test_halve_system_message_cuts_only_that_text(setup, as_block):
-    original = json.loads(setup.recorded[2])
-    if as_block:
-        original["messages"][1]["content"] = [{"type": "text", "text": SYSTEM_TEXT,
-                                               "cache_control": {"type": "ephemeral"}}]
-    mutated = json.loads(replay.mutate(json.dumps(original).encode(), "halve-system-message"))
-    expected = copy.deepcopy(original)
-    half = SYSTEM_TEXT[:len(SYSTEM_TEXT) // 2]
-    if as_block:
-        expected["messages"][1]["content"][0]["text"] = half
-    else:
-        expected["messages"][1]["content"] = half
-    assert mutated == expected and mutated != original
-
-
-def test_mutations_that_do_not_apply_raise(setup):
-    body = json.loads(setup.recorded[2])
-    with pytest.raises(replay.MutationError, match="the request has no assistant message"):
-        replay.mutate(setup.recorded[0], "drop-last-exchange")
-    no_system = json.dumps(body | {"messages": [m for m in body["messages"] if m["role"] != "system"]}).encode()
-    with pytest.raises(replay.MutationError, match="no system-role message"):
-        replay.mutate(no_system, "halve-system-message")
-    with pytest.raises(replay.MutationError, match="not valid JSON"):
-        replay.mutate(b"{", "halve-system-message")
-
-
-def test_mutation_keeps_non_ascii_text_and_stays_valid_json(setup):
-    body = json.loads(setup.recorded[2])
-    body["messages"][0]["content"][0]["text"] = "Привет — 你好"
-    mutated = replay.mutate(json.dumps(body, ensure_ascii=False).encode(), "halve-system-message")
-    assert "Привет — 你好".encode() in mutated
-    assert json.loads(mutated)["messages"][0] == body["messages"][0]
-
-
-def test_a_mutation_attempt_sends_and_stores_the_damaged_body(single):
-    """On a run of one record: the last of its main chain, where a mutation goes."""
-    setup = single
-    done = setup.send(1, None, "--mutation", "halve-system-message")
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout == (sending(setup, how="strict, mutation halve-system-message")
-                           + "record 1 attempt 1 (create, mutation halve-system-message): status 200\n" + SENT)
-    (request,) = setup.server.requests
-    assert request["body"] == replay.mutate(setup.recorded[0], "halve-system-message") != setup.recorded[0]
-    folder, meta = setup.attempt(1, 1)
-    assert meta["mutation"] == "halve-system-message"
-    assert (folder / "request.body").read_bytes() == request["body"]
-    assert meta["request"]["body_sha256"] == hashlib.sha256(request["body"]).hexdigest()
-    assert meta["request"]["recorded_body_sha256"] == hashlib.sha256(setup.recorded[0]).hexdigest()
+def test_verbatim_requests_are_never_damaged(setup):
+    """The mutations of the record-by-record replay are gone from the sending side."""
+    for removed in (["--mutation", "halve-system-message"], ["--damaged"]):
+        done = setup.send(3, None, *removed)
+        assert done.returncode == 2 and "unrecognized arguments" in done.stderr
+    assert setup.server.requests == [] and not (setup.run / "replay_verbatim").exists()
+    assert setup.send(3).returncode == 0
+    folder, meta = setup.attempt(3, 1)
+    assert meta["mutation"] is None and not (folder / "request.body").exists()
+    assert setup.server.requests[0]["body"] == setup.recorded[2]

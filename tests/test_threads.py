@@ -50,7 +50,7 @@ def change_request(run, flow_index, change):
 
 
 def change_cli(run, step, change):
-    path = run / "steps" / f"{step:02d}" / "stdout.jsonl"
+    path = run / "cli_output" / f"{step:02d}" / "stdout.jsonl"
     events = change([json.loads(line) for line in path.read_text().splitlines()])
     path.write_text("".join(json.dumps(event) + "\n" for event in events))
 
