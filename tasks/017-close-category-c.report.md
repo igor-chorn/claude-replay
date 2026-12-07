@@ -36,6 +36,10 @@ Status: done — 1 recording (C4, haiku) and 27 of 45 replay requests (B 10, C 1
 
 ## Suggestions
 - `my-logs/` in the repository root is not covered by `.gitignore`; its extracts are of format 2 and need `extract` and `verify` again.
+- Added after the task, from the owner, 2026-12-04 and 2026-12-07 (nothing of it is implemented):
+  - Rename the folder `steps/` of a run directory to `agent_output/`: it holds what `claude -p` printed in each step. It touches `run_case`, the shared reading of a run, the tests, the HOWTO and every stored recording.
+  - Rename `NNN.response.events.jsonl` to `NNN.response.sse.jsonl`, to show that it is made from `NNN.response.sse`. A new `format_version`; every stored extract has to be made again.
+  - Call the model roles `dev-model` and `confirm-model` everywhere instead of `dev` and `confirm` (`models.toml`, `run_case --model` and `--list`, the gate wording of the plan, the HOWTO, reports); `--model` takes `dev-model`, `confirm-model` or a full model id. The owner also asked whether the top model should be allowed: a full id passes `--model` already, a role for it is the planner's call.
 
 ## Category gate for C
 - **Item 1, `dev` run (`C1-C5`, haiku): met.** A recording with the API key — met. `verify` all PASS — met (27 rows). Replayed three times as a session — met. S1 and S2 PASS in all three — met. SC PASS — met (10 of 10 places). SK PASS — met.
