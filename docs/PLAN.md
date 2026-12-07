@@ -1,6 +1,6 @@
 # Plan
 
-Owner of this file: planning chat. Last updated: 2026-12-04 (after report 017; category C closed).
+Owner of this file: planning chat. Last updated: 2026-12-07 (two replay tools; names; model roles).
 
 ## Goal
 
@@ -116,8 +116,8 @@ show: that the model repeats itself. Its answer, and once even its choice
 between text and a tool call, varies between identical requests.
 
 **Category A is closed (2026-12-02).** Both gate items are met on Claude Code
-2.1.333: `dev` (`claude-haiku-5-5`) with 17 verify rows and 42 compare rows
-all PASS, both K mutations included; `confirm` (`claude-sonnet-5-5`) with 17
+2.1.333: `dev-model` (`claude-haiku-5-5`) with 17 verify rows and 42 compare rows
+all PASS, both K mutations included; `confirm-model` (`claude-sonnet-5-5`) with 17
 verify rows PASS and D1, D2 PASS on every record (tasks 011, 012). The older
 `claude-fable-5-2` key recording stands at 41 PASS and 1 SKIP since D4 needs
 three text replays (F-066); it is not part of the gate and gets no more
@@ -149,7 +149,7 @@ The authoritative text is `cases/C.toml`. Owner's decisions for this category:
 
 Stages:
 
-1. **Exploration** (task 013): **done.** Six recordings on `dev` under the
+1. **Exploration** (task 013): **done.** Six recordings on `dev-model` under the
    subscription. P1, P2, T1, T3 pass; every T2 pair failed, for one reason:
    inside a step Claude Code does not resend the conversation. After a tool
    call it sends a short request that continues a thread kept by the server
@@ -170,8 +170,8 @@ Stages:
    15 of 15 steps; category C sessions on the key recording all ask for one
    more tool call somewhere (F-084).
 4. **Category gate** (task 016): S2 by the rule of F-083 and the coverage
-   row SC — done; category A met on `confirm`; category C stopped at `verify`.
-5. **Task 017**: **done.** Rule R1; the `confirm` run of category C passes;
+   row SC — done; category A met on `confirm-model`; category C stopped at `verify`.
+5. **Task 017**: **done.** Rule R1; the `confirm-model` run of category C passes;
    a recorded `continue` request is never accepted verbatim (F-102).
 
 Categories B and D–I (search, project work, agents, errors, permissions, MCP,
@@ -180,11 +180,15 @@ subagents) come later and are out of scope until this file says otherwise.
 ## Models
 
 - Every recording names its model explicitly; nothing relies on Claude Code's
-  default. The ids live in `models.toml` at the repository root: `dev`
-  (`claude-haiku-5-5`), the default for every recording, and `confirm`
-  (`claude-sonnet-5-5`).
-- `run_case --model dev|confirm|<full id>`; default `dev`. The full id is
-  passed to every step and written to the manifest together with the role.
+  default. The ids live in `models.toml` at the repository root, under three
+  roles: `dev-model` (`claude-haiku-5-5`), the default for every recording;
+  `confirm-model` (`claude-sonnet-5-5`), the run that closes a category; and
+  `top-model` (`claude-fable-5-2`), the model the owner's account gets by
+  default. `top-model` is optional: the owner may run any category on it, the
+  gate does not ask for it.
+- `run_case --model dev-model|confirm-model|top-model|<full id>`; default
+  `dev-model`. The full id is passed to every step and written to the
+  manifest together with the role.
 - A recording is consistent with its model when every inference request of
   class `main` names exactly the model asked for, and every response to such
   a request names that id or that id followed by a date suffix. Requests of
@@ -199,11 +203,11 @@ subagents) come later and are out of scope until this file says otherwise.
 
 A category is closed, and the next one may start, only when both exist.
 
-1. **`dev` run**: a recording with the API key; `verify` all PASS; the run
+1. **`dev-model` run**: a recording with the API key; `verify` all PASS; the run
    replayed three times as a session; S1 and S2 PASS in all three; SC PASS
    (every place of the script sent in at least one session); SK PASS. S3 and
    S4 are reported.
-2. **`confirm` run**: a recording with the API key; `verify` all PASS; the
+2. **`confirm-model` run**: a recording with the API key; `verify` all PASS; the
    run replayed as a session, once or twice; S1 and S2 PASS. SC is reported.
 
 History of item 1: as fixed on 2026-12-03, before any session-replay data, it
@@ -217,9 +221,9 @@ after the data, and is recorded as such.
 
 **Category A is closed again, now by autonomous replay (2026-12-04):** both
 items met (tasks 015, 016).
-**Category C is closed (2026-12-04):** both items met (tasks 015–017). `dev`
+**Category C is closed (2026-12-04):** both items met (tasks 015–017). `dev-model`
 on haiku: 27 verify rows PASS, three sessions, S1, S2 PASS, SC 10 of 10
-places, SK PASS. `confirm` on sonnet: 27 verify rows PASS (R1 in three
+places, SK PASS. `confirm-model` on sonnet: 27 verify rows PASS (R1 in three
 pairs), one session, 10 of 10 requests accepted, S1, S2 PASS, SC 10 of 10.
 
 **Next category: not chosen yet.** The owner decides; no task for it exists.
@@ -230,14 +234,18 @@ category; a task for a new category is not written before the gate is met.
 ## Pipeline
 
 ```
-run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
-(record)     (to JSON)    (log is     (send)      (replay matches)
-                          consistent)
+run_case -> extract -> verify -> replay_autonomous -> compare_replay
+(record)   (to JSON)  (log is    (send, as a        (replay matches)
+                      consistent) session of its own)
+
+                                 replay_verbatim     (beside it, on request:
+                                                      recorded requests as they are)
 ```
 
-- `verify` judges the recording only: P1, P2, T1, T2, T3. No API.
-- `replay` only sends. `compare_replay` only judges stored replay responses:
-  D1–D4 and K. No API. Both refuse an extract that `verify` has not passed.
+- `verify` judges the recording only: P1, P2, T1, T2, T3, T4. No API.
+- `replay_autonomous` and `replay_verbatim` only send. `compare_replay` only
+  judges stored replay responses. All three refuse an extract that `verify`
+  has not passed, unless forced.
 - From `extract` on, the JSON files under `extract/` are the interface. Only
   `extract` and `verify` read `flows.mitm`. `extract/index.json` carries a
   `format_version`.
@@ -247,12 +255,21 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 | Tool | Purpose |
 |---|---|
 | `tools/viamitm` | run one command with proxy env vars set, without touching the shell env |
-| `tools/run_case` | start capture, run a case or a scenario, save CLI output and a manifest |
+| `tools/run_case` | start capture, run a case or a scenario, save the CLI output and a manifest |
 | `tools/inventory` | sanitized overview of a recorded run (P1); first lines: auth kind and model |
 | `tools/extract` | recording → JSON: one record per `/v1/messages` call, grouped into chains |
-| `tools/verify` | the recording is consistent: P1, P2, T1, T2, T3 |
-| `tools/replay` | send recorded requests again, from the JSON files only |
-| `tools/compare_replay` | the replays match the recording: D1–D4, K |
+| `tools/verify` | the recording is consistent: P1, P2, T1–T4 |
+| `tools/replay_autonomous` | replay a run as a session of its own; the one the category gate looks at |
+| `tools/replay_verbatim` | send recorded requests as they are |
+| `tools/compare_replay` | the replays match the recording: S1–S4, SC, SK; D rows for verbatim attempts |
+
+Files of a run directory: `flows.mitm`, `manifest.json`, `mitmdump.log`,
+`cli_output/NN/` (what `claude -p` printed in step NN; `steps/` in recordings
+made before 2026-12-07), `scratch/`, `extract/`, `verify.json`,
+`replay_autonomous/`, `replay_verbatim/`, the result of `compare_replay`.
+In `extract/`, the three files of a response belong together:
+`NNN.response.sse` (the stream), `NNN.response.sse.jsonl` (its events, one per
+line), `NNN.response.message.json` (the answer assembled from them).
 
 ## Recording rules
 
@@ -286,55 +303,60 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 
 - A replay is always sent with the owner's API key, read from the key file
   and never written anywhere. Our code never sends a subscription token.
-- `replay` reads only `manifest.json` and the files under `extract/`. It
-  sends a record only if `verify` passed on this extract (its result file
-  shows no FAIL and names the same `index.json`) and the sha256 of the body
-  file equals the one in `index.json`.
-- **`--force`** (owner, 2026-12-04) lets `replay` and `compare_replay` work
-  on a recording that `verify` has not passed: a FAIL, no verify result, or
-  one that is out of date. The refusal names the flag. Nothing else is
-  overridden: not a body whose sha256 differs, not an unknown format, not the
-  check before sending of an autonomous replay. What is made with `--force`
-  is marked as forced and never counts for a category gate. It is for looking
-  at what happens, not for evidence.
-- **Two ways to replay**, chosen by a flag; one of the two is required to
-  send anything, and they are never combined.
-  - `replay <run-dir> --autonomous` is the main one: the autonomous session
-    described below, and the only one the category gate looks at. Options:
-    `--attempts N`, `--mutation halve-system-message`, `--adapt`.
+- Both replay tools read only `manifest.json` and the files under
+  `extract/`. They send only if `verify` passed on this extract (its result
+  file shows no FAIL and names the same `index.json`) and the sha256 of the
+  body file equals the one in `index.json`.
+- **`--force`** (owner, 2026-12-04) lets the replay tools and
+  `compare_replay` work on a recording that `verify` has not passed: a FAIL,
+  no verify result, or one that is out of date. The refusal names the flag.
+  Nothing else is overridden: not a body whose sha256 differs, not an unknown
+  format, not the check before sending of an autonomous replay. What is made
+  with `--force` is marked as forced and never counts for a category gate. It
+  is for looking at what happens, not for evidence.
+- **Two tools, two ways to replay, never mixed** (owner, 2026-12-07; they were
+  two flags of one tool before).
+  - `replay_autonomous <run-dir>` runs one autonomous session, described
+    below; the only way the category gate looks at. `--damaged` sends the
+    first request of the session damaged and nothing after it (for SK).
     Stored under `<run-dir>/replay_autonomous/`.
-  - `replay <run-dir> --verbatim` is the option (owner, 2026-12-04):
-    recorded requests sent as they are. It needs `--record K` or `--all`.
-    Options: `--attempts N`, `--mutation NAME`, `--adapt`. Stored under
+  - `replay_verbatim <run-dir>` sends every full (`create`) record of the main
+    chain as recorded, in order, and says how many `continue` records it left
+    out. `--record K` sends one record, whatever its kind. Stored under
     `<run-dir>/replay_verbatim/`.
-  - `replay <run-dir>` alone sends nothing and lists what could be sent.
-- **Verbatim replay.** Any record of the main chain may be sent; `--all`
-  sends them all in order, `--attempts N` repeats that. Each record is an
-  independent request and carries what was recorded: a later full request has
-  the recorded answers, thinking blocks and ids as history. The tool says so
-  for every such request (how many recorded answers and ids it carries).
-  - A `continue` record is sent as recorded too. It names a message of the
-    recorded session, so its fate depends on whether the server still holds
-    that thread; a rejection is a result, not an error, and does not stop a
-    batch. In practice it is never accepted (F-102, 16 attempts on 13
-    records): seconds after the recording the API answers 400, because the
-    response it names has already been continued once, by the recorded
-    session itself; from about ten minutes on it answers 404, the thread
-    state being gone. So `--verbatim --all` sends the `create` records only
-    and says how many `continue` records it left out; a `continue` record
-    goes out only when named with `--record K`, and its `D1c` row is expected
-    to fail.
-  - Verbatim attempts are judged by D1–D4 and K as in category A; `continue`
-    attempts get rows of their own (`D1c`, `D2c`, `D3c`).
+  - Both: `--attempts N` (default 1), `--force`, `--key-file`,
+    `--max-requests M` (default 200, a guard against a mistake, not a
+    budget), `--list` (print what would be sent, send nothing). Before
+    sending, each prints how many requests it is about to make.
+  - A recording made under the subscription is adapted by itself (the OAuth
+    value dropped from `anthropic-beta`); the tool says so in its first
+    lines, and the results keep their rows of their own (`a`).
+  - Nothing else is an option: timeouts and the wait before repeating a 429
+    or 529 are fixed.
+- **Verbatim replay.** Each record is an independent request and carries what
+  was recorded: a later full request has the recorded answers, thinking
+  blocks and ids as history. The tool says so for every such request (how
+  many recorded answers and ids it carries).
+  - A `continue` record names a message of the recorded session and is never
+    accepted (F-102, 16 attempts on 13 records): seconds after the recording
+    the API answers 400, because the response it names has already been
+    continued once, by the recorded session itself; from about ten minutes on
+    it answers 404, the thread state being gone. It goes out only when named
+    with `--record K`; a rejection is a result, not an error, and its `D1c`
+    row is expected to fail.
+  - Verbatim attempts are judged by D1–D4; `continue` attempts get rows of
+    their own (`D1c`, `D2c`, `D3c`). Damaged verbatim requests (K) are no
+    longer sent; the stored ones of category A stay readable.
   - Verbatim replay is for looking at one request on its own and for the
     exact comparison record by record. It never counts for the category gate.
 - **Every tool says first where its output goes**: its first line is
   `created dir <path>` or `created file <path>` (`updated` instead of
   `created` when the path existed). `run_case`: the run directory.
   `extract`: `<run-dir>/extract`. `verify`: `<run-dir>/verify.json`.
-  `replay --verbatim`: `<run-dir>/replay_verbatim`. `replay --autonomous`:
+  `replay_verbatim`: `<run-dir>/replay_verbatim`. `replay_autonomous`:
   `<run-dir>/replay_autonomous`. `compare_replay`: its result file. A tool
-  that writes nothing (`inventory`, a `replay` listing) prints no such line.
+  that writes nothing (`inventory`, a replay tool with `--list`) prints no
+  such line.
 - **The replay session is autonomous (owner's global principle,
   2026-12-03).** A replay is a session of its own. Whatever the model or the
   server produced in the recorded session is not sent: not its answers, not
@@ -405,10 +427,8 @@ run_case  ->  extract  ->  verify  ->  replay  ->  compare_replay
 - Every response is stored raw; `compare_replay` can be run again at any time.
 - Replay never executes tools; it only compares what the model asks for.
 - The age of the recording at the time of each replay is stored and reported.
-- K mutations are applied to the last record of the main chain only.
-  `drop-last-exchange` removes the last `assistant` message and everything
-  before it back to and including the nearest `user` message (on some models
-  a `system`-role message stands between the two, F-058); the final prompt
-  and whatever follows the removed answer stay.
-  `halve-system-message` halves the text of the first `system`-role message in
-  `messages`.
+- One deliberate damage is left, for SK: `halve-system-message` on the first
+  request of an autonomous session (the text of the first `system`-role
+  message in `messages` cut to half). The mutations of the record-by-record
+  replay (`drop-last-exchange`, and `halve-system-message` on the last
+  record) were used for category A and are no longer sent.

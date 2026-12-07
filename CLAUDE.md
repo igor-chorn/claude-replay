@@ -59,23 +59,26 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
    `docs/OPEN_QUESTIONS.ru.md`, `cases/*.toml`,
    `fixtures/*.toml`, `models.toml`, or `tasks/*.md` (except your own `*.report.md`). If they are wrong, say so in the report.
 8. **Every recording names its model and its auth.** `run_case` gets the
-   model from `models.toml` (`dev` unless the task says otherwise) and
+   model from `models.toml` (`dev-model` unless the task says otherwise;
+   `confirm-model` and `top-model` only when the task names them) and
    `--auth` has no default. Never rely on Claude Code's default model.
-9. **Two ways to replay, never mixed.** `replay --autonomous` is the main
-   one: it sends nothing that the model or the server produced in the
+9. **Two ways to replay, two tools, never mixed.** `replay_autonomous` is the
+   main one: it sends nothing that the model or the server produced in the
    recorded session — no recorded answers as history, no recorded thinking
    blocks, no recorded ids — and takes from the recording only what the
    client supplied and, as the one exception, the content of tool results.
-   `replay --verbatim` is the option: recorded requests sent as they are. An
-   autonomous replay never sends recorded model output; a verbatim request
-   never gets anything rebuilt. Only autonomous replays count for the
-   category gate.
+   `replay_verbatim` sends recorded requests as they are. An autonomous
+   replay never sends recorded model output; a verbatim request never gets
+   anything rebuilt. Only autonomous replays count for the category gate.
 
 ## Terms
 
 Category = A, B, ... (a kind of interaction). Case = one prompt, A1, A2, ...
 Scenario = several cases in one session, e.g. `A1-A5`. Run = one recording.
-Use these words this way in code, output, reports and the HOWTO.
+Step = one `claude -p` invocation inside a run. CLI output = what that
+invocation printed (`cli_output/NN/`). Model roles = `dev-model`,
+`confirm-model`, `top-model`. Use these words this way in code, output,
+reports and the HOWTO.
 
 ## Who writes what
 

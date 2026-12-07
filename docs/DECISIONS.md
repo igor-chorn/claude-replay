@@ -2,6 +2,37 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-07 (owner's proposals; replay tools)
+
+- **`replay` becomes two tools**, `replay_autonomous` and `replay_verbatim`
+  (owner asked, planning chat recommended). Reason: the two ways share
+  nothing for the user, and "never mixed" becomes structure instead of a
+  check on flags. `compare_replay` stays one tool.
+- **Fewer options** (owner accepted the planning chat's list). Gone: `--all`
+  (`replay_verbatim` without `--record` sends every full record), `--adapt`
+  (a subscription recording is adapted by itself and says so), `--mutation`
+  (replaced by `--damaged` on `replay_autonomous`; verbatim requests are no
+  longer damaged), `--busy-wait` and `--timeout` (fixed), `--base-url`
+  (hidden, for tests). Kept: `--attempts`, `--force`, `--key-file`,
+  `--max-requests` with a default of 200 as a guard against a mistake.
+  New: `--list`. Without `--list` a replay tool sends: its name says what it
+  does.
+- **Names** (owner): the folder `steps/` of a run becomes `cli_output/` (the
+  owner's `agent_output/`, renamed on the planning chat's remark that
+  "agent" already means other things here); `NNN.response.events.jsonl`
+  becomes `NNN.response.sse.jsonl`; the model roles are `dev-model` and
+  `confirm-model`. Stored recordings are not renamed on disk; the tools read
+  both names. "dev" and "confirm" in earlier entries mean the two roles.
+- **A third role, `top-model` = `claude-fable-5-2`** (owner asked whether the
+  top model should be allowed). Optional; the category gate does not ask for
+  it. Reason: it is the model the owner's account gets by default, and so far
+  only category A has seen it.
+- **Changes to the tools outside a task** (the `extract` size print of
+  2026-12-07) are welcome as wishes; they go into the next task so that they
+  come with tests and a report.
+- **The next category is not chosen yet**; task 018 is housekeeping and
+  belongs to no category.
+
 ## 2026-12-04 (after report 017)
 
 - **Category C is closed.** Both gate items met; nothing forced is among the

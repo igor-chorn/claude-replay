@@ -1,5 +1,6 @@
 # Models used for recordings. Owner: planning chat.
 # Full model ids only, never aliases: an alias can come to mean another model.
 
-dev = "claude-haiku-5-5"        # default for every recording
-confirm = "claude-sonnet-5-5"   # the run that closes a category
+dev-model = "claude-haiku-5-5"       # default for every recording
+confirm-model = "claude-sonnet-5-5"  # the run that closes a category
+top-model = "claude-fable-5-2"       # optional: the model the owner's account gets by default
