@@ -265,7 +265,7 @@ run_case -> extract -> verify -> replay_autonomous -> compare_replay
 | `tools/replay_autonomous` | replay a run as a session of its own; the one the category gate looks at |
 | `tools/replay_verbatim` | send recorded requests as they are |
 | `tools/compare_replay` | the replays match the recording: S1–S4, SC, SK; D rows for verbatim attempts |
-| `tools/show` | read a run as a conversation: prompts, tool calls, tool results, answers — from the recording's extract or from a stored replay. For the owner's eyes: its output is the captured content itself |
+| `tools/show` | look at one packet, named by its flow number: every message of the request and the answer, whole — from the recording's extract or from a stored replay; without a flow number, the list of packets. For the owner's eyes: its output is the captured content itself |
 
 Files of a run directory: `flows.mitm`, `manifest.json`, `mitmdump.log`,
 `cli_output/NN/` (what `claude -p` printed in step NN; `steps/` in recordings

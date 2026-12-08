@@ -18,6 +18,16 @@ Owner of this file: planning chat. Newest first. One entry = date, decision, rea
   output is never quoted in reports.
 - **No `verify` gate on it**: a recording that fails `verify` is the one most
   worth looking at.
+- **The view is by packet, not by scenario** (owner, later the same day): the
+  argument is a flow number; the whole request is printed, history included,
+  and the whole answer; nothing is cut; without a flow number the tool lists
+  the packets. By default only `messages` and the response are shown;
+  `--full` adds the `system` blocks, the tool names, `thread` and the texts
+  of `system`-role messages. The first brief of task 019, a view by scenario,
+  was replaced before it ran.
+- **Which flows there are to show**: every request to the model that the
+  extract holds (`POST /v1/messages`), whatever its chain. Other traffic is
+  in the dump only; extracting it is a separate piece of work if wanted.
 
 ## 2026-12-08 (after report 018)
 
