@@ -35,3 +35,4 @@ None.
 
 ## Suggestions
 - Move `load_sessions` and `load_attempts` out of `compare_replay` into a module, so that `show` and `compare_replay` read stored replays with one code.
+- Added after the task, from the owner, 2026-12-08 (not implemented): without `--full` the line of a text block in a `system`-role message says only `text, N chars`. The owner wants the beginning of the text on that line (about the first two lines, a line break shown as `\n`, a mark when the text is cut), to tell at a glance which message it is. It needs a word on the rule "nothing cut" and on the length shown.
