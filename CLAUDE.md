@@ -48,10 +48,10 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
    subscription/OAuth token from our own code.
 5. **Raw bytes are the source of truth.** Captured request bodies and response
    streams are stored byte-for-byte. Parsed forms are derived and can be
-   regenerated. Never "fix up" raw data. `replay` works from the JSON files
-   of an extract that `verify` has passed; it never edits them, and any
-   change it makes to what it sends is a named mutation or adaptation,
-   stored with the attempt.
+   regenerated. Never "fix up" raw data. The replay tools work from the
+   JSON files of an extract that `verify` has passed; they never edit them,
+   and any change they make to what they send is named and stored with the
+   attempt.
 6. **Unknown means error.** An SSE event type, content-block type, delta type,
    host or endpoint the code does not know must be reported loudly (non-zero
    exit or an explicit "unknown" bucket in the output). Never skip silently.

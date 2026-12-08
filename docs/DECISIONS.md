@@ -2,6 +2,18 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-08 (after report 018)
+
+- **Report 018 is accepted.** Two replay tools, the reduced options and the
+  new names are in place; 22 recordings pass `verify` and 9 runs give the
+  same `compare_replay` rows as before.
+- **Earlier findings keep their wording** (report 018, open question):
+  `tools/replay` and the removed options in `docs/FINDINGS.md` are history
+  and are not reworded. The decisions of 2026-12-07 say what the old names
+  mean.
+- **`--list` refuses where sending would refuse** (the implementing agent's
+  reading): accepted.
+
 ## 2026-12-07 (owner's proposals; replay tools)
 
 - **`replay` becomes two tools**, `replay_autonomous` and `replay_verbatim`
