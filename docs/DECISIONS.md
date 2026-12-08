@@ -2,6 +2,23 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-08 (tools/show)
+
+- **A viewer, `tools/show`** (owner): a compact reading of a run as a
+  conversation — prompt, tool call, tool result, answer — for the recording
+  and for stored replays. Reason (owner): cases such as C5 give output that
+  changes from run to run, and it could only be read through mitmweb or by
+  opening the JSON files.
+- **It reads the traffic JSON only** (owner): the extract made from
+  `flows.mitm`, and the stored replays. Not the CLI output. Reason: the
+  project is about the traffic log; the viewer should show what the log
+  holds.
+- **Not `inventory`** (planning chat): `inventory` is safe to quote because it
+  shows structure only; a tool that prints content is kept apart, and its
+  output is never quoted in reports.
+- **No `verify` gate on it**: a recording that fails `verify` is the one most
+  worth looking at.
+
 ## 2026-12-08 (after report 018)
 
 - **Report 018 is accepted.** Two replay tools, the reduced options and the

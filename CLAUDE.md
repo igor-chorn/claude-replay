@@ -22,6 +22,9 @@ behaviour. See `docs/PLAN.md` for what "complete / exact / sufficient" means.
 - The same holds for what tools print during a recorded session (file
   names, command output, process lists, host details): counts, tool names
   and sizes may be reported, the output itself may not.
+- `tools/show` prints captured content on purpose. Its output is for the
+  owner's terminal only: never paste it into a report, a finding, a test
+  fixture or a commit message.
 - Reports and findings contain structure only: counts, sizes, names of headers
   and fields, event types, and values of the safelisted headers
   (`anthropic-version`, `anthropic-beta`, `content-type`, `x-claude-code-request-class`).
