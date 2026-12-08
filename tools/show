@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Look at one packet of a run: what a request to the model carried and what came back.
+
+    uv run tools/show logs/<run-id>                        the list of packets
+    uv run tools/show logs/<run-id> <flow>                 one packet of the recording
+    uv run tools/show logs/<run-id> <flow> --full          the same, with what is left out by default
+    uv run tools/show logs/<run-id> --autonomous [N]       the requests session N of the autonomous replay sent
+    uv run tools/show logs/<run-id> <flow> --autonomous [N]    the packet session N sent at the place of that flow
+    uv run tools/show logs/<run-id> <flow> --verbatim [K]  the answer to verbatim attempt K for that flow
+
+A packet is named by its flow number, the one tools/inventory and tools/extract
+print and the file names in extract/ carry. Without N or K the last session or
+attempt is taken.
+
+THE OUTPUT IS CAPTURED CONTENT: prompts, tool results and answers, whole. It is
+for the owner's terminal and nowhere else: not a report, a finding, a test
+fixture or a commit message.
+
+Reads the JSON side of a run only: manifest.json, extract/ and what the replay
+tools stored. Never the CLI output, never flows.mitm. It judges nothing, sends
+nothing and writes nothing, and it does not ask whether tools/verify passed.
+Nothing is cut. A block of a type it does not know is printed with its name
+and its JSON. Exit codes: 0 shown; 2 refused (no extract or one of an older
+format, a flow that is not a request to the model in the extract, a session or
+attempt that is not stored).
+"""
+
+import argparse
+import json
+import signal
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extracted import (  # noqa: E402
+    AUTONOMOUS_DIRS, VERBATIM_DIRS, ExtractError, load_index, load_manifest, main_chains, read_extract_file,
+)
+from streams import analyse_response, api_error, sha256  # noqa: E402
+
+TOOL = "show"
+# what --autonomous and --verbatim hold when no number is given; sessions and attempts are numbered from 1
+LAST = 0
+INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# where the blocks of a message start: under the first block of the line "    [0] user       ..."
+INDENT = " " * 19
+LIST_COLUMNS = ("flow", "record", "step", "case", "chain", "class", "kind", "size", "status", "stop", "in", "out")
+SESSION_COLUMNS = ("request", "flow", "record", "step", "case", "kind", "size", "status", "stop", "in", "out")
+LEFT_ALIGNED = {"case", "chain", "class", "kind", "stop"}
+
+
+class Refusal(Exception):
+    """Nothing can be shown, and why; `listing` holds lines of what can be."""
+
+    def __init__(self, why: str, listing: list[str] = ()):
+        super().__init__(why)
+        self.listing = list(listing)
+
+
+# ---- words and numbers ------------------------------------------------------------
+
+def number(value) -> str:
+    return f"{value:,}" if type(value) is int else "?"
+
+
+def count(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def as_json(value, indent=None) -> list[str]:
+    return json.dumps(value, ensure_ascii=False, indent=indent).splitlines()
+
+
+def table(columns: tuple, rows: list[list]) -> list[str]:
+    cells = [list(columns)] + [["-" if cell is None else str(cell) for cell in row] for row in rows]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(columns))]
+    return ["  ".join(cell.ljust(width) if name in LEFT_ALIGNED else cell.rjust(width)
+                      for cell, width, name in zip(row, widths, columns)).rstrip() for row in cells]
+
+
+# ---- blocks ---------------------------------------------------------------------
+
+def marker(block) -> str:
+    return " · cache marker" if isinstance(block, dict) and "cache_control" in block else ""
+
+
+def tool_input(block: dict) -> list[str]:
+    """What a tool was called with: the command of a Bash call, the input as JSON for any other."""
+    given = block.get("input")
+    if block.get("name") == "Bash" and isinstance(given, dict) and isinstance(given.get("command"), str):
+        rest = {key: value for key, value in given.items() if key != "command"}
+        return given["command"].splitlines() + ([f"also: {line}" for line in as_json(rest)] if rest else [])
+    return as_json(given, indent=2)
+
+
+def result_parts(block: dict) -> tuple[list[str], int, int, int]:
+    """The content of a tool result as lines to print, the lines and bytes of its text, and how many
+    parts are not text (those are printed as JSON)."""
+    content = block.get("content")
+    parts = [content] if isinstance(content, str) else content if isinstance(content, list) else \
+        [] if content is None else [content]
+    lines, text_lines, size, other = [], 0, 0, 0
+    for part in parts:
+        text = part if isinstance(part, str) else part.get("text") if isinstance(part, dict) \
+            and part.get("type") == "text" else None
+        if isinstance(text, str):
+            lines += text.splitlines()
+            text_lines += len(text.splitlines())
+            size += len(text.encode("utf-8", "surrogatepass"))
+        else:
+            other += 1
+            lines += as_json(part, indent=2)
+    return lines, text_lines, size, other
+
+
+def describe(block, calls: dict, texts: bool = True) -> tuple[str, str, str, list[str]]:
+    """A content block as (type, separator, what the line says, the lines below it)."""
+    if not isinstance(block, dict):
+        return "?", " · ", "not a block" + marker(block), as_json(block, indent=2)
+    kind = block.get("type")
+    if kind == "text" and isinstance(block.get("text"), str):
+        return kind, ", ", count(len(block["text"]), "char") + marker(block), block["text"].splitlines() if texts else []
+    if kind == "tool_use":
+        return kind, " ", str(block.get("name")) + marker(block), tool_input(block)
+    if kind == "tool_result":
+        lines, text_lines, size, other = result_parts(block)
+        call = calls.get(block.get("tool_use_id"))
+        said = [f"answers {call['name']} call of flow {call['flow']}" if call
+                else "answers a call that no response shown here made",
+                f"{count(text_lines, 'line')}, {number(size)} B"]
+        said += ["error"] if block.get("is_error") else []
+        said += [f"{count(other, 'part')} not text, as JSON"] if other else []
+        return kind, " · ", " · ".join(said) + marker(block), lines
+    if kind == "thinking" and isinstance(block.get("thinking", ""), str):
+        text, signature = block.get("thinking", ""), block.get("signature") or ""
+        return kind, ", ", f"{count(len(text), 'char')} · signature {count(len(signature), 'char')}{marker(block)}", \
+            text.splitlines()
+    if kind == "tool_addition":
+        # a tool handed over inside a system-role message (F-007): by its name, as --full names the tools
+        tool = block.get("tool")
+        definition = tool.get("definition") if isinstance(tool, dict) else None
+        if isinstance(definition, dict) and isinstance(definition.get("name"), str):
+            return kind, " ", definition["name"] + marker(block), []
+    if kind == "redacted_thinking":
+        return kind, " · ", f"data {count(len(block.get('data') or ''), 'char')}{marker(block)}", []
+    return str(kind), " · ", "unknown block type" + marker(block), as_json(block, indent=2)
+
+
+def blocks_of(message: dict) -> list:
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return content if isinstance(content, list) else [content]
+
+
+def lead(index, label: str) -> str:
+    return f"    {'' if index is None else f'[{index}]'} {label}".ljust(len(INDENT) - 1) + " "
+
+
+def print_blocks(index: int, label: str, said: list[tuple[str, list[str]]]) -> None:
+    """One numbered entry: its first block on the line of the label, every further block under a +."""
+    if not said:
+        print(lead(index, label) + "no content")
+    for n, (line, below) in enumerate(said):
+        print((lead(index, label) if n == 0 else lead(None, "   +")) + line)
+        for text in below:
+            print(INDENT + text)
+
+
+# ---- a packet -------------------------------------------------------------------
+
+def print_request(raw: bytes, calls: dict, full: bool) -> None:
+    print(f"REQUEST  {number(len(raw))} B")
+    try:
+        request = json.loads(raw)
+    except ValueError:
+        request = None
+    if not isinstance(request, dict):
+        print("  the body is not a JSON object:")
+        for line in raw.decode("utf-8", "replace").splitlines():
+            print(INDENT + line)
+        return
+    if full:
+        print_rest(request)
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        print("  messages  absent" if messages is None else "  messages  not a list:")
+        for line in [] if messages is None else as_json(messages, indent=2):
+            print(INDENT + line)
+        return
+    print(f"  messages  {len(messages)}")
+    for i, message in enumerate(messages):
+        if not isinstance(message, dict):
+            print_blocks(i, "?", [("not a message", as_json(message, indent=2))])
+            continue
+        role = message.get("role")
+        said = [describe(block, calls, texts=full or role != "system") for block in blocks_of(message)]
+        print_blocks(i, str(role), [(kind + sep + line, below) for kind, sep, line, below in said])
+
+
+def print_rest(request: dict) -> None:
+    """What --full adds before the messages: the system blocks, the names of the tools, the thread field."""
+    system = request.get("system")
+    blocks = [{"type": "text", "text": system}] if isinstance(system, str) else system
+    if isinstance(blocks, list):
+        print(f"  system  {len(blocks)}")
+        for i, block in enumerate(blocks):
+            kind, _, line, below = describe(block, {})
+            print_blocks(i, kind, [(line, below)])
+    else:
+        print("  system  absent" if system is None else f"  system  {as_json(system)[0]}")
+    tools = request.get("tools")
+    if isinstance(tools, list):
+        print(f"  tools  {len(tools)}")
+        if tools:
+            print("    " + ", ".join(str(tool.get("name") if isinstance(tool, dict) else tool) for tool in tools))
+    else:
+        print("  tools  absent" if tools is None else f"  tools  {as_json(tools)[0]}")
+    print("  thread  " + (as_json(request["thread"])[0] if "thread" in request else "absent"))
+
+
+def usage_text(message: dict) -> list[str]:
+    usage = message.get("usage") or {}
+    return ["in " + " / ".join(number(usage.get(field)) for field in INPUT_FIELDS),
+            f"out {number(usage.get('output_tokens'))}"]
+
+
+def print_response(answer: dict) -> None:
+    """`answer`: status, the assembled message if there is one, what is wrong with the response, and
+    the decoded body when it is not a stream."""
+    message, body, errors = answer["message"], answer["body"], list(answer["errors"])
+    said = ["none" if answer["status"] is None else str(answer["status"])]
+    error = api_error(body) if body is not None and message is None else None
+    if error:
+        said.append(f"error {error[0]}: {error[1]}")
+    said += errors
+    if message is not None:
+        said += [f"stop: {message.get('stop_reason')}", *usage_text(message)]
+    print("RESPONSE  " + " · ".join(said))
+    if message is None:
+        if body is not None and not error:
+            for line in body.decode("utf-8", "replace").splitlines():
+                print(INDENT + line)
+        return
+    for i, block in enumerate(message.get("content") or []):
+        kind, _, line, below = describe(block, {})
+        if kind == "text":
+            line, below = (below[0], below[1:]) if below else ("", [])
+        print_blocks(i, kind, [(line, below)])
+
+
+# ---- the recording ----------------------------------------------------------------
+
+def load_run(run_dir: Path) -> dict:
+    try:
+        index, _ = load_index(run_dir)
+        manifest = load_manifest(run_dir) or {}
+    except ExtractError as e:
+        raise Refusal(str(e)) from None
+    except ValueError:
+        raise Refusal(f"{run_dir / 'manifest.json'} is not valid JSON") from None
+    cases = {step.get("n"): step.get("case") for step in manifest.get("steps") or [] if isinstance(step, dict)}
+    for n, case in enumerate(manifest.get("cases") or [], start=1):
+        cases[n] = cases.get(n) or case
+    return {"dir": run_dir, "index": index, "cases": cases,
+            "by_flow": {entry["flow"]: entry for entry in index["inference"]},
+            "by_record": {entry["record"]: entry for entry in index["inference"]}}
+
+
+def recorded_answer(run: dict, entry: dict) -> dict:
+    answer = {"status": entry["status"], "message": None, "body": None, "errors": list(entry.get("errors") or [])}
+    try:
+        if entry["files"].get("message"):
+            answer["message"] = json.loads(read_extract_file(run["dir"], entry, "message", "message_sha256"))
+        elif entry["files"].get("response_body"):
+            answer["body"] = (run["dir"] / "extract" / entry["files"]["response_body"]).read_bytes()
+    except (ExtractError, OSError, ValueError) as e:
+        answer["errors"].append(str(e))
+    if answer["message"] is None and answer["body"] is None and not answer["errors"]:
+        answer["errors"].append("the extract holds no response")
+    return answer
+
+
+def calls_of(answers: list[tuple[int, dict]]) -> dict:
+    """tool_use id -> the tool called and the flow whose response made the call."""
+    calls = {}
+    for flow, answer in answers:
+        for block in (answer["message"] or {}).get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                calls[block.get("id")] = {"name": block.get("name"), "flow": flow}
+    return calls
+
+
+def tokens(answer: dict) -> tuple:
+    """(stop reason, input tokens of all three kinds, output tokens) for a line of a list."""
+    message = answer["message"]
+    if message is None:
+        return None, None, None
+    usage = message.get("usage") or {}
+    given = [usage.get(field) for field in INPUT_FIELDS]
+    total = number(sum(given)) if all(type(value) is int for value in given) else "?"
+    return message.get("stop_reason"), total, number(usage.get("output_tokens"))
+
+
+def recorded_list(run: dict) -> list[str]:
+    rows = []
+    for entry in run["index"]["inference"]:
+        rows.append([entry["flow"], entry["record"], entry["step"], run["cases"].get(entry["step"]), entry["chain"],
+                     entry["chain_key"]["request_class"], entry["kind"], f"{number(entry['request_bytes'])} B",
+                     entry["status"], *tokens(recorded_answer(run, entry))])
+    return table(LIST_COLUMNS, rows)
+
+
+def entry_of(run: dict, flow: int, listing) -> dict:
+    if flow not in run["by_flow"]:
+        raise Refusal(f"flow {flow} is not a request to the model in {run['dir'] / 'extract'}; this tool does not "
+                      f"read the dump, so it cannot say what else flow {flow} is, or whether there is one. "
+                      f"What it can show:", listing())
+    return run["by_flow"][flow]
+
+
+def recorded_request(run: dict, entry: dict) -> bytes:
+    try:
+        return read_extract_file(run["dir"], entry, "request", "request_sha256")
+    except ExtractError as e:
+        raise Refusal(f"{e}: run tools/extract again") from None
+
+
+def recorded_calls(run: dict) -> dict:
+    return calls_of([(entry["flow"], recorded_answer(run, entry)) for entry in run["index"]["inference"]])
+
+
+def show_recorded(run: dict, flow: int, full: bool) -> None:
+    entry = entry_of(run, flow, lambda: recorded_list(run))
+    print_request(recorded_request(run, entry), recorded_calls(run), full)
+    print()
+    print_response(recorded_answer(run, entry))
+
+
+# ---- what the replay tools stored -----------------------------------------------------
+
+def stored_files(run_dir: Path, names: tuple[str, str], pattern: str) -> list[Path]:
+    """As tools/compare_replay reads them: under the directory written before 2026-12-04, then
+    under the one written now."""
+    return [path for name in reversed(names) for path in sorted((run_dir / name).glob(pattern))]
+
+
+def read_json(path: Path) -> dict:
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, ValueError):
+        document = None
+    if not isinstance(document, dict):
+        raise Refusal(f"{path} is not readable")
+    return document
+
+
+def stored_answer(folder: Path, meta: dict, meta_name: str) -> dict:
+    """The response a replay tool stored next to `meta`, analysed as tools/compare_replay analyses it."""
+    answer = {"status": None, "message": None, "body": None, "errors": []}
+    response, error = meta.get("response"), meta.get("error")
+    cut = [f"{error.get('type')}: {error.get('message')}"] if isinstance(error, dict) else []
+    if response is None:
+        answer["errors"] = ["not sent: the body failed the check against the recording"] \
+            if meta.get("sent") is False else [f"no response, {cut[0]}"] if cut else ["no response is stored"]
+        return answer
+    answer["status"] = response.get("status")
+    path = folder / str(response.get("body_file"))
+    raw = path.read_bytes() if path.is_file() else None
+    if raw is None or sha256(raw) != response.get("body_sha256"):
+        answer["errors"] = [f"{path.name} is missing or does not match the sha256 in {meta_name}"]
+        return answer
+    headers = {str(name).lower(): value for name, value in response.get("headers") or []}
+    analysis = analyse_response(answer["status"], headers.get("content-type", ""),
+                                headers.get("content-encoding", ""), raw)
+    answer["message"] = analysis["message"]
+    if analysis["message"] is None:
+        answer["body"] = analysis["decoded"]
+    if analysis["message"] is not None or api_error(analysis["decoded"] or b"") is None:
+        answer["errors"] = list(analysis["response_errors"])
+    answer["errors"] += [f"then {cut[0]}"] if cut else []
+    return answer
+
+
+def load_session(run: dict, wanted) -> dict:
+    found = {}
+    for path in stored_files(run["dir"], AUTONOMOUS_DIRS, "*/session.json"):
+        summary = read_json(path)
+        found[summary.get("session")] = (path, summary)
+    if not found:
+        raise Refusal(f"no session of an autonomous replay is stored in {run['dir']}")
+    number_ = max(n for n in found if type(n) is int) if wanted == LAST else wanted
+    if number_ not in found:
+        raise Refusal(f"no session {wanted} of the autonomous replay in {run['dir']}; stored: "
+                      f"{', '.join(map(str, sorted(found)))}")
+    path, summary = found[number_]
+    requests = []
+    for request_path in sorted(path.parent.glob("*/request.json")):
+        meta = read_json(request_path)
+        place = meta.get("place") or {}
+        entry = run["by_record"].get(place.get("record"))
+        requests.append({"number": meta.get("number"), "record": place.get("record"), "step": place.get("step"),
+                         "kind": place.get("kind"), "flow": entry["flow"] if entry else place.get("flow"),
+                         "folder": request_path.parent, "meta": meta,
+                         "answer": stored_answer(request_path.parent, meta, request_path.name)})
+    return {"number": number_, "summary": summary, "requests": requests}
+
+
+def session_end(one: dict) -> list[str]:
+    """How the session ended, in the words tools/replay_autonomous ends with."""
+    summary = one["summary"]
+    steps = ", ".join(f"{step.get('step')} {step.get('outcome')}" for step in summary.get("steps") or [])
+    lines = [f"ended by: {summary['ended_by']}"] if summary.get("ended_by") else []
+    return lines + [f"session {one['number']}: {summary.get('outcome')}; steps: {steps}; "
+                    f"{len(one['requests'])} request(s)"]
+
+
+def session_list(run: dict, one: dict) -> list[str]:
+    rows = []
+    for request in one["requests"]:
+        body = request["folder"] / "request.body"
+        size = f"{number(body.stat().st_size)} B" if body.is_file() else None
+        rows.append([request["number"], request["flow"], request["record"], request["step"],
+                     run["cases"].get(request["step"]), request["kind"], size, request["answer"]["status"],
+                     *tokens(request["answer"])])
+    return table(SESSION_COLUMNS, rows) + session_end(one)
+
+
+def show_session_packet(run: dict, one: dict, flow: int, full: bool) -> None:
+    entry = entry_of(run, flow, lambda: session_list(run, one))
+    sent = [request for request in one["requests"] if request["record"] == entry["record"]]
+    if not sent:
+        place = f"flow {flow} (record {entry['record']}, step {entry['step']})"
+        if not any(entry["record"] in chain["records"] for chain in main_chains(run["index"])):
+            raise Refusal(f"{place} is in chain {entry['chain']}, class {entry['chain_key']['request_class']}: an "
+                          f"autonomous replay sends the requests of the main chain only. What session "
+                          f"{one['number']} sent:", session_list(run, one))
+        ended = [step.get("outcome") for step in one["summary"].get("steps") or [] if step.get("step") == entry["step"]]
+        print(f"session {one['number']} did not reach the place of {place}: step {entry['step']} "
+              f"{ended[0] if ended else 'is not in its summary'}")
+        print("\n".join(session_end(one)))
+        return
+    shown = sent[-1]
+    try:
+        raw = (shown["folder"] / "request.body").read_bytes()
+    except OSError:
+        raise Refusal(f"{shown['folder'] / 'request.body'} is missing") from None
+    print_request(raw, calls_of([(request["flow"], request["answer"]) for request in one["requests"]]), full)
+    print()
+    print_response(shown["answer"])
+    if len(sent) > 1:
+        earlier = ", ".join(f"{request['number']} (status {request['answer']['status']})" for request in sent[:-1])
+        print(f"\nshown is request {shown['number']} of session {one['number']}; sent at this place before it: "
+              f"request {earlier}")
+
+
+def show_attempt(run: dict, flow: int, wanted, full: bool) -> None:
+    entry = entry_of(run, flow, lambda: recorded_list(run))
+    found = {}
+    for path in stored_files(run["dir"], VERBATIM_DIRS, f"{entry['record']:03d}/*/attempt.json"):
+        meta = read_json(path)
+        found[meta.get("attempt")] = (path, meta)
+    where = f"flow {flow} (record {entry['record']})"
+    if not found:
+        raise Refusal(f"no verbatim attempt is stored for {where} in {run['dir']}")
+    number_ = max(n for n in found if type(n) is int) if wanted == LAST else wanted
+    if number_ not in found:
+        raise Refusal(f"no verbatim attempt {wanted} for {where}; stored: {', '.join(map(str, sorted(found)))}")
+    path, meta = found[number_]
+    if meta.get("mutation"):
+        # an attempt of before 2026-12-07 that did not send the recorded request
+        print(f"attempt {number_} sent a damaged body ({meta['mutation']}), not the recorded request\n")
+        body = path.parent / "request.body"
+        if body.is_file():
+            print_request(body.read_bytes(), recorded_calls(run), full)
+            print()
+    print_response(stored_answer(path.parent, meta, path.name))
+
+
+# ---- the command line -------------------------------------------------------------------
+
+def which(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("sessions and attempts are numbered from 1")
+    return value
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog=TOOL, description="Look at one packet of a run, named by its flow number: every message of the "
+        "request and the answer, whole. Without a flow number: the list of packets. The output is captured "
+        "content, for the owner's terminal only.")
+    ap.add_argument("run_dir", type=Path)
+    ap.add_argument("flow", type=int, nargs="?", help="flow number of a request to the model, as tools/extract prints it")
+    ap.add_argument("--full", action="store_true",
+                    help="also print the system blocks with their texts, the names of the tools, the thread field "
+                         "and the texts of the system-role messages")
+    ap.add_argument("--autonomous", nargs="?", const=LAST, type=which, metavar="N",
+                    help="session N of the autonomous replay instead of the recording (default: the last)")
+    ap.add_argument("--verbatim", nargs="?", const=LAST, type=which, metavar="K",
+                    help="the answer to verbatim attempt K for that flow (default: the last)")
+    args = ap.parse_intermixed_args(argv)
+    if args.autonomous is not None and args.verbatim is not None:
+        ap.error("--autonomous and --verbatim do not go together")
+    if args.flow is None and args.verbatim is not None:
+        ap.error("--verbatim needs a flow number")
+    if args.flow is None and args.full:
+        ap.error("--full goes with a flow number")
+    try:
+        run = load_run(args.run_dir)
+        if args.autonomous is not None:
+            one = load_session(run, args.autonomous)
+            if args.flow is None:
+                print("\n".join(session_list(run, one)))
+            else:
+                show_session_packet(run, one, args.flow, args.full)
+        elif args.verbatim is not None:
+            show_attempt(run, args.flow, args.verbatim, args.full)
+        elif args.flow is None:
+            print("\n".join(recorded_list(run)))
+        else:
+            show_recorded(run, args.flow, args.full)
+    except Refusal as e:
+        print(f"{TOOL}: {e}", file=sys.stderr)
+        for line in e.listing:
+            print(line, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    # captured text may hold what the terminal's encoding does not; a closed pipe (| head) is not an error
+    sys.stdout.reconfigure(errors="backslashreplace")
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())

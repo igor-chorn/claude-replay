@@ -1,0 +1,443 @@
+"""tools/show: one packet of a run, of the recording or of a stored replay, on invented texts."""
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import types
+
+import pytest
+
+from conftest import TOOLS, load_tool
+from replay_setup import (  # noqa: F401
+    BAD_REQUEST, OWN_THINKING, Setup, answer, api, busy_reply, call, marked, say, text_reply,
+)
+from synthetic import BODY_SENTINEL, user
+
+show = load_tool("show")
+
+LISTING = "\n".join(f"listing line {n} of the invented directory" for n in range(1, 501))
+THOUGHT = {"type": "thinking", "thinking": "First the directory,\nthen the file.", "signature": "c2lnbmF0dXJlLW9uZQ=="}
+SILENT = {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJlLXR3bw=="}
+BASH = {"type": "tool_use", "id": "toolu_1", "name": "Bash",
+        "input": {"command": "ls -la /invented\nwc -l notes.txt", "description": "look around"}}
+READ = {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/invented/notes.txt", "limit": 5}}
+RESULTS = {"role": "user", "content": [
+    {"type": "tool_result", "tool_use_id": "toolu_1", "content": LISTING, "is_error": False},
+    {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True,
+     "content": [{"type": "text", "text": "No such file: notes.txt"}]}]}
+# a tool loop of one step and a second step: create, continue, create (the synthetic recorded streams
+# all say end_turn; the answers of the fake API say tool_use where they call a tool)
+SHOWN = [
+    {"step": 1, "new": [user("INVENTED PROMPT ONE"), marked("INVENTED NOTE ONE")], "blocks": [THOUGHT, BASH, READ]},
+    {"step": 1, "new": [RESULTS, marked("INVENTED NOTE TWO")],
+     "blocks": [SILENT, say("INVENTED ANSWER ONE\nwith a second line")]},
+    {"step": 2, "new": [user("INVENTED PROMPT TWO"), marked("INVENTED NOTE THREE")],
+     "blocks": [say("INVENTED ANSWER TWO")]},
+]
+SIGNATURES = (THOUGHT["signature"], SILENT["signature"], OWN_THINKING["signature"])
+USAGE = "in 3 / 10 / 20 · out 5"
+I = " " * 19
+CALLS = f"""\
+    [0] thinking   35 chars · signature 20 chars
+{I}First the directory,
+{I}then the file.
+    [1] tool_use   Bash
+{I}ls -la /invented
+{I}wc -l notes.txt
+{I}also: {{"description": "look around"}}
+    [2] tool_use   Read
+{I}{{
+{I}  "file_path": "/invented/notes.txt",
+{I}  "limit": 5
+{I}}}
+"""
+LISTED = "".join(f"{I}listing line {n} of the invented directory\n" for n in range(1, 501))
+ANSWERED = f"""\
+    [0] user       tool_result · answers Bash call of flow 1 · 500 lines, {len(LISTING):,} B
+{LISTED}        +          tool_result · answers Read call of flow 1 · 1 line, 23 B · error
+{I}No such file: notes.txt
+"""
+COLUMNS = ["flow", "record", "step", "case", "chain", "class", "kind", "size", "status", "stop", "in", "out"]
+
+
+def run_show(*arguments):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = show.main([str(argument) for argument in arguments])
+        except SystemExit as stop:
+            code = stop.code
+    return types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
+
+def shown_ok(*arguments) -> str:
+    done = run_show(*arguments)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    assert not done.stdout.startswith(("created", "updated"))
+    for signature in SIGNATURES:
+        assert signature not in done.stdout
+    return done.stdout
+
+
+def refused(*arguments) -> str:
+    done = run_show(*arguments)
+    assert done.returncode == 2 and done.stdout == ""
+    return done.stderr
+
+
+def size(setup, flow) -> str:
+    return f"{len(setup.recorded[flow - 1]):,} B"
+
+
+@pytest.fixture
+def shown(tmp_path, api):
+    return Setup(tmp_path, api, records=SHOWN, threads=True, shaped=True)
+
+
+def own_session(setup, *extra):
+    """A session that follows the script, with answers and ids of its own."""
+    return setup.session([answer(1, OWN_THINKING, call(1), call(2, "Read")), answer(2, say("OWN ANSWER ONE")),
+                          answer(3, say("OWN ANSWER TWO"))], *extra)
+
+
+# ---- the list -------------------------------------------------------------------------
+
+def test_the_list_has_every_inference_flow_once(shown):
+    lines = [line.split() for line in shown_ok(shown.run).splitlines()]
+    assert lines[0] == COLUMNS
+    assert lines[1:] == [
+        ["1", "1", "1", "A1", "c1", "main", "create", *size(shown, 1).split(), "200", "end_turn", "33", "5"],
+        ["2", "2", "1", "A1", "c1", "main", "continue", *size(shown, 2).split(), "200", "end_turn", "33", "5"],
+        ["3", "3", "2", "-", "c1", "main", "create", *size(shown, 3).split(), "200", "end_turn", "33", "5"]]
+
+
+def test_chains_of_other_classes_are_listed_and_a_recording_that_fails_verify_is_shown(shown):
+    aside = shown.flows[2].copy()
+    aside.request.headers["x-claude-code-request-class"] = "aux"
+    aside.request.raw_content = aside.request.raw_content.replace(b'"max_tokens":100', b'"max_tokens":7')
+    aside.request.timestamp_start = shown.flows[2].request.timestamp_start + 1
+    shown.flows.append(aside)
+    assert shown.prepare() == 1   # the aside is no valid chain start: verify has a FAIL
+    lines = [line.split() for line in shown_ok(shown.run).splitlines()]
+    assert [(line[0], line[4], line[5], line[6]) for line in lines[1:]] == [
+        ("1", "c1", "main", "create"), ("2", "c1", "main", "continue"), ("3", "c1", "main", "create"),
+        ("4", "c2", "aux", "create")]
+    assert shown_ok(shown.run, 4).splitlines()[-1] == "    [0] text       INVENTED ANSWER TWO"
+    (shown.run / "verify.json").unlink()
+    assert "INVENTED PROMPT ONE" in shown_ok(shown.run, 1)
+
+
+# ---- one packet of the recording ----------------------------------------------------------
+
+def test_a_first_create_packet_and_a_response_with_two_tool_calls(shown):
+    assert shown_ok(shown.run, 1) == f"""\
+REQUEST  {size(shown, 1)}
+  messages  2
+    [0] user       text, 19 chars
+{I}INVENTED PROMPT ONE
+    [1] system     text, 17 chars · cache marker
+
+RESPONSE  200 · stop: end_turn · {USAGE}
+{CALLS}"""
+
+
+def test_a_continue_packet_names_the_flow_each_tool_result_answers_and_cuts_nothing(shown):
+    out = shown_ok(shown.run, 2)
+    assert out == f"""\
+REQUEST  {size(shown, 2)}
+  messages  2
+{ANSWERED}    [1] system     text, 17 chars · cache marker
+
+RESPONSE  200 · stop: end_turn · {USAGE}
+    [0] thinking   0 chars · signature 20 chars
+    [1] text       INVENTED ANSWER ONE
+{I}with a second line
+"""
+    assert sum(line.startswith(f"{I}listing line ") for line in out.splitlines()) == 500
+
+
+def test_a_later_create_packet_prints_every_message_of_the_history_in_order(shown):
+    assert shown_ok(shown.run, 3) == f"""\
+REQUEST  {size(shown, 3)}
+  messages  8
+    [0] user       text, 19 chars
+{I}INVENTED PROMPT ONE
+    [1] system     text, 17 chars
+    [2] assistant  thinking, 35 chars · signature 20 chars
+{I}First the directory,
+{I}then the file.
+        +          tool_use Bash
+{I}ls -la /invented
+{I}wc -l notes.txt
+{I}also: {{"description": "look around"}}
+        +          tool_use Read
+{I}{{
+{I}  "file_path": "/invented/notes.txt",
+{I}  "limit": 5
+{I}}}
+{ANSWERED.replace("[0] user", "[3] user")}    [4] system     text, 17 chars
+    [5] assistant  thinking, 0 chars · signature 20 chars
+        +          text, 38 chars
+{I}INVENTED ANSWER ONE
+{I}with a second line
+    [6] user       text, 19 chars
+{I}INVENTED PROMPT TWO
+    [7] system     text, 19 chars · cache marker
+
+RESPONSE  200 · stop: end_turn · {USAGE}
+    [0] text       INVENTED ANSWER TWO
+"""
+
+
+FULL_ONLY = (BODY_SENTINEL, "x-anthropic-billing-header", "Read, Write", "  thread  ", "  system  ", "  tools  ",
+             "INVENTED NOTE ONE", "INVENTED NOTE TWO", "INVENTED NOTE THREE")
+
+
+def test_full_adds_the_system_texts_the_tool_names_the_thread_and_the_system_role_texts(shown):
+    plain, full = shown_ok(shown.run, 3), shown_ok(shown.run, 3, "--full")
+    for text in FULL_ONLY:
+        assert text not in plain and text in full, text
+    lines = full.splitlines()
+    assert lines[1] == "  system  2" and lines[2].startswith("    [0] text       ") and lines[3].startswith(
+        f"{I}x-anthropic-billing-header: ")
+    assert lines[4:10] == [f"    [1] text       {len(BODY_SENTINEL)} chars", I + BODY_SENTINEL, "  tools  2",
+                           "    Read, Write", '  thread  {"type": "create"}', "  messages  8"]
+    assert lines[lines.index("    [1] system     text, 17 chars") + 1] == I + "INVENTED NOTE ONE"
+    assert lines[lines.index("    [7] system     text, 19 chars · cache marker") + 1] == I + "INVENTED NOTE THREE"
+    # everything the default view prints is still there, in the same order
+    assert [line for line in lines if line in plain.splitlines()] == plain.splitlines()
+    full = shown_ok(shown.run, 2, "--full").splitlines()
+    assert full[1] == "  system  1" and "  tools  absent" in full
+    assert '  thread  {"type": "continue", "previous_message_id": "msg_test1"}' in full
+
+
+def test_a_block_of_an_unknown_type_is_printed_with_its_name_and_its_json(capsys):
+    body = {"messages": [
+        {"role": "user", "content": [{"type": "hologram", "frames": 2}, "bare"]},
+        {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "abcdef"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_unknown", "content": [
+            {"type": "text", "text": "one\ntwo"}, {"type": "image", "source": "invented"}]}]}]}
+    show.print_request(json.dumps(body).encode(), {}, False)
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "    [0] user       hologram · unknown block type", I + "{", I + '  "type": "hologram",', I + '  "frames": 2',
+        I + "}", "        +          ? · not a block", I + '"bare"',
+        "    [1] assistant  redacted_thinking · data 6 chars",
+        "    [2] user       tool_result · answers a call that no response shown here made · 2 lines, 7 B · 1 part "
+        "not text, as JSON", I + "one", I + "two", I + "{", I + '  "type": "image",', I + '  "source": "invented"',
+        I + "}"]
+    # a tool that comes inside a system-role message is named; one without a name is not known
+    added = {"type": "tool_addition", "cache_control": {"type": "ephemeral"},
+             "tool": {"type": "tool_definition", "definition": {"name": "Invented", "description": "NEVER SHOWN"}}}
+    body = {"messages": [{"role": "system", "content": [{"type": "text", "text": "note"}, added,
+                                                        {"type": "tool_addition", "tool": {}}]}]}
+    for full in (False, True):
+        show.print_request(json.dumps(body).encode(), {}, full)
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[:lines.index("  messages  1")] == ["REQUEST  290 B"] + (
+            ["  system  absent", "  tools  absent", "  thread  absent"] if full else [])
+        assert lines[lines.index("  messages  1") + 1:] == [
+            "    [0] system     text, 4 chars", *([I + "note"] if full else []),
+            "        +          tool_addition Invented · cache marker",
+            "        +          tool_addition · unknown block type", I + "{", I + '  "type": "tool_addition",',
+            I + '  "tool": {}', I + "}"]
+    show.print_request(b"not json", {}, False)
+    assert capsys.readouterr().out == f"REQUEST  8 B\n  the body is not a JSON object:\n{I}not json\n"
+
+
+# ---- the autonomous replay ------------------------------------------------------------------
+
+def test_the_list_of_a_session_names_each_request_by_the_flow_whose_place_it_took(shown):
+    assert own_session(shown).returncode == 0
+    lines = shown_ok(shown.run, "--autonomous").splitlines()
+    assert lines[0].split() == ["request", "flow", "record", "step", "case", "kind", "size", "status", "stop", "in",
+                                "out"]
+    sizes = [f"{(shown.run / 'replay_autonomous' / '01' / f'{n:02d}' / 'request.body').stat().st_size:,}"
+             for n in (1, 2, 3)]
+    assert [line.split() for line in lines[1:4]] == [
+        ["1", "1", "1", "1", "A1", "create", sizes[0], "B", "200", "tool_use", "33", "5"],
+        ["2", "2", "2", "1", "A1", "continue", sizes[1], "B", "200", "end_turn", "33", "5"],
+        ["3", "3", "3", "2", "-", "create", sizes[2], "B", "200", "end_turn", "33", "5"]]
+    assert lines[4:] == ["session 1: completed; steps: 1 follows, 2 follows; 3 request(s)"]
+
+
+def test_a_packet_of_a_session_is_what_the_session_sent_and_got(shown):
+    own_session(shown)
+    out = shown_ok(shown.run, 3, "--autonomous")
+    lines = out.splitlines()
+    assert lines[1] == "  messages  8" and "INVENTED ANSWER" not in out   # its own history, not the recorded one
+    assert "    [2] assistant  thinking, 15 chars · signature 20 chars" in lines
+    assert lines[lines.index("        +          tool_use Bash") + 1] == I + "own command 1"
+    # the recorded results, bound to the calls the session's own answer at the place of flow 1 made
+    assert f"    [3] user       tool_result · answers Bash call of flow 1 · 500 lines, {len(LISTING):,} B" in lines
+    assert "        +          tool_result · answers Read call of flow 1 · 1 line, 23 B · error" in lines
+    assert lines[-2:] == [f"RESPONSE  200 · stop: end_turn · {USAGE}", "    [0] text       OWN ANSWER TWO"]
+    assert BODY_SENTINEL not in out and BODY_SENTINEL in shown_ok(shown.run, 3, "--autonomous", "--full")
+
+
+def test_the_session_is_chosen_by_its_number_and_the_last_one_is_the_default(shown):
+    shown.session([answer(1, say("OWN TEXT INSTEAD OF TOOLS")), answer(2, say("OWN ANSWER TWO"))])
+    own_session(shown)
+    assert shown_ok(shown.run, "--autonomous").splitlines()[-1].startswith("session 2: completed; steps: 1 follows")
+    assert shown_ok(shown.run, "--autonomous", 1).splitlines()[-1] == (
+        "session 1: completed; steps: 1 ended early, 2 follows; 2 request(s)")
+    assert shown_ok(shown.run, "--autonomous", 1, 1).splitlines()[-1] == "    [0] text       OWN TEXT INSTEAD OF TOOLS"
+    # sessions stored under the older name are read as well
+    (shown.run / "replay_autonomous").rename(shown.run / "session")
+    assert f"{I}own command 1" in shown_ok(shown.run, 1, "--autonomous", 2).splitlines()
+
+
+def test_a_place_the_session_did_not_reach_is_said_with_the_outcome_that_ended_the_step(shown):
+    shown.session([answer(1, say("OWN TEXT INSTEAD OF TOOLS")), answer(2, say("OWN ANSWER TWO"))])
+    assert shown_ok(shown.run, 2, "--autonomous") == (
+        "session 1 did not reach the place of flow 2 (record 2, step 1): step 1 ended early\n"
+        "session 1: completed; steps: 1 ended early, 2 follows; 2 request(s)\n")
+
+
+def test_a_request_sent_twice_at_one_place_shows_the_last_and_names_the_other(shown):
+    shown.session([busy_reply(), answer(1, say("OWN TEXT INSTEAD OF TOOLS")), answer(2, say("OWN ANSWER TWO"))])
+    lines = shown_ok(shown.run, "--autonomous").splitlines()
+    assert [line.split()[:2] + line.split()[-4:] for line in lines[1:3]] == [
+        ["1", "1", "429", "-", "-", "-"], ["2", "1", "200", "end_turn", "33", "5"]]
+    assert shown_ok(shown.run, 1, "--autonomous").splitlines()[-3:] == [
+        "    [0] text       OWN TEXT INSTEAD OF TOOLS", "",
+        "shown is request 2 of session 1; sent at this place before it: request 1 (status 429)"]
+
+
+def test_a_rejected_request_of_a_session_shows_the_status_and_the_error(shown):
+    assert shown.session([BAD_REQUEST]).returncode == 1
+    out = shown_ok(shown.run, 1, "--autonomous")
+    assert out.splitlines()[-1] == "RESPONSE  400 · error invalid_request_error: messages.1: unexpected role"
+    lines = shown_ok(shown.run, "--autonomous").splitlines()
+    assert lines[2].startswith("ended by: session 1 request 1 ") and lines[3].startswith("session 1: stopped; ")
+
+
+# ---- verbatim attempts -----------------------------------------------------------------------
+
+def test_a_verbatim_attempt_shows_its_answer_only(shown):
+    shown.send(1, text_reply("VERBATIM ANSWER ONE"))
+    shown.send(1, text_reply("VERBATIM ANSWER TWO"))
+    shown.send(2, BAD_REQUEST)
+    assert shown_ok(shown.run, 1, "--verbatim") == (
+        f"RESPONSE  200 · stop: end_turn · {USAGE}\n    [0] text       VERBATIM ANSWER TWO\n")
+    assert shown_ok(shown.run, 1, "--verbatim", 1).splitlines()[-1] == "    [0] text       VERBATIM ANSWER ONE"
+    assert shown_ok(shown.run, 2, "--verbatim") == (
+        "RESPONSE  400 · error invalid_request_error: messages.1: unexpected role\n")
+    # attempts stored under the older name are read as well
+    (shown.run / "replay_verbatim").rename(shown.run / "replay")
+    assert "VERBATIM ANSWER TWO" in shown_ok(shown.run, 1, "--verbatim", 2)
+
+
+def test_an_incomplete_answer_and_no_answer_at_all_are_said(shown):
+    shown.send(1, text_reply("VERBATIM ANSWER", complete=False))
+    assert shown_ok(shown.run, 1, "--verbatim").splitlines() == [
+        f"RESPONSE  200 · stream is incomplete: no message_stop · stop: end_turn · {USAGE}",
+        "    [0] text       VERBATIM ANSWER"]
+    shown.send(3, base="http://127.0.0.1:9")
+    assert shown_ok(shown.run, 3, "--verbatim").startswith("RESPONSE  none · no response, ConnectionRefusedError: ")
+
+
+def test_a_damaged_attempt_of_an_earlier_run_shows_what_it_sent(shown):
+    shown.store_damaged(3, text_reply("VERBATIM ANSWER"))
+    lines = shown_ok(shown.run, 3, "--verbatim").splitlines()
+    assert lines[:3] == ["attempt 1 sent a damaged body (halve-system-message), not the recorded request", "",
+                         f"REQUEST  {len(shown.recorded[2]) + 1:,} B"]
+    assert lines[-1] == "    [0] text       VERBATIM ANSWER"
+
+
+# ---- refusals ------------------------------------------------------------------------------
+
+def test_a_flow_that_is_not_in_the_extract_is_one_line_and_the_list(shown):
+    lines = refused(shown.run, 9).splitlines()
+    assert lines[0] == (f"show: flow 9 is not a request to the model in {shown.run / 'extract'}; this tool does not "
+                        f"read the dump, so it cannot say what else flow 9 is, or whether there is one. What it can "
+                        f"show:")
+    assert lines[1:] == shown_ok(shown.run).splitlines()
+    assert refused(shown.run, 9, "--verbatim").splitlines()[1:] == lines[1:]
+    own_session(shown)
+    assert refused(shown.run, 9, "--autonomous").splitlines()[1:] == shown_ok(shown.run, "--autonomous").splitlines()
+
+
+def test_no_extract_and_an_extract_of_an_older_format_are_refused_with_the_way_out(shown):
+    shown.edit_json("extract/index.json", lambda index: index.update(format_version=3))
+    path = shown.run / "extract" / "index.json"
+    assert refused(shown.run) == f"show: {path} has format_version 3, this tool reads 4: run tools/extract again\n"
+    assert refused(shown.run, 1) == refused(shown.run)
+    path.unlink()
+    assert refused(shown.run, 1) == f"show: {path} not found: run tools/extract first\n"
+
+
+def test_a_session_or_an_attempt_that_is_not_stored_is_refused(shown):
+    assert refused(shown.run, "--autonomous") == f"show: no session of an autonomous replay is stored in {shown.run}\n"
+    assert refused(shown.run, 1, "--verbatim") == (
+        f"show: no verbatim attempt is stored for flow 1 (record 1) in {shown.run}\n")
+    own_session(shown)
+    shown.send(1)
+    assert refused(shown.run, 1, "--autonomous", 4) == (
+        f"show: no session 4 of the autonomous replay in {shown.run}; stored: 1\n")
+    assert refused(shown.run, 1, "--verbatim", 2) == "show: no verbatim attempt 2 for flow 1 (record 1); stored: 1\n"
+    assert refused(shown.run, 2, "--verbatim") == (
+        f"show: no verbatim attempt is stored for flow 2 (record 2) in {shown.run}\n")
+
+
+def test_a_flow_of_another_chain_is_no_place_of_a_session(shown):
+    aside = shown.flows[2].copy()
+    aside.request.headers["x-claude-code-request-class"] = "aux"
+    aside.request.timestamp_start = shown.flows[2].request.timestamp_start + 1
+    own_session(shown)
+    shown.flows.append(aside)
+    shown.prepare()
+    lines = refused(shown.run, 4, "--autonomous").splitlines()
+    assert lines[0] == ("show: flow 4 (record 4, step 2) is in chain c2, class aux: an autonomous replay sends the "
+                        "requests of the main chain only. What session 1 sent:")
+    assert lines[1:] == shown_ok(shown.run, "--autonomous").splitlines()
+
+
+@pytest.mark.parametrize("arguments", [["--verbatim"], ["--full"], ["1", "--autonomous", "--verbatim"],
+                                       ["1", "--autonomous", "0"], ["1", "--list"], ["one"]])
+def test_options_that_do_not_go_together_are_refused(shown, arguments):
+    done = run_show(shown.run, *arguments)
+    assert done.returncode == 2 and done.stdout == "" and "usage: show" in done.stderr
+
+
+# ---- what it reads ---------------------------------------------------------------------------
+
+OPENED, WATCHING = [], [False]
+
+
+def _watch(event, arguments):
+    if WATCHING[0] and event in ("open", "os.scandir", "os.listdir"):
+        OPENED.append(str(arguments[0]))
+
+
+sys.addaudithook(_watch)
+
+
+def test_it_opens_neither_the_cli_output_nor_the_dump_and_writes_nothing(shown):
+    own_session(shown)
+    shown.send(1)
+    (shown.run / "flows.mitm").write_bytes(b"not read")
+    (shown.run / "steps").mkdir()
+    before = sorted((str(path), path.stat().st_mtime_ns) for path in shown.run.rglob("*"))
+    OPENED.clear()
+    WATCHING[0] = True
+    try:
+        for arguments in ([], [1], [3, "--full"], ["--autonomous"], [2, "--autonomous"], [1, "--verbatim"], [9]):
+            run_show(shown.run, *arguments)
+    finally:
+        WATCHING[0] = False
+    inside = [path for path in OPENED if path.startswith(str(shown.run))]
+    assert any(path.endswith("extract/index.json") for path in inside)
+    assert any("replay_autonomous" in path for path in inside) and any("replay_verbatim" in path for path in inside)
+    assert not [path for path in inside if "cli_output" in path or "/steps" in path or "flows.mitm" in path]
+    assert sorted((str(path), path.stat().st_mtime_ns) for path in shown.run.rglob("*")) == before
+
+
+def test_the_tool_runs_as_a_program(shown):
+    done = subprocess.run([sys.executable, str(TOOLS / "show"), str(shown.run), "1"], capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0 and done.stderr == "" and done.stdout == shown_ok(shown.run, 1)
+    done = subprocess.run([sys.executable, str(TOOLS / "show"), str(shown.run), "9"], capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 2 and done.stdout == "" and done.stderr.startswith("show: flow 9 is not a request")
