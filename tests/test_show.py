@@ -54,11 +54,15 @@ CALLS = f"""\
 {I}}}
 """
 LISTED = "".join(f"{I}listing line {n} of the invented directory\n" for n in range(1, 501))
-ANSWERED = f"""\
-    [0] user       tool_result · answers Bash call of flow 1 · 500 lines, {len(LISTING):,} B
-{LISTED}        +          tool_result · answers Read call of flow 1 · 1 line, 23 B · error
-{I}No such file: notes.txt
+# the first 500 chars of the listing, and the line that says how much is left out
+LISTED_CUT = "".join(f"{I}{line}\n" for line in LISTING[:500].split("\n")) + \
+    f"{I}… {len(LISTING) - 500:,} more chars (--full prints them)\n"
+ANSWERED = """\
+    [0] user       tool_result · answers Bash call of flow 1 · 500 lines, %s B
+%s        +          tool_result · answers Read call of flow 1 · 1 line, 23 B · error
+%sNo such file: notes.txt
 """
+ANSWERED, ANSWERED_CUT = (ANSWERED % (f"{len(LISTING):,}", listed, I) for listed in (LISTED, LISTED_CUT))
 COLUMNS = ["flow", "record", "step", "case", "chain", "class", "kind", "size", "status", "stop", "in", "out"]
 
 
@@ -89,6 +93,17 @@ def refused(*arguments) -> str:
 
 def size(setup, flow) -> str:
     return f"{len(setup.recorded[flow - 1]):,} B"
+
+
+def head(setup, flow) -> str:
+    """The lines before the messages of a recorded request, written out from its body."""
+    body = json.loads(setup.recorded[flow - 1])
+    lines = [f"  system  {len(body['system'])}"]
+    for n, block in enumerate(body["system"]):
+        lines += [f"    [{n}] text       {len(block['text'])} chars" + (" · cache marker" if "cache_control" in block
+                                                                       else ""), I + block["text"]]
+    lines += ["  tools  2", "    Read, Write"] if "tools" in body else ["  tools  absent"]
+    return "\n".join(lines + ["  thread  " + json.dumps(body["thread"])]) + "\n"
 
 
 @pytest.fixture
@@ -134,37 +149,42 @@ def test_chains_of_other_classes_are_listed_and_a_recording_that_fails_verify_is
 def test_a_first_create_packet_and_a_response_with_two_tool_calls(shown):
     assert shown_ok(shown.run, 1) == f"""\
 REQUEST  {size(shown, 1)}
-  messages  2
+{head(shown, 1)}  messages  2
     [0] user       text, 19 chars
 {I}INVENTED PROMPT ONE
     [1] system     text, 17 chars · cache marker
+{I}INVENTED NOTE ONE
 
 RESPONSE  200 · stop: end_turn · {USAGE}
 {CALLS}"""
 
 
-def test_a_continue_packet_names_the_flow_each_tool_result_answers_and_cuts_nothing(shown):
-    out = shown_ok(shown.run, 2)
-    assert out == f"""\
+def test_a_continue_packet_names_the_flow_each_tool_result_answers_and_full_cuts_nothing(shown):
+    expected = f"""\
 REQUEST  {size(shown, 2)}
-  messages  2
-{ANSWERED}    [1] system     text, 17 chars · cache marker
+{head(shown, 2)}  messages  2
+%s    [1] system     text, 17 chars · cache marker
+{I}INVENTED NOTE TWO
 
 RESPONSE  200 · stop: end_turn · {USAGE}
     [0] thinking   0 chars · signature 20 chars
     [1] text       INVENTED ANSWER ONE
 {I}with a second line
 """
+    assert shown_ok(shown.run, 2) == expected % ANSWERED_CUT
+    out = shown_ok(shown.run, 2, "--full")
+    assert out == expected % ANSWERED
     assert sum(line.startswith(f"{I}listing line ") for line in out.splitlines()) == 500
 
 
 def test_a_later_create_packet_prints_every_message_of_the_history_in_order(shown):
-    assert shown_ok(shown.run, 3) == f"""\
+    assert shown_ok(shown.run, 3, "--full") == f"""\
 REQUEST  {size(shown, 3)}
-  messages  8
+{head(shown, 3)}  messages  8
     [0] user       text, 19 chars
 {I}INVENTED PROMPT ONE
     [1] system     text, 17 chars
+{I}INVENTED NOTE ONE
     [2] assistant  thinking, 35 chars · signature 20 chars
 {I}First the directory,
 {I}then the file.
@@ -178,6 +198,7 @@ REQUEST  {size(shown, 3)}
 {I}  "limit": 5
 {I}}}
 {ANSWERED.replace("[0] user", "[3] user")}    [4] system     text, 17 chars
+{I}INVENTED NOTE TWO
     [5] assistant  thinking, 0 chars · signature 20 chars
         +          text, 38 chars
 {I}INVENTED ANSWER ONE
@@ -185,32 +206,64 @@ REQUEST  {size(shown, 3)}
     [6] user       text, 19 chars
 {I}INVENTED PROMPT TWO
     [7] system     text, 19 chars · cache marker
+{I}INVENTED NOTE THREE
 
 RESPONSE  200 · stop: end_turn · {USAGE}
     [0] text       INVENTED ANSWER TWO
 """
 
 
-FULL_ONLY = (BODY_SENTINEL, "x-anthropic-billing-header", "Read, Write", "  thread  ", "  system  ", "  tools  ",
-             "INVENTED NOTE ONE", "INVENTED NOTE TWO", "INVENTED NOTE THREE")
-
-
-def test_full_adds_the_system_texts_the_tool_names_the_thread_and_the_system_role_texts(shown):
-    plain, full = shown_ok(shown.run, 3), shown_ok(shown.run, 3, "--full")
-    for text in FULL_ONLY:
-        assert text not in plain and text in full, text
-    lines = full.splitlines()
-    assert lines[1] == "  system  2" and lines[2].startswith("    [0] text       ") and lines[3].startswith(
+def test_every_section_is_printed_without_full_and_full_only_lifts_the_limit(shown):
+    plain, full = shown_ok(shown.run, 3).splitlines(), shown_ok(shown.run, 3, "--full").splitlines()
+    assert plain[1] == "  system  2" and plain[2].startswith("    [0] text       ") and plain[3].startswith(
         f"{I}x-anthropic-billing-header: ")
-    assert lines[4:10] == [f"    [1] text       {len(BODY_SENTINEL)} chars", I + BODY_SENTINEL, "  tools  2",
+    assert plain[4:10] == [f"    [1] text       {len(BODY_SENTINEL)} chars", I + BODY_SENTINEL, "  tools  2",
                            "    Read, Write", '  thread  {"type": "create"}', "  messages  8"]
-    assert lines[lines.index("    [1] system     text, 17 chars") + 1] == I + "INVENTED NOTE ONE"
-    assert lines[lines.index("    [7] system     text, 19 chars · cache marker") + 1] == I + "INVENTED NOTE THREE"
-    # everything the default view prints is still there, in the same order
-    assert [line for line in lines if line in plain.splitlines()] == plain.splitlines()
-    full = shown_ok(shown.run, 2, "--full").splitlines()
-    assert full[1] == "  system  1" and "  tools  absent" in full
-    assert '  thread  {"type": "continue", "previous_message_id": "msg_test1"}' in full
+    # the one block of more than 500 chars is where the two views differ, and nowhere else
+    cut, whole = LISTED_CUT.splitlines(), LISTED.splitlines()
+    at = plain.index(cut[0])
+    assert plain[at:at + len(cut)] == cut and full[at:at + len(whole)] == whole
+    assert plain[:at] == full[:at] and plain[at + len(cut):] == full[at + len(whole):]
+    assert sum("more chars (--full prints them)" in line for line in plain) == 1
+    assert not [line for line in full if "--full" in line]
+    plain = shown_ok(shown.run, 2).splitlines()
+    assert plain[1] == "  system  1" and "  tools  absent" in plain
+    assert '  thread  {"type": "continue", "previous_message_id": "msg_test1"}' in plain
+
+
+def test_the_limit_is_500_chars_of_each_block_wherever_the_block_stands(capsys):
+    long = "".join(f"{n:04d} invented\n" for n in range(100))   # 1,400 chars
+    kept = [I + line for line in long[:500].split("\n")]
+    left = I + "… %s more chars (--full prints them)"
+    body = {"system": long, "tools": [{"name": f"Tool{n:03d}"} for n in range(80)], "thread": {"note": "x" * 600},
+            "messages": [{"role": "system", "content": long},
+                         {"role": "assistant", "content": [{"type": "thinking", "thinking": "t" * 501, "signature": ""},
+                                                           {"type": "tool_use", "name": "Bash",
+                                                            "input": {"command": "c" * 500, "timeout": 5}},
+                                                           {"type": "text", "text": "e" * 500}]}]}
+    show.print_request(json.dumps(body).encode(), {}, False)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:3] == ["  system  1", "    [0] text       1,400 chars"]
+    assert lines[3:3 + len(kept) + 1] == kept + [left % "899"]   # the line break at the end is not printed
+    names = ", ".join(f"Tool{n:03d}" for n in range(80))
+    at = lines.index("  tools  80")
+    assert lines[at + 1:at + 3] == ["    " + names[:500], f"    … {len(names) - 500} more chars (--full prints them)"]
+    thread = json.dumps(body["thread"])
+    assert lines[at + 3:at + 5] == ["  thread  " + thread[:500], left % (len(thread) - 500)]
+    at = lines.index("    [0] system     text, 1,400 chars")
+    assert lines[at + 1:at + len(kept) + 2] == kept + [left % "899"]
+    at = lines.index("    [1] assistant  thinking, 501 chars · signature 0 chars")
+    assert lines[at + 1:] == [I + "t" * 500, left % 1, "        +          tool_use Bash", I + "c" * 500,
+                              left % len('\nalso: {"timeout": 5}'), "        +          text, 500 chars", I + "e" * 500]
+    # the answer is held to the same limit
+    answer = {"status": 200, "body": None, "errors": [], "message": {"stop_reason": "end_turn", "content": [
+        {"type": "text", "text": "a" * 400 + "\n" + "b" * 400}, {"type": "text", "text": "short"}]}}
+    show.print_response(answer, False)
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "    [0] text       " + "a" * 400, I + "b" * 99, left % 301, "    [1] text       short"]
+    show.print_response(answer, True)
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "    [0] text       " + "a" * 400, I + "b" * 400, "    [1] text       short"]
 
 
 def test_a_block_of_an_unknown_type_is_printed_with_its_name_and_its_json(capsys):
@@ -220,7 +273,7 @@ def test_a_block_of_an_unknown_type_is_printed_with_its_name_and_its_json(capsys
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_unknown", "content": [
             {"type": "text", "text": "one\ntwo"}, {"type": "image", "source": "invented"}]}]}]}
     show.print_request(json.dumps(body).encode(), {}, False)
-    assert capsys.readouterr().out.splitlines()[2:] == [
+    assert capsys.readouterr().out.splitlines()[5:] == [
         "    [0] user       hologram · unknown block type", I + "{", I + '  "type": "hologram",', I + '  "frames": 2',
         I + "}", "        +          ? · not a block", I + '"bare"',
         "    [1] assistant  redacted_thinking · data 6 chars",
@@ -235,10 +288,10 @@ def test_a_block_of_an_unknown_type_is_printed_with_its_name_and_its_json(capsys
     for full in (False, True):
         show.print_request(json.dumps(body).encode(), {}, full)
         lines = capsys.readouterr().out.splitlines()
-        assert lines[:lines.index("  messages  1")] == ["REQUEST  290 B"] + (
-            ["  system  absent", "  tools  absent", "  thread  absent"] if full else [])
+        assert lines[:lines.index("  messages  1")] == ["REQUEST  290 B", "  system  absent", "  tools  absent",
+                                                        "  thread  absent"]
         assert lines[lines.index("  messages  1") + 1:] == [
-            "    [0] system     text, 4 chars", *([I + "note"] if full else []),
+            "    [0] system     text, 4 chars", I + "note",
             "        +          tool_addition Invented · cache marker",
             "        +          tool_addition · unknown block type", I + "{", I + '  "type": "tool_addition",',
             I + '  "tool": {}', I + "}"]
@@ -266,14 +319,17 @@ def test_a_packet_of_a_session_is_what_the_session_sent_and_got(shown):
     own_session(shown)
     out = shown_ok(shown.run, 3, "--autonomous")
     lines = out.splitlines()
-    assert lines[1] == "  messages  8" and "INVENTED ANSWER" not in out   # its own history, not the recorded one
+    assert "  messages  8" in lines and "INVENTED ANSWER" not in out   # its own history, not the recorded one
     assert "    [2] assistant  thinking, 15 chars · signature 20 chars" in lines
     assert lines[lines.index("        +          tool_use Bash") + 1] == I + "own command 1"
     # the recorded results, bound to the calls the session's own answer at the place of flow 1 made
     assert f"    [3] user       tool_result · answers Bash call of flow 1 · 500 lines, {len(LISTING):,} B" in lines
     assert "        +          tool_result · answers Read call of flow 1 · 1 line, 23 B · error" in lines
     assert lines[-2:] == [f"RESPONSE  200 · stop: end_turn · {USAGE}", "    [0] text       OWN ANSWER TWO"]
-    assert BODY_SENTINEL not in out and BODY_SENTINEL in shown_ok(shown.run, 3, "--autonomous", "--full")
+    assert I + BODY_SENTINEL in lines and f"{I}… {len(LISTING) - 500:,} more chars (--full prints them)" in lines
+    full = shown_ok(shown.run, 3, "--autonomous", "--full").splitlines()
+    assert sum(line.startswith(f"{I}listing line ") for line in full) == 500
+    assert sum(line.startswith(f"{I}listing line ") for line in lines) < 20
 
 
 def test_the_session_is_chosen_by_its_number_and_the_last_one_is_the_default(shown):
