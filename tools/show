@@ -2,8 +2,9 @@
 """Look at one packet of a run: what a request to the model carried and what came back.
 
     uv run tools/show logs/<run-id>                        the list of packets
-    uv run tools/show logs/<run-id> <flow>                 one packet of the recording
-    uv run tools/show logs/<run-id> <flow> --full          the same, with nothing cut
+    uv run tools/show logs/<run-id> <flow>                 what the packet adds to the one before it
+    uv run tools/show logs/<run-id> <flow> --history       the whole packet
+    uv run tools/show logs/<run-id> <flow> --cut N         at most N chars of each block (default 500; 0: all)
     uv run tools/show logs/<run-id> --autonomous [N]       the requests session N of the autonomous replay sent
     uv run tools/show logs/<run-id> <flow> --autonomous [N]    the packet session N sent at the place of that flow
     uv run tools/show logs/<run-id> <flow> --verbatim [K]  the answer to verbatim attempt K for that flow
@@ -16,15 +17,26 @@ THE OUTPUT IS CAPTURED CONTENT: prompts, tool results and answers. It is
 for the owner's terminal and nowhere else: not a report, a finding, a test
 fixture or a commit message.
 
+Two options, two axes. What is printed: by default the increment, what the
+packet has that the packet before it in its chain did not have. A later create
+request starts with the conversation the log predicts for it (rule R7, the
+prediction of tools/verify for T2); one line stands for those messages. system
+and tools are one line each when they are those of the previous create
+request. --history prints the whole packet. How much of a block: --cut N,
+at most N chars, with a line that says how many are left out.
+
+The increment is guarded: this tool checks the prediction itself for the
+packet it shows. If the request does not start with what the log predicts, or
+the packets before it cannot be read, it says so in one line and prints the
+whole packet.
+
 Reads the JSON side of a run only: manifest.json, extract/ and what the replay
 tools stored. Never the CLI output, never flows.mitm. It judges nothing, sends
 nothing and writes nothing, and it does not ask whether tools/verify passed.
-Every section of the request is printed: system, tools (by name), thread,
-messages. Of each block at most 500 chars are printed, with a line that says
-how many are left out; --full prints all. A block of a type it does not know
-is printed with its name and its JSON. Exit codes: 0 shown; 2 refused (no extract or one of an older
-format, a flow that is not a request to the model in the extract, a session or
-attempt that is not stored).
+A block of a type it does not know is printed with its name and its JSON. A
+control character other than newline and tab is printed as \\xNN. Exit codes:
+0 shown; 2 refused (no extract or one of an older format, a flow that is not a
+request to the model in the extract, a session or attempt that is not stored).
 """
 
 import argparse
@@ -34,10 +46,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from extracted import (  # noqa: E402
-    AUTONOMOUS_DIRS, VERBATIM_DIRS, ExtractError, load_index, load_manifest, main_chains, read_extract_file,
-)
-from streams import analyse_response, api_error, sha256  # noqa: E402
+from conversation import MISSING, compare_history, diff_json, parse_billing  # noqa: E402
+from extracted import ExtractError, load_index, load_manifest, main_chains, read_extract_file  # noqa: E402
+from stored import load_attempts, load_sessions  # noqa: E402
+from streams import api_error  # noqa: E402
 
 TOOL = "show"
 # what --autonomous and --verbatim hold when no number is given; sessions and attempts are numbered from 1
@@ -45,11 +57,13 @@ LAST = 0
 INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 # where the blocks of a message start: under the first block of the line "    [0] user       ..."
 INDENT = " " * 19
-# how many chars of one block are printed without --full
-LIMIT = 500
+# how many chars of one block are printed when --cut does not say
+CUT = 500
 LIST_COLUMNS = ("flow", "record", "step", "case", "chain", "class", "kind", "size", "status", "stop", "in", "out")
 SESSION_COLUMNS = ("request", "flow", "record", "step", "case", "kind", "size", "status", "stop", "in", "out")
 LEFT_ALIGNED = {"case", "chain", "class", "kind", "stop"}
+# captured text must not drive the terminal: C0 but newline and tab, DEL and C1 are spelled out
+VISIBLE = {code: f"\\x{code:02x}" for code in [*range(0x20), *range(0x7f, 0xa0)] if code not in (0x09, 0x0a)}
 
 
 class Refusal(Exception):
@@ -62,6 +76,11 @@ class Refusal(Exception):
 
 # ---- words and numbers ------------------------------------------------------------
 
+def say(line: str = "", file=None) -> None:
+    """Every line this tool prints goes through here."""
+    print(line.translate(VISIBLE), file=file or sys.stdout)
+
+
 def number(value) -> str:
     return f"{value:,}" if type(value) is int else "?"
 
@@ -70,8 +89,13 @@ def count(n: int, word: str) -> str:
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
+def lines_of(text: str) -> list[str]:
+    """Split at newlines only: any other line separator stays in its line and is made visible."""
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def as_json(value, indent=None) -> list[str]:
-    return json.dumps(value, ensure_ascii=False, indent=indent).splitlines()
+    return lines_of(json.dumps(value, ensure_ascii=False, indent=indent))
 
 
 def table(columns: tuple, rows: list[list]) -> list[str]:
@@ -79,6 +103,14 @@ def table(columns: tuple, rows: list[list]) -> list[str]:
     widths = [max(len(row[i]) for row in cells) for i in range(len(columns))]
     return ["  ".join(cell.ljust(width) if name in LEFT_ALIGNED else cell.rjust(width)
                       for cell, width, name in zip(row, widths, columns)).rstrip() for row in cells]
+
+
+def parse(raw: bytes) -> dict | None:
+    try:
+        request = json.loads(raw)
+    except ValueError:
+        return None
+    return request if isinstance(request, dict) else None
 
 
 # ---- blocks ---------------------------------------------------------------------
@@ -92,7 +124,7 @@ def tool_input(block: dict) -> list[str]:
     given = block.get("input")
     if block.get("name") == "Bash" and isinstance(given, dict) and isinstance(given.get("command"), str):
         rest = {key: value for key, value in given.items() if key != "command"}
-        return given["command"].splitlines() + ([f"also: {line}" for line in as_json(rest)] if rest else [])
+        return lines_of(given["command"]) + ([f"also: {line}" for line in as_json(rest)] if rest else [])
     return as_json(given, indent=2)
 
 
@@ -107,8 +139,8 @@ def result_parts(block: dict) -> tuple[list[str], int, int, int]:
         text = part if isinstance(part, str) else part.get("text") if isinstance(part, dict) \
             and part.get("type") == "text" else None
         if isinstance(text, str):
-            lines += text.splitlines()
-            text_lines += len(text.splitlines())
+            lines += lines_of(text)
+            text_lines += len(lines_of(text))
             size += len(text.encode("utf-8", "surrogatepass"))
         else:
             other += 1
@@ -122,7 +154,7 @@ def describe(block, calls: dict) -> tuple[str, str, str, list[str]]:
         return "?", " · ", "not a block" + marker(block), as_json(block, indent=2)
     kind = block.get("type")
     if kind == "text" and isinstance(block.get("text"), str):
-        return kind, ", ", count(len(block["text"]), "char") + marker(block), block["text"].splitlines()
+        return kind, ", ", count(len(block["text"]), "char") + marker(block), lines_of(block["text"])
     if kind == "tool_use":
         return kind, " ", str(block.get("name")) + marker(block), tool_input(block)
     if kind == "tool_result":
@@ -137,13 +169,13 @@ def describe(block, calls: dict) -> tuple[str, str, str, list[str]]:
     if kind == "thinking" and isinstance(block.get("thinking", ""), str):
         text, signature = block.get("thinking", ""), block.get("signature") or ""
         return kind, ", ", f"{count(len(text), 'char')} · signature {count(len(signature), 'char')}{marker(block)}", \
-            text.splitlines()
+            lines_of(text)
     if kind == "tool_addition":
-        # a tool handed over inside a system-role message (F-007): by its name, as the tools are named
+        # a tool handed over inside a system-role message (F-007): its name, and its definition below
         tool = block.get("tool")
         definition = tool.get("definition") if isinstance(tool, dict) else None
         if isinstance(definition, dict) and isinstance(definition.get("name"), str):
-            return kind, " ", definition["name"] + marker(block), []
+            return kind, " ", definition["name"] + marker(block), as_json(definition, indent=2)
     if kind == "redacted_thinking":
         return kind, " · ", f"data {count(len(block.get('data') or ''), 'char')}{marker(block)}", []
     return str(kind), " · ", "unknown block type" + marker(block), as_json(block, indent=2)
@@ -160,80 +192,117 @@ def lead(index, label: str) -> str:
     return f"    {'' if index is None else f'[{index}]'} {label}".ljust(len(INDENT) - 1) + " "
 
 
-def cut(lines: list[str], full: bool) -> list[str]:
-    """The lines of one block as they are printed: all with --full, else the first LIMIT chars (a
-    line break counts as one) and a line that says how many are left out."""
+def cut(lines: list[str], limit: int) -> list[str]:
+    """The lines of one block as they are printed: the first `limit` chars (a line break counts as
+    one) and a line that says how many are left out; all of them when `limit` is 0."""
     text = "\n".join(lines)
-    if full or len(text) <= LIMIT:
+    if not limit or len(text) <= limit:
         return lines
-    return text[:LIMIT].split("\n") + [f"… {number(len(text) - LIMIT)} more chars (--full prints them)"]
+    return text[:limit].split("\n") + [f"… {number(len(text) - limit)} more chars (--cut 0 prints them)"]
 
 
-def print_lines(lines: list[str], full: bool, indent: str = INDENT) -> None:
-    for line in cut(lines, full):
-        print(indent + line)
+def print_lines(lines: list[str], limit: int, indent: str = INDENT) -> None:
+    for line in cut(lines, limit):
+        say(indent + line)
 
 
-def print_blocks(index: int, label: str, said: list[tuple[str, list[str]]], full: bool) -> None:
+def print_blocks(index: int, label: str, said: list[tuple[str, list[str]]], limit: int) -> None:
     """One numbered entry: its first block on the line of the label, every further block under a +."""
     if not said:
-        print(lead(index, label) + "no content")
+        say(lead(index, label) + "no content")
     for n, (line, below) in enumerate(said):
-        print((lead(index, label) if n == 0 else lead(None, "   +")) + line)
-        print_lines(below, full)
+        say((lead(index, label) if n == 0 else lead(None, "   +")) + line)
+        print_lines(below, limit)
 
 
 # ---- a packet -------------------------------------------------------------------
 
-def print_request(raw: bytes, calls: dict, full: bool) -> None:
-    print(f"REQUEST  {number(len(raw))} B")
-    try:
-        request = json.loads(raw)
-    except ValueError:
-        request = None
-    if not isinstance(request, dict):
-        print("  the body is not a JSON object:")
-        print_lines(raw.decode("utf-8", "replace").splitlines(), full)
+def print_request(raw: bytes, calls: dict, limit: int, view: dict | None = None) -> None:
+    """`view` says what of the request is left out and why (see increment_of); None: nothing is."""
+    view = view or {}
+    say(f"REQUEST  {number(len(raw))} B")
+    request = parse(raw)
+    if request is None:
+        say("  the body is not a JSON object:")
+        print_lines(lines_of(raw.decode("utf-8", "replace")), limit)
         return
-    print_rest(request, full)
+    if view.get("guard"):
+        say("  " + view["guard"])
+    reference, since = view.get("reference"), view.get("since")
+    print_system(request, limit, reference, since)
+    print_tools(request, limit, reference, since)
+    thread = cut(as_json(request["thread"]), limit) if "thread" in request else ["absent"]
+    say("  thread  " + thread[0])
+    print_lines(thread[1:], 0)
     messages = request.get("messages")
     if not isinstance(messages, list):
-        print("  messages  absent" if messages is None else "  messages  not a list:")
-        print_lines([] if messages is None else as_json(messages, indent=2), full)
+        say("  messages  absent" if messages is None else "  messages  not a list:")
+        print_lines([] if messages is None else as_json(messages, indent=2), limit)
         return
-    print(f"  messages  {len(messages)}")
-    for i, message in enumerate(messages):
+    say(f"  messages  {len(messages)}" + (" · no history: a continue request carries only what is new"
+                                           if view.get("kind") == "continue" else ""))
+    prefix = view.get("prefix") or 0
+    if prefix:
+        say(f"    history: {count(prefix, 'message')} = {view['history']}")
+    for i, message in enumerate(messages[prefix:], start=prefix):
         if not isinstance(message, dict):
-            print_blocks(i, "?", [("not a message", as_json(message, indent=2))], full)
+            print_blocks(i, "?", [("not a message", as_json(message, indent=2))], limit)
             continue
         said = [describe(block, calls) for block in blocks_of(message)]
-        print_blocks(i, str(message.get("role")), [(kind + sep + line, below) for kind, sep, line, below in said], full)
+        print_blocks(i, str(message.get("role")), [(kind + sep + line, below) for kind, sep, line, below in said],
+                     limit)
 
 
-def print_rest(request: dict, full: bool) -> None:
-    """What stands before the messages: the system blocks, the names of the tools, the thread field."""
+def after_billing(system) -> tuple[int, object]:
+    """Where the system blocks after the billing line start, and those blocks. The billing line
+    is new in every request (R3), so it is never among what can be unchanged."""
+    if isinstance(system, list) and system and isinstance(system[0], dict) \
+            and parse_billing(system[0].get("text")) is not None:
+        return 1, system[1:]
+    return 0, system
+
+
+def print_system(request: dict, limit: int, reference: dict | None, since: str | None) -> None:
     system = request.get("system")
     blocks = [{"type": "text", "text": system}] if isinstance(system, str) else system
-    if isinstance(blocks, list):
-        print(f"  system  {len(blocks)}")
-        for i, block in enumerate(blocks):
-            kind, _, line, below = describe(block, {})
-            print_blocks(i, kind, [(line, below)], full)
-    else:
-        print("  system  absent" if system is None else "  system  not a list:")
-        print_lines([] if system is None else as_json(system, indent=2), full)
+    # how many blocks are printed before the line that stands for the unchanged ones; None: all
+    printed, note = None, ""
+    if reference is not None and ("system" in request or "system" in reference):
+        first, rest = after_billing(request.get("system", MISSING))
+        if diff_json(after_billing(reference.get("system", MISSING))[1], rest, "system"):
+            note = f" · changed since {since}"
+        elif isinstance(blocks, list) and len(blocks) > first:
+            printed, note = first, "" if first else f" · unchanged since {since}"
+    if not isinstance(blocks, list):
+        say(("  system  absent" if system is None else "  system  not a list:") + note)
+        print_lines([] if system is None else as_json(system, indent=2), limit)
+        return
+    say(f"  system  {len(blocks)}{note}")
+    for i, block in enumerate(blocks if printed is None else blocks[:printed]):
+        kind, _, line, below = describe(block, {})
+        print_blocks(i, kind, [(line, below)], limit)
+    if printed:
+        last = len(blocks) - 1
+        say(f"    [{printed}{'' if last == printed else f'..{last}'}] unchanged since {since}")
+
+
+def print_tools(request: dict, limit: int, reference: dict | None, since: str | None) -> None:
     tools = request.get("tools")
-    if isinstance(tools, list):
-        print(f"  tools  {len(tools)}")
-        if tools:
-            names = ", ".join(str(tool.get("name") if isinstance(tool, dict) else tool) for tool in tools)
-            print_lines([names], full, "    ")
-    else:
-        print("  tools  absent" if tools is None else "  tools  not a list:")
-        print_lines([] if tools is None else as_json(tools, indent=2), full)
-    thread = cut(as_json(request["thread"]), full) if "thread" in request else ["absent"]
-    print("  thread  " + thread[0])
-    print_lines(thread[1:], full=True)
+    note = ""
+    if reference is not None and ("tools" in request or "tools" in reference):
+        same = not diff_json(reference.get("tools", MISSING), request.get("tools", MISSING), "tools")
+        if same and isinstance(tools, list):
+            say(f"  tools  {len(tools)} · unchanged since {since}")
+            return
+        note = "" if same else f" · changed since {since}"
+    if not isinstance(tools, list):
+        say(("  tools  absent" if tools is None else "  tools  not a list:") + note)
+        print_lines([] if tools is None else as_json(tools, indent=2), limit)
+        return
+    say(f"  tools  {len(tools)}{note}")
+    if tools:
+        names = ", ".join(str(tool.get("name") if isinstance(tool, dict) else tool) for tool in tools)
+        print_lines([names], limit, "    ")
 
 
 def usage_text(message: dict) -> list[str]:
@@ -242,7 +311,7 @@ def usage_text(message: dict) -> list[str]:
             f"out {number(usage.get('output_tokens'))}"]
 
 
-def print_response(answer: dict, full: bool) -> None:
+def print_response(answer: dict, limit: int) -> None:
     """`answer`: status, the assembled message if there is one, what is wrong with the response, and
     the decoded body when it is not a stream."""
     message, body, errors = answer["message"], answer["body"], list(answer["errors"])
@@ -253,17 +322,86 @@ def print_response(answer: dict, full: bool) -> None:
     said += errors
     if message is not None:
         said += [f"stop: {message.get('stop_reason')}", *usage_text(message)]
-    print("RESPONSE  " + " · ".join(said))
+    say("RESPONSE  " + " · ".join(said))
     if message is None:
         if body is not None and not error:
-            print_lines(body.decode("utf-8", "replace").splitlines(), full)
+            print_lines(lines_of(body.decode("utf-8", "replace")), limit)
         return
     for i, block in enumerate(message.get("content") or []):
         kind, _, line, below = describe(block, {})
-        below = cut(below, full)
+        below = cut(below, limit)
         if kind == "text":
             line, below = (below[0], below[1:]) if below else ("", [])
-        print_blocks(i, kind, [(line, below)], full=True)
+        print_blocks(i, kind, [(line, below)], 0)
+
+
+# ---- the increment ----------------------------------------------------------------
+
+def named(packets: list[dict], session) -> str:
+    """The packets by name: flows of the recording, or requests of a session at their places."""
+    one = len(packets) == 1
+    flows = ", ".join(str(packet["flow"]) for packet in packets)
+    if session is None:
+        return f"flow{'' if one else 's'} {flows}"
+    numbers = ", ".join(str(packet["number"]) for packet in packets)
+    return f"request{'' if one else 's'} {numbers} of session {session} (place{'' if one else 's'} of " \
+           f"flow{'' if one else 's'} {flows})"
+
+
+def sources(packets: list[dict], session) -> str:
+    """What the predicted history of a create request is made of."""
+    answers = "its answer" if len(packets) == 1 else "their answers"
+    if session is not None:
+        return f"{named(packets, session)} + {answers}"
+    return f"request{'' if len(packets) == 1 else 's'} of {named(packets, None)} + {answers}"
+
+
+def increment_of(line: list[dict | None], session=None) -> dict:
+    """What to leave out of the last packet of `line`, the packets of its chain in order (None: one
+    that cannot be found), each with flow, kind and the functions request() and message().
+
+    A create request that starts with the conversation the log predicts (R7, as tools/verify checks
+    it for T2): "prefix" messages, made of "history"; "reference" is the previous create request,
+    named by "since". Anything else: nothing is left out, and "guard" says why when the reason is
+    that the prediction does not hold or cannot be made.
+    """
+    shown = line[-1]
+    view = {"kind": shown["kind"]}
+    if shown["kind"] == "continue" or len(line) == 1:
+        return view
+
+    def whole(why: str, log: str = "") -> dict:
+        return view | {"guard": f"{why}{log}: the whole packet is printed"}
+
+    if shown["kind"] != "create":
+        return whole("thread.type is neither create nor continue")
+    before = "history cannot be checked against the log"
+    if line[-2] is None:
+        return whole(f"{before} (the packet before this one is not in the extract)")
+    creates = [i for i, packet in enumerate(line[:-1]) if packet is not None and packet["kind"] == "create"]
+    if not creates:
+        return whole(f"{before} (no create request before this one in the chain)")
+    since, records = line[creates[-1]:-1], []
+    for packet in since:
+        if packet is None:
+            return whole(f"{before} (a packet before this one is not in the extract)")
+        request, message = packet["request"](), packet["message"]()
+        if packet is not since[0] and packet["kind"] != "continue":
+            return whole(f"{before} (thread.type of {named([packet], session)} is neither create nor continue)")
+        if request is None:
+            return whole(f"{before} (the request of {named([packet], session)} cannot be read)")
+        if message is None or not message.get("complete") or not isinstance(message.get("content"), list):
+            return whole(f"{before} ({named([packet], session)} has no complete answer)")
+        records.append({"request": request, "message": message})
+    messages = (shown["request"]() or {}).get("messages")
+    if not isinstance(messages, list):
+        return view
+    history = compare_history(records, messages)
+    made_of = sources(since, session)
+    if history["stops_at"] is not None:
+        return whole(f"history differs from the log at messages[{history['stops_at']}]", f" (the log: {made_of})")
+    return view | {"prefix": len(history["expected"]), "history": made_of, "reference": records[0]["request"],
+                   "since": named(since[:1], session)}
 
 
 # ---- the recording ----------------------------------------------------------------
@@ -279,12 +417,14 @@ def load_run(run_dir: Path) -> dict:
     cases = {step.get("n"): step.get("case") for step in manifest.get("steps") or [] if isinstance(step, dict)}
     for n, case in enumerate(manifest.get("cases") or [], start=1):
         cases[n] = cases.get(n) or case
-    return {"dir": run_dir, "index": index, "cases": cases,
+    return {"dir": run_dir, "index": index, "cases": cases, "answers": {},
             "by_flow": {entry["flow"]: entry for entry in index["inference"]},
             "by_record": {entry["record"]: entry for entry in index["inference"]}}
 
 
 def recorded_answer(run: dict, entry: dict) -> dict:
+    if entry["flow"] in run["answers"]:
+        return run["answers"][entry["flow"]]
     answer = {"status": entry["status"], "message": None, "body": None, "errors": list(entry.get("errors") or [])}
     try:
         if entry["files"].get("message"):
@@ -295,6 +435,7 @@ def recorded_answer(run: dict, entry: dict) -> dict:
         answer["errors"].append(str(e))
     if answer["message"] is None and answer["body"] is None and not answer["errors"]:
         answer["errors"].append("the extract holds no response")
+    run["answers"][entry["flow"]] = answer
     return answer
 
 
@@ -347,80 +488,76 @@ def recorded_calls(run: dict) -> dict:
     return calls_of([(entry["flow"], recorded_answer(run, entry)) for entry in run["index"]["inference"]])
 
 
-def show_recorded(run: dict, flow: int, full: bool) -> None:
+def recorded_line(run: dict, entry: dict) -> list[dict | None]:
+    """The packets of the chain of `entry` up to it, by their position in the chain; None where
+    the extract has no packet at a position."""
+    def packet(found: dict) -> dict:
+        def request():
+            try:
+                return parse(read_extract_file(run["dir"], found, "request", "request_sha256"))
+            except ExtractError:
+                return None
+        return {"flow": found["flow"], "kind": found["kind"], "request": request,
+                "message": lambda: recorded_answer(run, found)["message"]}
+
+    at = {other["position"]: other for other in run["index"]["inference"] if other["chain"] == entry["chain"]}
+    if entry["chain"] is None or type(entry["position"]) is not int:
+        return [packet(entry)]
+    return [packet(at[position]) if position in at else None for position in range(1, entry["position"] + 1)]
+
+
+def show_recorded(run: dict, flow: int, limit: int, history: bool) -> None:
     entry = entry_of(run, flow, lambda: recorded_list(run))
-    print_request(recorded_request(run, entry), recorded_calls(run), full)
-    print()
-    print_response(recorded_answer(run, entry), full)
+    raw = recorded_request(run, entry)
+    view = {"kind": entry["kind"]} if history else increment_of(recorded_line(run, entry))
+    print_request(raw, recorded_calls(run), limit, view)
+    say()
+    print_response(recorded_answer(run, entry), limit)
 
 
 # ---- what the replay tools stored -----------------------------------------------------
 
-def stored_files(run_dir: Path, names: tuple[str, str], pattern: str) -> list[Path]:
-    """As tools/compare_replay reads them: under the directory written before 2026-12-04, then
-    under the one written now."""
-    return [path for name in reversed(names) for path in sorted((run_dir / name).glob(pattern))]
-
-
-def read_json(path: Path) -> dict:
-    try:
-        document = json.loads(path.read_text())
-    except (OSError, ValueError):
-        document = None
-    if not isinstance(document, dict):
-        raise Refusal(f"{path} is not readable")
-    return document
-
-
-def stored_answer(folder: Path, meta: dict, meta_name: str) -> dict:
-    """The response a replay tool stored next to `meta`, analysed as tools/compare_replay analyses it."""
-    answer = {"status": None, "message": None, "body": None, "errors": []}
-    response, error = meta.get("response"), meta.get("error")
-    cut = [f"{error.get('type')}: {error.get('message')}"] if isinstance(error, dict) else []
-    if response is None:
-        answer["errors"] = ["not sent: the body failed the check against the recording"] \
-            if meta.get("sent") is False else [f"no response, {cut[0]}"] if cut else ["no response is stored"]
+def stored_answer(entry: dict) -> dict:
+    """The response of a stored attempt or session request, as tools/stored.py read it."""
+    answer = {"status": entry["status"], "message": None, "body": None, "errors": []}
+    error, analysis = entry["transport_error"], entry["analysis"]
+    cut_short = [f"{error.get('type')}: {error.get('message')}"] if isinstance(error, dict) else []
+    if analysis is None:
+        answer["errors"] = list(entry["errors"]) or (
+            ["not sent: the body failed the check against the recording"] if entry.get("sent") is False
+            else [f"no response, {cut_short[0]}"] if cut_short else ["no response is stored"])
         return answer
-    answer["status"] = response.get("status")
-    path = folder / str(response.get("body_file"))
-    raw = path.read_bytes() if path.is_file() else None
-    if raw is None or sha256(raw) != response.get("body_sha256"):
-        answer["errors"] = [f"{path.name} is missing or does not match the sha256 in {meta_name}"]
-        return answer
-    headers = {str(name).lower(): value for name, value in response.get("headers") or []}
-    analysis = analyse_response(answer["status"], headers.get("content-type", ""),
-                                headers.get("content-encoding", ""), raw)
     answer["message"] = analysis["message"]
     if analysis["message"] is None:
         answer["body"] = analysis["decoded"]
     if analysis["message"] is not None or api_error(analysis["decoded"] or b"") is None:
         answer["errors"] = list(analysis["response_errors"])
-    answer["errors"] += [f"then {cut[0]}"] if cut else []
+    answer["errors"] += [f"then {cut_short[0]}"] if cut_short else []
     return answer
 
 
 def load_session(run: dict, wanted) -> dict:
-    found = {}
-    for path in stored_files(run["dir"], AUTONOMOUS_DIRS, "*/session.json"):
-        summary = read_json(path)
-        found[summary.get("session")] = (path, summary)
-    if not found:
-        raise Refusal(f"no session of an autonomous replay is stored in {run['dir']}")
-    number_ = max(n for n in found if type(n) is int) if wanted == LAST else wanted
-    if number_ not in found:
+    found, problems = load_sessions(run["dir"])
+    by_number = {one["session"]: one for one in found if type(one["session"]) is int}
+    if not by_number:
+        raise Refusal(f"no session of an autonomous replay is stored in {run['dir']}"
+                      + "".join(f"; {problem}" for problem in problems))
+    number_ = max(by_number) if wanted == LAST else wanted
+    if number_ not in by_number:
         raise Refusal(f"no session {wanted} of the autonomous replay in {run['dir']}; stored: "
-                      f"{', '.join(map(str, sorted(found)))}")
-    path, summary = found[number_]
+                      f"{', '.join(map(str, sorted(by_number)))}")
+    one = by_number[number_]
+    where = str(one["dir"].relative_to(run["dir"]))
+    broken = [problem for problem in problems if problem.startswith(where)]
+    if broken:
+        raise Refusal("; ".join(broken))
     requests = []
-    for request_path in sorted(path.parent.glob("*/request.json")):
-        meta = read_json(request_path)
-        place = meta.get("place") or {}
-        entry = run["by_record"].get(place.get("record"))
-        requests.append({"number": meta.get("number"), "record": place.get("record"), "step": place.get("step"),
-                         "kind": place.get("kind"), "flow": entry["flow"] if entry else place.get("flow"),
-                         "folder": request_path.parent, "meta": meta,
-                         "answer": stored_answer(request_path.parent, meta, request_path.name)})
-    return {"number": number_, "summary": summary, "requests": requests}
+    for request in one["requests"]:
+        entry = run["by_record"].get(request["record"])
+        requests.append({"number": request["request"], "record": request["record"], "step": request["step"],
+                         "kind": request["kind"], "flow": entry["flow"] if entry else None,
+                         "folder": request["dir"], "answer": stored_answer(request)})
+    return {"number": number_, "summary": one["summary"], "requests": requests}
 
 
 def session_end(one: dict) -> list[str]:
@@ -443,7 +580,26 @@ def session_list(run: dict, one: dict) -> list[str]:
     return table(SESSION_COLUMNS, rows) + session_end(one)
 
 
-def show_session_packet(run: dict, one: dict, flow: int, full: bool) -> None:
+def session_line(one: dict, shown: dict) -> list[dict]:
+    """The requests of the session up to `shown`, one for each place: the last one sent there."""
+    def packet(request: dict) -> dict:
+        def body():
+            try:
+                return parse((request["folder"] / "request.body").read_bytes())
+            except OSError:
+                return None
+        return {"flow": request["flow"], "number": request["number"], "kind": request["kind"], "request": body,
+                "message": lambda: request["answer"]["message"]}
+
+    last = {}
+    for request in one["requests"]:
+        last[request["record"]] = request
+        if request is shown:
+            break
+    return [packet(request) for request in last.values()]
+
+
+def show_session_packet(run: dict, one: dict, flow: int, limit: int, history: bool) -> None:
     entry = entry_of(run, flow, lambda: session_list(run, one))
     sent = [request for request in one["requests"] if request["record"] == entry["record"]]
     if not sent:
@@ -453,45 +609,50 @@ def show_session_packet(run: dict, one: dict, flow: int, full: bool) -> None:
                           f"autonomous replay sends the requests of the main chain only. What session "
                           f"{one['number']} sent:", session_list(run, one))
         ended = [step.get("outcome") for step in one["summary"].get("steps") or [] if step.get("step") == entry["step"]]
-        print(f"session {one['number']} did not reach the place of {place}: step {entry['step']} "
-              f"{ended[0] if ended else 'is not in its summary'}")
-        print("\n".join(session_end(one)))
+        say(f"session {one['number']} did not reach the place of {place}: step {entry['step']} "
+            f"{ended[0] if ended else 'is not in its summary'}")
+        for line in session_end(one):
+            say(line)
         return
     shown = sent[-1]
     try:
         raw = (shown["folder"] / "request.body").read_bytes()
     except OSError:
         raise Refusal(f"{shown['folder'] / 'request.body'} is missing") from None
-    print_request(raw, calls_of([(request["flow"], request["answer"]) for request in one["requests"]]), full)
-    print()
-    print_response(shown["answer"], full)
+    view = {"kind": shown["kind"]} if history else increment_of(session_line(one, shown), one["number"])
+    print_request(raw, calls_of([(request["flow"], request["answer"]) for request in one["requests"]]), limit, view)
+    say()
+    print_response(shown["answer"], limit)
     if len(sent) > 1:
         earlier = ", ".join(f"{request['number']} (status {request['answer']['status']})" for request in sent[:-1])
-        print(f"\nshown is request {shown['number']} of session {one['number']}; sent at this place before it: "
-              f"request {earlier}")
+        say()
+        say(f"shown is request {shown['number']} of session {one['number']}; sent at this place before it: "
+            f"request {earlier}")
 
 
-def show_attempt(run: dict, flow: int, wanted, full: bool) -> None:
+def show_attempt(run: dict, flow: int, wanted, limit: int) -> None:
     entry = entry_of(run, flow, lambda: recorded_list(run))
-    found = {}
-    for path in stored_files(run["dir"], VERBATIM_DIRS, f"{entry['record']:03d}/*/attempt.json"):
-        meta = read_json(path)
-        found[meta.get("attempt")] = (path, meta)
+    attempts, problems = load_attempts(run["dir"])
+    found = {attempt["attempt"]: attempt for attempt in attempts if attempt["record"] == entry["record"]}
     where = f"flow {flow} (record {entry['record']})"
+    broken = [problem for problem in problems if problem.split("/")[1:2] == [f"{entry['record']:03d}"]]
+    if broken:
+        raise Refusal("; ".join(broken))
     if not found:
         raise Refusal(f"no verbatim attempt is stored for {where} in {run['dir']}")
     number_ = max(n for n in found if type(n) is int) if wanted == LAST else wanted
     if number_ not in found:
         raise Refusal(f"no verbatim attempt {wanted} for {where}; stored: {', '.join(map(str, sorted(found)))}")
-    path, meta = found[number_]
-    if meta.get("mutation"):
+    attempt = found[number_]
+    if attempt["mutation"]:
         # an attempt of before 2026-12-07 that did not send the recorded request
-        print(f"attempt {number_} sent a damaged body ({meta['mutation']}), not the recorded request\n")
-        body = path.parent / "request.body"
+        say(f"attempt {number_} sent a damaged body ({attempt['mutation']}), not the recorded request")
+        say()
+        body = attempt["dir"] / "request.body"
         if body.is_file():
-            print_request(body.read_bytes(), recorded_calls(run), full)
-            print()
-    print_response(stored_answer(path.parent, meta, path.name), full)
+            print_request(body.read_bytes(), recorded_calls(run), limit, {"kind": entry["kind"]})
+            say()
+    print_response(stored_answer(attempt), limit)
 
 
 # ---- the command line -------------------------------------------------------------------
@@ -503,45 +664,61 @@ def which(text: str) -> int:
     return value
 
 
+def chars(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("the number of chars is 0 (no cut) or more")
+    return value
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        prog=TOOL, description="Look at one packet of a run, named by its flow number: the system blocks, "
-        "the tools, the thread field and every message of the request, and the answer; at most 500 chars of each "
-        "block unless --full is given. Without a flow number: the list of packets. The output is captured content, "
+        prog=TOOL, description="Look at one packet of a run, named by its flow number: what its request adds to "
+        "the packet before it (a line stands for the history the log predicts, and for system and tools that did "
+        "not change), and the answer. Without a flow number: the list of packets. The output is captured content, "
         "for the owner's terminal only.")
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("flow", type=int, nargs="?", help="flow number of a request to the model, as tools/extract prints it")
-    ap.add_argument("--full", action="store_true",
-                    help="print every block whole instead of its first 500 chars")
+    ap.add_argument("--history", action="store_true",
+                    help="print the whole packet: every message of the request, and system and tools even when "
+                         "they did not change")
+    ap.add_argument("--cut", type=chars, metavar="N",
+                    help=f"print at most N chars of each block (default: {CUT}); 0: print every block whole")
+    ap.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--autonomous", nargs="?", const=LAST, type=which, metavar="N",
                     help="session N of the autonomous replay instead of the recording (default: the last)")
     ap.add_argument("--verbatim", nargs="?", const=LAST, type=which, metavar="K",
                     help="the answer to verbatim attempt K for that flow (default: the last)")
     args = ap.parse_intermixed_args(argv)
+    if args.full:
+        ap.error("--full is gone: --cut 0 prints every block whole, --history prints the whole packet")
     if args.autonomous is not None and args.verbatim is not None:
         ap.error("--autonomous and --verbatim do not go together")
     if args.flow is None and args.verbatim is not None:
         ap.error("--verbatim needs a flow number")
-    if args.flow is None and args.full:
-        ap.error("--full goes with a flow number")
+    if args.flow is None and (args.history or args.cut is not None):
+        ap.error("--history and --cut go with a flow number")
+    limit = CUT if args.cut is None else args.cut
     try:
         run = load_run(args.run_dir)
         if args.autonomous is not None:
             one = load_session(run, args.autonomous)
             if args.flow is None:
-                print("\n".join(session_list(run, one)))
+                for line in session_list(run, one):
+                    say(line)
             else:
-                show_session_packet(run, one, args.flow, args.full)
+                show_session_packet(run, one, args.flow, limit, args.history)
         elif args.verbatim is not None:
-            show_attempt(run, args.flow, args.verbatim, args.full)
+            show_attempt(run, args.flow, args.verbatim, limit)
         elif args.flow is None:
-            print("\n".join(recorded_list(run)))
+            for line in recorded_list(run):
+                say(line)
         else:
-            show_recorded(run, args.flow, args.full)
+            show_recorded(run, args.flow, limit, args.history)
     except Refusal as e:
-        print(f"{TOOL}: {e}", file=sys.stderr)
+        say(f"{TOOL}: {e}", file=sys.stderr)
         for line in e.listing:
-            print(line, file=sys.stderr)
+            say(line, file=sys.stderr)
         return 2
     return 0
 

@@ -18,9 +18,10 @@ from mitmproxy import io as mitm_io
 from mitmproxy.net import encoding
 
 from conversation import (  # noqa: F401
-    MISSING, R2_BLOCK_KEYS, parse_billing, r1_applies, r2_problem, rebuild_conversation, rebuild_edges,
-    request_edges,
+    MISSING, NEW_CONTENT_ROLES, R1_PATH, R2_BLOCK_KEYS, R2_PATH, compare_history, diff_json, parse_billing,
+    r1_applies, r2_problem, rebuild_conversation, rebuild_edges, request_edges,
 )
+from conversation import describe_value as _describe
 from extracted import FORMAT_VERSION, REPLAYED_HEADERS, RunDirError, cli_output_dir, load_manifest  # noqa: F401
 from streams import (  # noqa: F401
     KNOWN_BLOCK_TYPES, KNOWN_DELTA_TYPES, KNOWN_SSE_EVENTS, StreamError, analyse_response, assemble, content_sha256,
@@ -467,51 +468,6 @@ def build_index(run: dict, dump_sha256: str) -> dict:
 
 # ---- T2: every request of a chain against what the log before it predicts ----
 
-# New content after the expected prefix may be user input (prompts, tool
-# results) and injected system-role messages. An assistant message there was
-# produced by a response that is not in the chain.
-NEW_CONTENT_ROLES = {"user", "system"}
-
-
-def _describe(value) -> dict | None:
-    if value is MISSING:
-        return None
-    return {"json_type": {dict: "object", list: "array", str: "string", bool: "boolean", type(None): "null"}
-            .get(type(value), "number"),
-            "length": len(value) if isinstance(value, (str, list, dict)) else None,
-            "sha256": content_sha256(value)}
-
-
-def diff_json(before, after, path: str, block_type=None) -> list[dict]:
-    """Structural differences between two parsed JSON values; never the values themselves."""
-    if isinstance(before, dict) and isinstance(before.get("type"), str):
-        block_type = before["type"]
-    elif isinstance(after, dict) and isinstance(after.get("type"), str):
-        block_type = after["type"]
-    if before is MISSING or after is MISSING:
-        return [{"path": path, "kind": "added" if before is MISSING else "removed", "block_type": block_type,
-                 "before": _describe(before), "after": _describe(after)}]
-    if type(before) is type(after) and before == after:
-        return []
-    if isinstance(before, dict) and isinstance(after, dict):
-        out = []
-        for key in [*before, *(k for k in after if k not in before)]:
-            out += diff_json(before.get(key, MISSING), after.get(key, MISSING), f"{path}.{key}", block_type)
-        return out
-    if isinstance(before, list) and isinstance(after, list):
-        out = []
-        for i in range(max(len(before), len(after))):
-            out += diff_json(before[i] if i < len(before) else MISSING, after[i] if i < len(after) else MISSING,
-                             f"{path}[{i}]", block_type)
-        return out
-    entry = {"path": path, "kind": "changed", "block_type": block_type,
-             "before": _describe(before), "after": _describe(after)}
-    if isinstance(before, str) and isinstance(after, str):
-        entry["first_difference"] = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b),
-                                         min(len(before), len(after)))
-    return [entry]
-
-
 # Rules R0-R7 of the allow-list in docs/PLAN.md. R2 is an equivalence. R1 goes one way only: a
 # tool_result block loses its cache_control key when it comes back as history.
 # R0 and R3-R5 are checks: the value may change, but only to the value the log
@@ -520,8 +476,6 @@ def diff_json(before, after, path: str, block_type=None) -> list[dict]:
 # data_flow (subscription login); a chain recorded with the API key has none (F-042).
 # R6 and R7 say what a whole request must be: R7 a create request, R6 a continue request.
 BILLING_PREDICTED = {"cc_prompt_id", "cc_prev_req", "cc_turn_index", "cch"}
-R1_PATH = re.compile(r"messages\[(\d+)\]\.content\[(\d+)\]\.cache_control")
-R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
 RULE_PATHS = {"R3": "system[0].text", "R4": "diagnostics.previous_message_id",
               "R5": "data_flow.previous_message_ids"}
 EDGES_PATH = "data_flow.edges"
@@ -782,22 +736,15 @@ def compare_pair(records: list[dict], position: int) -> dict:
                  ("R5", RULE_PATHS["R5"], _previous_message_ids(previous["request"]), _previous_message_ids(b),
                   _r5_problems(previous, following) if r5_applies else [])]
     compared_plainly = [key for key in [*a, *(k for k in b if k not in a)] if key != "messages"]
-    expected, from_request, actual = [], [], []
 
     if kind == "create":
-        expected, sources = rebuild_conversation(since)
-        from_request = [j is not None for _, j in sources]
         actual = b.get("messages") or []
-        differences += diff_json(expected, actual[:len(expected)], "messages")
-        result["prefix_messages"] = len(expected)
+        history = compare_history(since, actual)
+        differences += history["differences"]
+        result["prefix_messages"] = len(history["expected"])
+        result["prefix_stops_at"] = history["stops_at"]
         result["rebuilt_from"] = [record["flow"] for record in since]
-        result["tail"] = _describe_messages(actual[len(expected):])
-        for offset, message in enumerate(actual[len(expected):]):
-            if message.get("role") not in NEW_CONTENT_ROLES:
-                # an assistant message nobody answered in this log: a response is missing between the two records
-                differences.append({"path": f"messages[{len(expected) + offset}]", "kind": "added",
-                                    "block_type": None, "before": None, "after": _describe(message),
-                                    "unaccounted": True})
+        result["tail"] = _describe_messages(actual[len(history["expected"]):])
         if r5_applies:
             predicted.append(("R7", EDGES_PATH, request_edges(a), request_edges(b),
                               [] if rebuild_edges(since) == request_edges(b) else [
@@ -835,35 +782,10 @@ def compare_pair(records: list[dict], position: int) -> dict:
         if not problems and not (type(before) is type(after) and before == after):
             differences.append(entry | {"rule": rule})
 
-    combined = expected + actual[len(expected):]
     for difference in differences:
-        at = re.match(r"messages\[(\d+)\]", difference["path"])
-        if at:
-            message = combined[int(at[1])] if int(at[1]) < len(combined) else None
-            difference["message_role"] = message.get("role") if isinstance(message, dict) else None
-        if "rule" in difference:
-            continue
-        difference["rule"] = None
-        r1 = R1_PATH.fullmatch(difference["path"])
-        if r1 and difference["kind"] == "removed" and int(r1[1]) < len(expected) and from_request[int(r1[1])] \
-                and r1_applies(expected[int(r1[1])]["content"][int(r1[2])], actual[int(r1[1])]["content"][int(r1[2])]):
-            difference["rule"] = "R1"
-            continue
-        # R2 speaks of messages that a request carried, not of an assistant message assembled from a response
-        r2 = R2_PATH.fullmatch(difference["path"])
-        if r2 and int(r2[1]) < len(expected) and from_request[int(r2[1])] \
-                and {difference["before"]["json_type"], difference["after"]["json_type"]} == {"array", "string"}:
-            index = int(r2[1])
-            problem = r2_problem(expected[index].get("content"), actual[index].get("content"))
-            if problem is None:
-                difference["rule"] = "R2"
-            else:
-                difference |= {"violates": "R2", "note": problem}
+        difference.setdefault("rule", None)
     for difference in differences:
         if difference["rule"]:
             result["rules"][difference["rule"]] += 1
     result["differences"] = differences
-    stops = [int(re.match(r"messages\[(\d+)\]", d["path"])[1])
-             for d in differences if d["rule"] is None and d["path"].startswith("messages[")]
-    result["prefix_stops_at"] = min(stops) if stops else None
     return result

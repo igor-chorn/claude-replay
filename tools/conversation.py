@@ -1,10 +1,15 @@
 """How Claude Code puts a conversation together from the requests and responses before it.
 
-Rules R1, R2 and R7 of docs/PLAN.md as code, shared by the two sides that need them: tools/verify
-checks a recorded create request against the conversation rebuilt from the log, and
+Rules R1, R2 and R7 of docs/PLAN.md as code, shared by the sides that need them: tools/verify
+checks a recorded create request against the conversation rebuilt from the log,
 tools/replay_autonomous builds its own create requests the same way from its own requests and
-responses. Nothing here reads the dump or imports mitmproxy.
+responses, and tools/show makes the check of tools/verify for the one packet it shows. Nothing
+here reads the dump or imports mitmproxy.
 """
+
+import re
+
+from streams import content_sha256
 
 MISSING = object()
 BILLING_HEADER = "x-anthropic-billing-header"
@@ -85,3 +90,95 @@ def rebuild_edges(since: list[dict]):
             return MISSING
         edges = edges + found
     return edges
+
+
+# New content after the expected prefix may be user input (prompts, tool
+# results) and injected system-role messages. An assistant message there was
+# produced by a response that is not in the chain.
+NEW_CONTENT_ROLES = {"user", "system"}
+R1_PATH = re.compile(r"messages\[(\d+)\]\.content\[(\d+)\]\.cache_control")
+R2_PATH = re.compile(r"messages\[(\d+)\]\.content")
+
+
+def describe_value(value) -> dict | None:
+    if value is MISSING:
+        return None
+    return {"json_type": {dict: "object", list: "array", str: "string", bool: "boolean", type(None): "null"}
+            .get(type(value), "number"),
+            "length": len(value) if isinstance(value, (str, list, dict)) else None,
+            "sha256": content_sha256(value)}
+
+
+def diff_json(before, after, path: str, block_type=None) -> list[dict]:
+    """Structural differences between two parsed JSON values; never the values themselves."""
+    if isinstance(before, dict) and isinstance(before.get("type"), str):
+        block_type = before["type"]
+    elif isinstance(after, dict) and isinstance(after.get("type"), str):
+        block_type = after["type"]
+    if before is MISSING or after is MISSING:
+        return [{"path": path, "kind": "added" if before is MISSING else "removed", "block_type": block_type,
+                 "before": describe_value(before), "after": describe_value(after)}]
+    if type(before) is type(after) and before == after:
+        return []
+    if isinstance(before, dict) and isinstance(after, dict):
+        out = []
+        for key in [*before, *(k for k in after if k not in before)]:
+            out += diff_json(before.get(key, MISSING), after.get(key, MISSING), f"{path}.{key}", block_type)
+        return out
+    if isinstance(before, list) and isinstance(after, list):
+        out = []
+        for i in range(max(len(before), len(after))):
+            out += diff_json(before[i] if i < len(before) else MISSING, after[i] if i < len(after) else MISSING,
+                             f"{path}[{i}]", block_type)
+        return out
+    entry = {"path": path, "kind": "changed", "block_type": block_type,
+             "before": describe_value(before), "after": describe_value(after)}
+    if isinstance(before, str) and isinstance(after, str):
+        entry["first_difference"] = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b),
+                                         min(len(before), len(after)))
+    return [entry]
+
+
+def compare_history(since: list[dict], actual: list) -> dict:
+    """R7 for the messages of a create request: `actual` against the conversation rebuilt from
+    `since` (see rebuild_conversation).
+
+    "expected" is the rebuilt conversation, which `actual` must start with; what follows it is new
+    content. "differences" lists where `actual` is not that, each with the role of its message and
+    with "rule": R1 or R2 when one of them covers it, else None (and "violates" when it breaks R2).
+    A message after the prefix that is neither a user nor a system message is a difference too: no
+    response of the log produced it. "stops_at" is the first message with a difference that no rule
+    covers, or None when the request starts as the log predicts.
+    """
+    expected, sources = rebuild_conversation(since)
+    from_request = [j is not None for _, j in sources]
+    differences = diff_json(expected, actual[:len(expected)], "messages")
+    for offset, message in enumerate(actual[len(expected):]):
+        if not isinstance(message, dict) or message.get("role") not in NEW_CONTENT_ROLES:
+            # an assistant message nobody answered in this log: a response is missing between the two records
+            differences.append({"path": f"messages[{len(expected) + offset}]", "kind": "added",
+                                "block_type": None, "before": None, "after": describe_value(message),
+                                "unaccounted": True})
+    combined = expected + actual[len(expected):]
+    for difference in differences:
+        at = int(re.match(r"messages\[(\d+)\]", difference["path"])[1])
+        message = combined[at] if at < len(combined) else None
+        difference["message_role"] = message.get("role") if isinstance(message, dict) else None
+        difference["rule"] = None
+        r1 = R1_PATH.fullmatch(difference["path"])
+        if r1 and difference["kind"] == "removed" and at < len(expected) and from_request[at] \
+                and r1_applies(expected[at]["content"][int(r1[2])], actual[at]["content"][int(r1[2])]):
+            difference["rule"] = "R1"
+            continue
+        # R2 speaks of messages that a request carried, not of an assistant message assembled from a response
+        r2 = R2_PATH.fullmatch(difference["path"])
+        if r2 and at < len(expected) and from_request[at] \
+                and {difference["before"]["json_type"], difference["after"]["json_type"]} == {"array", "string"}:
+            problem = r2_problem(expected[at].get("content"), actual[at].get("content"))
+            if problem is None:
+                difference["rule"] = "R2"
+            else:
+                difference |= {"violates": "R2", "note": problem}
+    stops = [int(re.match(r"messages\[(\d+)\]", d["path"])[1]) for d in differences if d["rule"] is None]
+    return {"expected": expected, "sources": sources, "differences": differences,
+            "stops_at": min(stops) if stops else None}
