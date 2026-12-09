@@ -2,6 +2,26 @@
 
 Owner of this file: planning chat. Newest first. One entry = date, decision, reason.
 
+## 2026-12-09 (show: increment and cut)
+
+- **Report 019 is accepted**, together with the change the owner made after
+  it (every section printed, blocks cut at 500 characters).
+- **`show` has two options for two axes** (owner): what is printed — the
+  increment (default) or the whole packet (`--history`) — and how much of a
+  block — `--cut N`, default 500, 0 for no cut. `--full` is removed; it said
+  what `--cut 0` says.
+- **The increment is guarded** (planning chat): "history plus something new"
+  is what the log predicts, not what is assumed. `show` checks the prediction
+  for the packet it shows, with the code `verify` uses for T2, and prints the
+  whole packet with a line saying where when the history is not the predicted
+  one. Reason: compaction, cleared tool results, dropped thinking blocks or a
+  changed system prompt would rewrite history; none has been seen yet, and a
+  view that hid it would be worse than no view.
+- **Report 019's open questions**: a `tool_addition` block prints its
+  definition, under the cut; control characters in captured text are made
+  visible. Its suggestion, one reader of stored replays for `show` and
+  `compare_replay`, is taken.
+
 ## 2026-12-08 (tools/show)
 
 - **A viewer, `tools/show`** (owner): a compact reading of a run as a
